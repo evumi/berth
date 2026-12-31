@@ -19114,7 +19114,10 @@ type DatabaseControlResult struct {
 	LagSeconds int64 `protobuf:"varint,240,opt,name=lag_seconds,json=lagSeconds,proto3" json:"lag_seconds,omitempty"`
 	// status (postgres replica): the host its WAL receiver streams from (a member alias), "" when
 	// it does not stream or the agent is older. A replica can stream from another replica.
-	Upstream      string `protobuf:"bytes,340,opt,name=upstream,proto3" json:"upstream,omitempty"`
+	Upstream string `protobuf:"bytes,340,opt,name=upstream,proto3" json:"upstream,omitempty"`
+	// proxy_members (mysql): the members ProxySQL has paused (OFFLINE_SOFT). Older agents leave it
+	// empty.
+	Paused        []string `protobuf:"bytes,341,rep,name=paused,proto3" json:"paused,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -19203,6 +19206,13 @@ func (x *DatabaseControlResult) GetUpstream() string {
 		return x.Upstream
 	}
 	return ""
+}
+
+func (x *DatabaseControlResult) GetPaused() []string {
+	if x != nil {
+		return x.Paused
+	}
+	return nil
 }
 
 // A disabled command stops and removes the plugin. Profiles remain independently fail-closed.
@@ -27057,7 +27067,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06target\x18\b \x01(\tR\x06target\x12\x18\n" +
 	"\amembers\x18\t \x03(\tR\amembers\x12\x1a\n" +
 	"\bposition\x18\n" +
-	" \x01(\tR\bposition\"\xed\x01\n" +
+	" \x01(\tR\bposition\"\x86\x02\n" +
 	"\x15DatabaseControlResult\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x14\n" +
 	"\x05ready\x18\x02 \x01(\bR\x05ready\x12\x10\n" +
@@ -27067,7 +27077,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0flegacy_resolver\x18\x06 \x01(\bR\x0elegacyResolver\x12 \n" +
 	"\vlag_seconds\x18\xf0\x01 \x01(\x03R\n" +
 	"lagSeconds\x12\x1b\n" +
-	"\bupstream\x18\xd4\x02 \x01(\tR\bupstream\"\xb1\x01\n" +
+	"\bupstream\x18\xd4\x02 \x01(\tR\bupstream\x12\x17\n" +
+	"\x06paused\x18\xd5\x02 \x03(\tR\x06paused\"\xb1\x01\n" +
 	"\fSetWAFPlugin\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x16\n" +

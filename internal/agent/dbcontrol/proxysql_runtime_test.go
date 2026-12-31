@@ -72,13 +72,20 @@ func (p *proxysqlSim) sql(q string) string {
 		p.t.Fatalf("%s: %v", q, err)
 	}
 	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		p.t.Fatal(err)
+	}
 	var out []string
 	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
+		v, to := make([]string, len(cols)), make([]any, len(cols))
+		for i := range v {
+			to[i] = &v[i]
+		}
+		if err := rows.Scan(to...); err != nil {
 			p.t.Fatal(err)
 		}
-		out = append(out, v)
+		out = append(out, strings.Join(v, "\t"))
 	}
 	if err := rows.Err(); err != nil {
 		p.t.Fatalf("%s: %v", q, err)

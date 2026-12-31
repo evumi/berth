@@ -1471,8 +1471,15 @@ func (c *cluster) release(ctx context.Context, held []*core.Instance) {
 	_, target, _ := c.holdOp()
 	for _, p := range held {
 		if _, err := c.control(ctx, p, "proxy_resume", target, ""); err != nil {
+			c.mayBePaused(p)
 			c.r.event(ctx, "", "Warning: database proxy "+p.ID+" could not be stopped or resumed, so its clients wait until it stops: "+c.r.red.String(humanize(err)))
 		}
+	}
+}
+
+func (c *cluster) mayBePaused(ps ...*core.Instance) {
+	for _, p := range ps {
+		c.r.o.mayBePaused(p.ID)
 	}
 }
 
@@ -1661,16 +1668,19 @@ func (pgEngine) release(ctx context.Context, c *cluster) error {
 	var errs []error
 	for _, m := range c.members {
 		if m.PromotionPending {
+			c.mayBePaused(c.proxyList()...)
 			return errors.New("promotion outcome is unknown; proxies remain paused")
 		}
 	}
 	target := c.alias(c.primary())
 	for _, p := range c.proxyList() {
 		if _, err := c.control(ctx, p, "proxy_primary", target, ""); err != nil {
+			c.mayBePaused(p)
 			errs = append(errs, err)
 			continue
 		}
 		if _, err := c.control(ctx, p, "proxy_resume", "", ""); err != nil {
+			c.mayBePaused(p)
 			errs = append(errs, err)
 		}
 	}

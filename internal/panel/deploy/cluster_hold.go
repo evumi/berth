@@ -244,6 +244,7 @@ func (c *cluster) explainPause(ctx context.Context, err error) error {
 func (c *cluster) abandonHold(ctx context.Context, tried []*core.Instance) error {
 	for _, m := range c.members {
 		if m.PromotionPending {
+			c.mayBePaused(tried...)
 			return errors.New("promotion outcome is unknown; proxies remain paused")
 		}
 	}
@@ -251,7 +252,7 @@ func (c *cluster) abandonHold(ctx context.Context, tried []*core.Instance) error
 	for _, p := range tried {
 		if err := c.resumeProxy(ctx, p); err != nil {
 			errs = append(errs, stillPaused(p, err))
-			c.r.o.writeRouteUnknown(p.ID)
+			c.r.o.mayBePaused(p.ID)
 			c.r.event(ctx, "", fmt.Sprintf("Error: database proxy %s on node %s could not be resumed and may still be paused: queries through it wait. Berth keeps trying, and resumes it once the node answers.", p.ID, nodeName(c.nodes[p.NodeID])))
 		}
 	}
@@ -293,9 +294,6 @@ func (c *cluster) releaseHeld(ctx context.Context) (err error) {
 		if err = c.eng.release(ctx, c); err == nil {
 			return nil
 		}
-	}
-	for _, p := range c.proxyList() {
-		c.r.o.writeRouteUnknown(p.ID)
 	}
 	return err
 }

@@ -4547,7 +4547,7 @@ record to the last answer (at most a minute per check), sends nothing while a pr
 it is recorded as the primary or a replica (not `syncing`) and itself answers `status` in that role,
 so a former primary that is still writable never becomes a second writer. A member a switchover
 paused is `OFFLINE_SOFT`; one found so while nothing holds the slot was left by a deployment that did
-not finish, and is resumed the same way (`position` "paused"; an older agent does not report it). Failures are retried after 2 s, doubling up to
+not finish, and is resumed the same way (the result's `paused`; an older agent leaves it empty). Failures are retried after 2 s, doubling up to
 5 minutes (at once when a member of the database starts); the fifth in a row, the recovery and every
 correction are on the service's timeline. The read list is sent again after a start too. An agent
 without `proxy_members` cannot tell a parked member from a serving one, and resuming the primary

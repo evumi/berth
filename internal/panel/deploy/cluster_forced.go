@@ -642,6 +642,7 @@ func (o *Orchestrator) releaseProxies(ctx context.Context, p *promotionPlan, tar
 					break
 				}
 			}
+			o.mayBePaused(px.ID)
 			warn(err, "the proxy on node %s could not %s, so its clients may keep failing until it is repointed", px.NodeID, strings.TrimPrefix(op, "proxy_"))
 		}
 		switch {

@@ -2685,6 +2685,9 @@ message DatabaseControlResult {
   // status (postgres replica): the host its WAL receiver streams from (a member alias), "" when
   // it does not stream or the agent is older. A replica can stream from another replica.
   string upstream = 340;
+  // proxy_members (mysql): the members ProxySQL has paused (OFFLINE_SOFT). Older agents leave it
+  // empty.
+  repeated string paused = 341;
 }
 
 // A disabled command stops and removes the plugin. Profiles remain independently fail-closed.

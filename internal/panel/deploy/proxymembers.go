@@ -363,7 +363,7 @@ func (o *Orchestrator) settleProxyMembers(ctx context.Context, k redisTarget, p 
 	return nil
 }
 
-// resumeParked resumes the members of want that proxy p has parked and returns those it is known
+// resumeParked resumes the members of want that proxy p has parked or paused and returns those it is known
 // to have brought back. With an agent before proxy_members it resumes each once after the proxy
 // started, adding it to resumed.
 func (o *Orchestrator) resumeParked(ctx context.Context, p core.Instance, want []string, roles map[string]core.DBMember, inst map[int]*core.Instance, started bool, resumed map[string]bool) (back []string, err error) {
@@ -406,18 +406,18 @@ func (o *Orchestrator) resumeParked(ctx context.Context, p core.Instance, want [
 	return slices.DeleteFunc(sent, func(a string) bool { return slices.Contains(left, a) }), errors.Join(errs...)
 }
 
-// parkedMembers asks proxy p which of want it has parked, in want's order; known is false when
+// parkedMembers asks proxy p which of want it has parked or paused, in want's order; known is false when
 // its agent is too old to tell.
 func (o *Orchestrator) parkedMembers(ctx context.Context, p core.Instance, want []string) (parked []string, known bool, err error) {
 	// The target is for older agents only: without one they refuse the request for that instead.
-	res, err := o.memberControlAt(ctx, "mysql", &p, "proxy_members", want[0], "paused", want)
+	res, err := o.memberControl(ctx, "mysql", &p, "proxy_members", want[0], want)
 	if err != nil {
 		if strings.Contains(err.Error(), "does not support proxy_members") {
 			return nil, false, nil
 		}
 		return nil, false, err
 	}
-	got := strings.Split(res.GetPosition(), ",")
+	got := append(strings.Split(res.GetPosition(), ","), res.GetPaused()...)
 	return slices.DeleteFunc(slices.Clone(want), func(a string) bool { return !slices.Contains(got, a) }), true, nil
 }
 

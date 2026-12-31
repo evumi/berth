@@ -254,12 +254,18 @@ func (o *Orchestrator) resumeLeftPaused(ctx context.Context, k redisTarget, p co
 	return nil
 }
 
-// writeRouteUnknown has the next pass look at proxy id in full, a pause included.
-func (o *Orchestrator) writeRouteUnknown(id string) {
+// mayBePaused has the next passes look at proxy id in full: whoever paused it could not resume it.
+func (o *Orchestrator) mayBePaused(id string) {
 	o.rr.mu.Lock()
 	delete(o.rr.write, id)
 	o.rr.mu.Unlock()
 	o.kickReadRoutes()
+	o.pm.mu.Lock()
+	if e := o.pm.seen[id]; e != nil {
+		o.pm.seen[id] = e.again()
+	}
+	o.pm.mu.Unlock()
+	o.kickProxyMembers()
 }
 
 // sendWriteRoute points proxy p at target. The service's slot is held.
