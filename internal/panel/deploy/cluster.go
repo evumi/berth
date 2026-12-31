@@ -265,6 +265,9 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 	if err := c.recoverPrimary(ctx); err != nil {
 		return err
 	}
+	// The primary serves. Clients of a proxy that an interrupted deployment left paused must not
+	// wait until this one is done with the replicas.
+	r.o.resumeLeftBehind(ctx, r)
 	switch {
 	case len(legacy) > 0:
 		if err := c.migrate(ctx, legacy); err != nil {

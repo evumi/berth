@@ -4320,7 +4320,7 @@ only a new or changed member count is checked, so an existing two-member cluster
     resumed, all at the same time, each up to three times, and the deployment fails naming the databases whose
     transactions were in the way. A proxy that could not be resumed is named in
     the deployment's error and events; the write route pass keeps trying to resume it ("Write
-    route" below), and so does the next deployment before it checks anything. A proxy whose primary could not be written, or with a promotion pending, is never
+    route" below), and so does the next deployment before it replaces a replica. A proxy whose primary could not be written, or with a promotion pending, is never
     resumed. A proxy that answers "already paused" counts as drained only once `SHOW SERVERS` is
     empty.
   - Berth never ends a session or a transaction to get a pause through. Session pooling has its own
@@ -4479,10 +4479,10 @@ file or a wrong loaded route is written and reloaded, then all of it is verified
 whether it is paused (`proxy_activity`): a deployment that pauses a proxy holds the slot, so a pause
 found here was left by one that did not finish (the panel stopped, the node was away). A panel start, a
 returning node, a new container and a resume that failed all make the next check a first one. It is not
-asked every 10 minutes: the question runs clients in the proxy. It has 15 s in all, because a forced
-promotion waits for the slot. The proxy is pointed at the primary and
-resumed, and the timeline says so. The retry of an interrupted deployment does the same while it waits
-for a node, because it holds the slot. The minute check (`position` "quick") reads the two files and runs no
+asked every 10 minutes: the question runs clients in the proxy. All that is sent to one proxy has 75 s,
+because a forced promotion waits for the slot. The proxy is pointed at the primary and resumed, and the
+timeline says so. A deployment holds the slot, so it does the same itself: while it waits for a node,
+and once the primary serves, before it touches a replica. The minute check (`position` "quick") reads the two files and runs no
 client while they match; the full one runs every 10 minutes, except under a PgBouncer PID 1, which
 does not reap. A failure is retried after 15 s, doubling up to 5 minutes (at once when a container of
 the database starts); the third in a row, the recovery and every correction are on the service's

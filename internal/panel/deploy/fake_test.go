@@ -437,6 +437,9 @@ func (e *tenv) start(opts ...envOpt) {
 		router.SetEdge(e.edge)
 	}
 	cfg := Config{
+		// The proxy passes, and the look for paused proxies when a deployment starts, add commands to
+		// the ones a test counts: their own tests turn them on.
+		ReadRouteInterval:     -1,
 		RuntimeHealthInterval: -1, DataDir: e.dir, PollInterval: 20 * time.Millisecond, CancelPoll: 10 * time.Millisecond, RouteRetry: 10 * time.Millisecond,
 		Sleep: func(ctx context.Context, d time.Duration) error { return ctx.Err() },
 	}

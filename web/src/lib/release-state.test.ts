@@ -1,9 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { isDown } from './release-state'
+import { isDown, usersUnaffected } from './release-state'
 import type { ServiceEnvStatus } from './types'
 
 const env = (x: Partial<ServiceEnvStatus>): ServiceEnvStatus =>
   ({ environment_id: 'env_1', name: 'production', kind: 'production', status: 'failed', live_deployment_id: 'dep_1', instances: 1, ...x }) as ServiceEnvStatus
+
+describe('usersUnaffected', () => {
+  it('needs a serving version that every ingress reaches', () => {
+    expect(usersUnaffected(env({}), false, false)).toBe(true)
+    expect(usersUnaffected(env({}), false, true)).toBe(false)
+    expect(usersUnaffected(env({ instances: 0 }), false, false)).toBe(false)
+    expect(usersUnaffected(env({ ingress_outages: [{} as never] }), false, false)).toBe(false)
+  })
+})
 
 describe('isDown', () => {
   it.each([

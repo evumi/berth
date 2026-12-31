@@ -96,8 +96,8 @@ func (st *envStatus) setDeployment(d *core.Deployment) {
 }
 
 // setRuntime counts what serves the live deployment and sets runtime_status. ins are the
-// environment's active instances of the service on nodes that serve (onServingNodes), members its
-// database cluster members.
+// environment's active instances of the service (after markGone), members its database cluster
+// members.
 func (st *envStatus) setRuntime(svc *core.Service, kind core.EnvKind, live *core.Deployment, ins []core.Instance, members []core.DBMember) {
 	// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
 	idle := svc.Paused || (svc.Sleeping && kind == core.EnvProduction)
@@ -134,7 +134,7 @@ func (st *envStatus) setRuntime(svc *core.Service, kind core.EnvKind, live *core
 		return
 	}
 	// An instance with a health reason (runtime probe failing, restarts spent, stopped
-	// outside Berth) is not counted, and makes a background service degraded as well.
+	// outside Berth, its node gone) is not counted, and makes a background service degraded as well.
 	failing := false
 	for _, in := range ins {
 		if in.DeploymentID != live.ID || in.State != core.InstanceHealthy {
@@ -154,14 +154,24 @@ func (st *envStatus) setRuntime(svc *core.Service, kind core.EnvKind, live *core
 	}
 }
 
-// onServingNodes leaves out the instances of nodes that are gone, as the route tables do: their
-// rows stay healthy, because nobody is there to report otherwise.
-func onServingNodes(clock presence.Clock, nodes []core.Node, ins []core.Instance) []core.Instance {
+// nodeGone is the health reason markGone gives; it is never stored.
+const nodeGone = "node gone"
+
+// markGone gives the instances of nodes that no longer serve a health reason, so that they do not
+// count, as in the route tables: their rows stay healthy, because nobody is there to report
+// otherwise.
+func markGone(clock presence.Clock, nodes []core.Node, ins []core.Instance) []core.Instance {
 	gone := map[string]bool{}
 	for _, n := range nodes {
 		gone[n.ID] = !clock.Serving(n)
 	}
-	return slices.DeleteFunc(slices.Clone(ins), func(i core.Instance) bool { return gone[i.NodeID] })
+	ins = slices.Clone(ins)
+	for i := range ins {
+		if gone[ins[i].NodeID] {
+			ins[i].HealthReason = nodeGone
+		}
+	}
+	return ins
 }
 
 func (s *server) presence() presence.Clock {
@@ -391,7 +401,7 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 			if err != nil {
 				return envStatus{}, err
 			}
-			ins = onServingNodes(ps.clock, nodes, ins)
+			ins = markGone(ps.clock, nodes, ins)
 		}
 		st.setRuntime(svc, e.Kind, live, ins, ps.members[k])
 	}
@@ -464,7 +474,7 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 			if err != nil {
 				return st, err
 			}
-			ins = onServingNodes(s.presence(), nodes, ins)
+			ins = markGone(s.presence(), nodes, ins)
 		}
 		st.setRuntime(svc, e.Kind, live, ins, members)
 	}

@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -32,9 +33,13 @@ const (
 	writeRouteCheck = time.Minute
 	// writeRouteVerify is how often it is also proven with connections through the proxy.
 	writeRouteVerify = 10 * time.Minute
-	// resumeLimit bounds a look for a pause left behind: with the check after it, the slot must be
-	// free again before a forced promotion stops waiting for it (promotionSlotWait).
-	resumeLimit = 15 * time.Second
+	// writeRouteLimit bounds everything sent to one proxy: the slot must be free again before a
+	// forced promotion stops waiting for it (promotionSlotWait). It is not shorter, because an
+	// agent finishes an operation that the panel gave up, and then without the slot.
+	writeRouteLimit = 75 * time.Second
+	// pausedAskWait bounds the question whether a proxy is paused. The answer looks at every server
+	// behind it too: one that hangs must not use up the time for the resume.
+	pausedAskWait = 8 * time.Second
 	// writeRouteNote is how many failures in a row put it on the service's timeline.
 	writeRouteNote = 3
 	// writeRouteParallel bounds the databases calibrated at once: one that hangs must not
@@ -234,12 +239,8 @@ func (o *Orchestrator) settleWriteRoute(ctx context.Context, k redisTarget) erro
 // going on, and target is the settled primary, which answers as one. An agent that cannot tell
 // whether the proxy is paused is told to resume it anyway, which changes nothing for one that runs.
 func (o *Orchestrator) resumeLeftPaused(ctx context.Context, k redisTarget, p core.Instance, target string, aliases []string) error {
-	ctx, cancel := context.WithTimeout(ctx, resumeLimit)
-	defer cancel()
 	var act core.ProxyActivity
-	// The answer looks at every server behind the proxy too: one that hangs must not use up the
-	// time for the resume.
-	ask, stop := context.WithTimeout(ctx, resumeLimit/2)
+	ask, stop := context.WithTimeout(ctx, pausedAskWait)
 	defer stop()
 	res, err := o.memberControl(ask, "postgres", &p, "proxy_activity", "", aliases)
 	if err == nil {
@@ -307,13 +308,17 @@ func (o *Orchestrator) sendWriteRoute(ctx context.Context, k redisTarget, p core
 	}
 	var res *agentpb.DatabaseControlResult
 	var err error
+	lctx, cancel := context.WithTimeout(ctx, writeRouteLimit)
+	defer cancel()
 	if unknown {
-		if err = o.resumeLeftPaused(ctx, k, p, target, aliases); err != nil {
+		if err = o.resumeLeftPaused(lctx, k, p, target, aliases); err != nil {
 			err = fmt.Errorf("it may still be paused: %w", err)
+		} else if end, _ := lctx.Deadline(); time.Until(end) < proxyRouteWait {
+			err = errors.New("no time is left to check the route") // it would outlive the slot
 		}
 	}
 	if err == nil {
-		res, err = o.memberControlAt(ctx, "postgres", &p, op, target, position, aliases)
+		res, err = o.memberControlAt(lctx, "postgres", &p, op, target, position, aliases)
 	}
 	if err != nil && ctx.Err() != nil {
 		o.rr.mu.Lock()

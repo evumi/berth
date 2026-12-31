@@ -214,3 +214,35 @@ func TestWaitingRetryResumesProxies(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// The deployment after a panel restart resumes the proxies before it replaces a replica, which may
+// take long: it holds the service, so nothing else can.
+func TestRetryResumesProxiesFirst(t *testing.T) {
+	w := newWriteEnv(t, 2)
+	paused := pausable(w, false)
+	w.o.cfg.ReadRouteInterval = time.Hour
+	w.set(func() {
+		for _, p := range w.proxies() {
+			paused[p.ContainerID] = true
+		}
+	})
+	inner, replaced := w.agents.hook, 0
+	w.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetRun() != nil {
+			w.set(func() {
+				replaced++
+				if len(paused) != 0 {
+					t.Errorf("%d proxies are paused while a replica is replaced", len(paused))
+				}
+			})
+		}
+		if m.GetDatabaseControl().GetOp() == "proxy_pause" { // far enough: the replica is done
+			return nil, errors.New("enough"), true
+		}
+		return inner(node, m)
+	})
+	w.wait(w.queue("svc_pg", nil).ID, core.DeployFailed)
+	if replaced == 0 {
+		t.Error("no replica was replaced; this test needs one")
+	}
+}

@@ -25,7 +25,7 @@ import { q, serviceStatusFor } from '@/lib/queries'
 import type { Deployment, Instance } from '@/lib/types'
 import { isTerminal } from '@/lib/types'
 import { statusKey } from '@/lib/release'
-import { servingAfterFailedDeploy } from '@/lib/release-state'
+import { usersUnaffected } from '@/lib/release-state'
 import { cn, shortId, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
@@ -140,7 +140,7 @@ function OverviewTab() {
               org={org}
               dep={current}
               isCurrentLive={current.id === liveId}
-              oldServes={servingAfterFailedDeploy(summary && serviceStatusFor(summary, env.id), isStatic) && !hasDatabaseMembers(svc)}
+              oldServes={usersUnaffected(summary && serviceStatusFor(summary, env.id), isStatic, hasDatabaseMembers(svc))}
               canWrite={canOperateEnv(env.kind)}
               skipBuild={svc.source.type !== 'git' || (isStatic && !svc.source.repo_url)}
             />

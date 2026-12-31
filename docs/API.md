@@ -432,7 +432,7 @@ environments receive a code during migration; API identifiers remain unchanged.
 `instances` counts healthy live-deployment instances eligible for traffic. For services with
 an application port, `runtime_status` is `unhealthy` when none are available, or `degraded`
 when fewer than the configured replicas are available. An instance on a node that is gone
-(disconnected for longer than the offline grace, or taken offline) is not counted. An instance that carries a `health_reason` (below) is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
+(disconnected for longer than the offline grace, or taken offline), or that carries a `health_reason` (below), is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
 remains the historical latest deployment outcome; it must not be used as current readiness.
 
 `last_failure` is `{deployment_id, at, reason?}`, present only when that latest deployment

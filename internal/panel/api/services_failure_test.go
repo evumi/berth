@@ -60,6 +60,7 @@ func TestServiceSummaryRuntimeAndReleaseState(t *testing.T) {
 		instances []inst
 		failed    bool // a newer deployment failed
 		noLive    bool
+		worker    bool // no port
 		pending   bool // the outcome of a promotion is not known
 		wantCount int
 		want      string // runtime_status
@@ -84,6 +85,7 @@ func TestServiceSummaryRuntimeAndReleaseState(t *testing.T) {
 			instances: []inst{healthy(0), healthy(1), proxy}, failed: true, pending: true, wantCount: 2, want: "unhealthy"},
 		{name: "failed deploy, node lost", instances: []inst{on("nod_lost", healthy(0))}, failed: true, want: "unhealthy"},
 		{name: "failed deploy, node reconnecting", instances: []inst{on("nod_back", healthy(0))}, failed: true, wantCount: 1},
+		{name: "failed deploy, background service on a lost node", worker: true, instances: []inst{on("nod_lost", healthy(0))}, failed: true, want: "unhealthy"},
 		{name: "one of two nodes lost", replicas: 2, instances: []inst{healthy(0), on("nod_lost", healthy(0))}, wantCount: 1, want: "degraded"},
 		{name: "cluster, node of the primary lost", kind: "postgres", replicas: 2, members: two,
 			instances: []inst{on("nod_lost", healthy(0)), healthy(1), proxy}, failed: true, wantCount: 1, want: "unhealthy"},
@@ -97,6 +99,9 @@ func TestServiceSummaryRuntimeAndReleaseState(t *testing.T) {
 	for i, tc := range cases {
 		svc := &core.Service{ProjectID: w.project, Slug: "s" + string(rune('a'+i)), Name: tc.name, Port: 5432,
 			Replicas: max(tc.replicas, 1), Source: core.Source{Type: core.SourceImage, Image: "x:1"}}
+		if tc.worker {
+			svc.Port = 0
+		}
 		if tc.kind != "" {
 			svc.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: tc.kind}
 		}
