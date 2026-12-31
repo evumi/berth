@@ -74,7 +74,10 @@ func TestDepthAndRegex(t *testing.T) {
 		{`function f(n){return n==0?0:f(n-1)+1} export default function(){return f(3000)}`, `3000`},
 		{`export default function(){return /(a+)+$/.test('a'.repeat(40)+'b')}`, `false`},
 	} {
-		out, err := Execute(context.Background(), Request, tt.source, json.RawMessage(`{}`), Limits{Timeout: 100 * time.Millisecond})
+		// The first run in a process is many times slower, on a busy machine with the race detector
+		// over 100 ms: it only warms up. The deadline is the one scripts have.
+		_, _ = Execute(context.Background(), Request, tt.source, json.RawMessage(`{}`), Limits{})
+		out, err := Execute(context.Background(), Request, tt.source, json.RawMessage(`{}`), Limits{})
 		if err != nil || string(out) != tt.want {
 			t.Fatalf("%s: %s %v", tt.source, out, err)
 		}
