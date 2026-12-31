@@ -166,6 +166,14 @@ func TestEventsAroundAnEngineRestart(t *testing.T) {
 			a.expect(t, "die web 137 missed", "die job 137 missed")
 			recovered(t, a, "job", RecoverStarted)
 		}},
+		{name: "SIGKILL, connected again before it serves", run: func(t *testing.T, e *enginefake.Engine, a *eventsAgent) {
+			e.SocketActivated()
+			e.Kill()
+			within(t, "the agent to connect", e.Waiting)
+			e.Boot()
+			a.expect(t, "die web 137 missed", "die job 137 missed")
+			recovered(t, a, "web", RecoverStarted)
+		}},
 		{name: "stopped by an operator", run: func(t *testing.T, e *enginefake.Engine, a *eventsAgent) {
 			e.OperatorStop("c-web")
 			a.expect(t, "die web", "stop web")

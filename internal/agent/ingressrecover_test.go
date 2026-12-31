@@ -262,6 +262,13 @@ func TestIngressRecoveryAcrossEngineRestarts(t *testing.T) {
 			e.Crash()
 			up(t, e, 1)
 		}},
+		{"killed, connected again before it serves", func(t *testing.T, e *enginefake.Engine, _ *watchedIngress, _ string) {
+			e.SocketActivated()
+			e.Kill()
+			waitUntil(t, "the agent to connect", e.Waiting)
+			e.Boot()
+			up(t, e, 1)
+		}},
 		{"other containers take long to stop", func(t *testing.T, e *enginefake.Engine, p *watchedIngress, _ string) {
 			e.CloseAPI()
 			e.StopContainers()

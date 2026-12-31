@@ -59,13 +59,21 @@ func EngineProbe(cfg engine.Config) Probe {
 }
 
 // Subscribe opens the event stream of the containers in f. An exit from opened on is on the
-// stream; the caller looks for earlier ones itself. dockerd answers before it subscribes, so an
-// event could fall between the two if it were not asked for those since opened, which it takes
-// from its memory. opened is zero with Podman: a repeated exit does no harm there, because who
-// stopped a container is read from the container.
+// stream; the caller looks for earlier ones itself. opened is a moment at which the engine
+// served: with systemd's docker.socket a connection made while dockerd starts waits until it
+// serves, and before that dockerd stops the containers a crash left running, which it would
+// otherwise replay as stops of an operator. dockerd answers before it subscribes, so an event
+// could fall between the two if it were not asked for those since opened, which it takes from its
+// memory. opened is zero with Podman: a repeated exit does no harm there, because who stopped a
+// container is read from the container.
 func Subscribe(ctx context.Context, cli *client.Client, kind engine.Kind, f client.Filters) (res client.EventsResult, opened time.Time) {
 	opts := client.EventsListOptions{Filters: f.Add("type", string(events.ContainerEventType))}
 	if kind != engine.Podman {
+		if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
+			errs := make(chan error, 1)
+			errs <- err
+			return client.EventsResult{Err: errs}, time.Time{}
+		}
 		opened = time.Now()
 		opts.Since = opened.UTC().Format(time.RFC3339Nano)
 	}

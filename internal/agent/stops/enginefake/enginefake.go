@@ -39,6 +39,10 @@ type Engine struct {
 	BeforeSubscribe func()
 
 	mu         sync.Mutex
+	up         *sync.Cond // serving or gone changed
+	socket     bool
+	gone       bool
+	waiting    int
 	podman     bool
 	serving    bool
 	containers []*Container
@@ -65,18 +69,33 @@ type stream struct {
 func New(t testing.TB, containers ...Container) *Engine {
 	t.Helper()
 	e := &Engine{serving: true}
+	e.up = sync.NewCond(&e.mu)
 	for _, c := range containers {
 		c.Status, c.Started = container.StateRunning, time.Now()
 		e.containers = append(e.containers, &c)
 	}
 	srv := httptest.NewServer(e)
 	e.URL = srv.URL
-	t.Cleanup(func() { e.Kill(); srv.Close() })
+	t.Cleanup(func() {
+		e.Kill()
+		e.mu.Lock()
+		e.gone = true
+		e.up.Broadcast()
+		e.mu.Unlock()
+		srv.Close()
+	})
 	return e
 }
 
 // Podman makes the engine leave stop events out and record who stopped a container instead.
 func (e *Engine) Podman() { e.mu.Lock(); e.podman = true; e.mu.Unlock() }
+
+// SocketActivated makes a request to an engine that does not serve wait for the next one, as
+// systemd's docker.socket does.
+func (e *Engine) SocketActivated() { e.mu.Lock(); e.socket = true; e.mu.Unlock() }
+
+// Waiting reports a request that waits for the engine to serve.
+func (e *Engine) Waiting() bool { e.mu.Lock(); defer e.mu.Unlock(); return e.waiting > 0 }
 
 // OperatorStop is `docker stop` or `podman stop`.
 func (e *Engine) OperatorStop(id string) { e.mu.Lock(); defer e.mu.Unlock(); e.stopLocked(e.find(id)) }
@@ -119,16 +138,22 @@ func (e *Engine) Kill() {
 	e.streams = nil
 }
 
-// Boot starts the engine again: containers it finds running are stopped before it serves.
+// Boot starts the engine again: containers it finds running are stopped before it serves, and
+// their events are in its memory from then on.
 func (e *Engine) Boot() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.past = nil
 	for _, c := range e.containers {
 		if c.Status == container.StateRunning {
-			c.Status, c.ExitCode, c.Finished = container.StateExited, 137, time.Now()
+			e.exitLocked(c, 137)
+			if !e.podman {
+				e.sendLocked(c, events.ActionStop)
+			}
 		}
 	}
-	e.serving, e.past = true, nil
+	e.serving = true
+	e.up.Broadcast()
 }
 
 // Remove deletes a container; Add puts one in its place.
@@ -248,6 +273,11 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	if p == "/_ping" {
 		e.pings++
+	}
+	for e.socket && !e.serving && !e.gone {
+		e.waiting++
+		e.up.Wait()
+		e.waiting--
 	}
 	if !e.serving {
 		http.Error(w, `{"message":"the daemon does not run"}`, http.StatusServiceUnavailable)
