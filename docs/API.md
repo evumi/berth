@@ -5609,12 +5609,23 @@ network access (bosund cannot use an HTTP proxy, so `allowlist` does not work). 
 512`. The default organization quotas fit four running machines (`max_sandbox_memory_mb` 8192) and five
 in all (`max_sandbox_storage_gb` 50). The images are published for `linux/amd64` and are placed on amd64 nodes only.
 
-The `bosun-claude-code` image does not contain Claude Code, which is not open source. Each machine
-downloads the version the image names from Anthropic's npm package (`registry.npmjs.org`) when
-`bosun daemon` first starts, checks it against the checksum in the image and keeps it on the volume
-(`~/.local/share/berth/claude-code`). Later starts do not download again; a new image with another
-version does. Until the download is done `claude` waits for it, and after a failed one the next use
-tries again.
+The `bosun-claude-code` image does not contain Claude Code, which is not open source. Each time
+`bosun daemon` starts, the machine looks up the latest version in Anthropic's npm package
+(`registry.npmjs.org`), downloads it in the background if it does not have it, checks it against the
+checksum npm publishes and that it runs, and then switches to it. It is kept on the volume
+(`~/.local/share/berth/claude-code`) together with the version before it, which running sessions may
+still use. `claude` waits only for the very first download. When a version cannot be downloaded or
+checked, the installed one stays in use and the next start tries again. To upgrade a machine without
+restarting it, run `install-claude-code` in the sandbox.
+
+Both images are rebuilt within a day of a Bosun or Codex release and published once they pass their
+checks. A sandbox created from one of these templates stores the digest the template's tag names at
+that moment (`ghcr.io/evumi/berth-sandbox-bosun-codex@sha256:...`), so its `image` changes only when
+it is changed. To upgrade a stopped machine, `PATCH` it with `{"template": "bosun-codex"}` and start
+it; `image` in the response is the new reference. To go back, stop it and `PATCH` it with
+`{"image": "<the previous reference>"}`: published images are not deleted. The volume and the sandbox
+ID stay. If ghcr.io does not answer, `PATCH` succeeds and leaves `image` as it was, and a new sandbox
+stores the tag.
 
 In `bosun-codex` sandboxes that run under gVisor on Docker, unprivileged programs may create user
 namespaces, so that Codex can confine its own commands with bubblewrap. No capability is added, and

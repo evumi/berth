@@ -77,7 +77,7 @@ berth sandbox terminal --sandbox sbx_01abc --shell bash
 | Run code in a particular language | `python`, `node`, `bun`, `go`, `rust` |
 | Get an ordinary Linux | `base` (Ubuntu), `debian`, `alpine` (smallest, starts fastest), `arch`, `void` |
 
-`bosun-claude-code` downloads Claude Code from Anthropic the first time a machine starts, so the first start needs internet access. The program stays on the machine's volume.
+`bosun-claude-code` gets the latest Claude Code from Anthropic each time a machine starts, so the first start needs internet access. If an upgrade fails, the machine keeps the version it has. To upgrade without a restart, run `install-claude-code` in the sandbox.
 
 If none fits, use any image, for example `--image ghcr.io/acme/tool:1.2`. The image must contain `/bin/sh` and `sleep`.
 

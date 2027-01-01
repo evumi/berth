@@ -3,6 +3,9 @@
 #   docker buildx build --platform linux/amd64 --target claude-code images/sandbox-bosun
 #   docker buildx build --platform linux/amd64 --target codex       images/sandbox-bosun
 #
+# The versions below are defaults for a local build. Published images get the newest releases from
+# latest.sh, every day and with every push (.github/workflows/sandbox-images.yml).
+#
 # linux/amd64 only. Everything is installed under /usr/local and /opt: Berth mounts the sandbox
 # volume over /home/user, which hides whatever the image has there.
 
@@ -59,17 +62,13 @@ ENV HOME=/home/user \
 WORKDIR /home/user
 CMD ["/bin/bash"]
 
-# Claude Code is proprietary, so the image only knows its version and checksum: the machine
-# downloads it from Anthropic into the sandbox volume when bosund first starts.
+# Claude Code is proprietary, so it is not in the image: at every start of bosund the machine gets
+# the latest version from Anthropic's npm package and keeps it on the sandbox volume.
 FROM base AS claude-code
-ARG CLAUDE_CODE_VERSION=2.1.358
-ARG CLAUDE_CODE_INTEGRITY=sha512-hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA==
 COPY --from=fetch-bosun /out/usr/local/bin/bosun /usr/local/lib/bosun/bosun
 COPY --from=fetch-bosun /out/usr/local/share/ /usr/local/share/
 COPY --chmod=0755 claude-code/ /usr/local/bin/
-RUN mkdir -p /usr/local/share/claude-code \
-    && printf 'VERSION=%s\nINTEGRITY=%s\n' "$CLAUDE_CODE_VERSION" "$CLAUDE_CODE_INTEGRITY" > /usr/local/share/claude-code/release
-# The image is replaced as a whole; an updater would install a second copy into the user's volume.
+# install-claude-code upgrades it; the built-in updater would install a second copy elsewhere.
 ENV DISABLE_AUTOUPDATER=1 \
     DISABLE_UPDATES=1
 USER 1000:1000

@@ -98,9 +98,9 @@ They are separate programs that Berth starts in a sandbox; Berth itself stays Ap
 
 | Image | Program | License | Source |
 |---|---|---|---|
-| `ghcr.io/evumi/berth-sandbox-bosun-claude-code`, `ghcr.io/evumi/berth-sandbox-bosun-codex` | Bosun 0.1.18 | AGPL-3.0-only | https://github.com/bosun-hq/bosun/tree/v0.1.18 |
-| Not in an image: machines of `ghcr.io/evumi/berth-sandbox-bosun-claude-code` download it from Anthropic's npm package on first start | Claude Code 2.1.358 | Proprietary, © Anthropic PBC. Not open source; use is subject to [Anthropic's legal agreements](https://code.claude.com/docs/en/legal-and-compliance) | npm `@anthropic-ai/claude-code-linux-x64` |
-| `ghcr.io/evumi/berth-sandbox-bosun-codex` | Codex CLI 0.180.0 (without its voice component) | Apache-2.0 | https://github.com/openai/codex/tree/rust-v0.180.0 |
+| `ghcr.io/evumi/berth-sandbox-bosun-claude-code`, `ghcr.io/evumi/berth-sandbox-bosun-codex` | Bosun | AGPL-3.0-only | https://github.com/bosun-hq/bosun, at the tag in `/usr/local/share/licenses/bosun/SOURCE` |
+| Not in an image: machines of `ghcr.io/evumi/berth-sandbox-bosun-claude-code` download the latest version from Anthropic's npm package when they start | Claude Code | Proprietary, © Anthropic PBC. Not open source; use is subject to [Anthropic's legal agreements](https://code.claude.com/docs/en/legal-and-compliance) | npm `@anthropic-ai/claude-code-linux-x64` |
+| `ghcr.io/evumi/berth-sandbox-bosun-codex` | Codex CLI (without its voice component) | Apache-2.0 | https://github.com/openai/codex, at the tag `rust-v` and the version `codex --version` prints |
 
 Both images are based on `ubuntu:24.04`, whose packages keep their own licenses
 (`/usr/share/doc/*/copyright`).
