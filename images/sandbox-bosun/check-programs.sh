@@ -80,7 +80,7 @@ before="$(date +%s)"
 starts 98.4.0
 [ "$(($(date +%s) - before))" -lt 35 ] || fail "a hanging lookup held up bosund"
 unset SLOW
-pkill -f install-program || true
+pkill -KILL -f install-program || true # a shell handles TERM only once its curl has ended
 bosun_is 98.4.0
 
 # An empty file, as after a crash of the host, is installed again.
