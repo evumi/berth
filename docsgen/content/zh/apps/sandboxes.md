@@ -73,8 +73,11 @@ berth sandbox terminal --sandbox sbx_01abc --shell bash
 |---|---|
 | 让 AI 分析数据、画图。变量会保留到下一次运行 | `code-interpreter` |
 | 在沙箱里运行 Claude Code 或 Codex | `claude-code`、`codex` |
+| 一台长期运行的 [Bosun](https://github.com/bosun-hq/bosun) 机器 | `bosun-claude-code`、`bosun-codex` |
 | 运行某种语言的代码 | `python`、`node`、`bun`、`go`、`rust` |
 | 要一个普通的 Linux | `base`（Ubuntu）、`debian`、`alpine`（最小、启动最快）、`arch`、`void` |
+
+Bosun 机器每次启动时，都会从官方获取最新版的 Bosun，以及最新版的 Codex 或 Claude Code。升级失败时继续使用已有版本。镜像里不带 Claude Code，所以 `bosun-claude-code` 第一次启动需要联网。不想重启也能升级：在沙箱里运行 `install-codex` 或 `install-claude-code`。
 
 都不合适，可以用任意镜像，比如 `--image ghcr.io/acme/tool:1.2`。镜像里要有 `/bin/sh` 和 `sleep`。
 
@@ -204,6 +207,37 @@ berth sandbox start --sandbox sbx_01abc
 ```
 
 文件放在服务器的磁盘上，没有 24 小时的限制。`--idle-action stop` 让它闲置时停下来，而不是删掉。用 `kill` 销毁，文件还是会没有。
+
+停止失败或服务器断线时，文件和密钥都会保留，Berth 稍后再试。
+
+#### 开机自动运行一个程序
+
+给沙箱指定一个启动进程，创建后和每次启动后都会自动运行。它退出后会重新拉起，间隔从 1 秒逐步延长到 60 秒：
+
+```bash
+berth sandbox create --name worker --image ghcr.io/acme/worker:1.2 \
+  --storage-mode volume --lifecycle-mode persistent --idle-action stop \
+  --startup '{"argv":["/usr/local/bin/worker","serve"],"restart":"always"}'
+```
+
+- `argv` 是参数数组，不经过 shell。密钥放在 `env` 里，不要写进 `argv`。
+- `restart` 可以是 `never`、`on-failure` 或 `always`。
+- 停止沙箱时，程序会先收到 TERM 信号，最多有 20 秒收尾。
+- 状态、退出码和重启次数在沙箱详情里看。
+
+启动进程在后台运行**不算活动**，沙箱闲置后照样会停。要让它一直开着，定时运行 `berth sandbox timeout` 续期。
+
+#### 更换镜像
+
+先停止，再换镜像，然后启动。文件和沙箱 ID 都不变：
+
+```bash
+berth sandbox stop --sandbox sbx_01abc
+berth sandbox update --sandbox sbx_01abc --image ghcr.io/acme/worker:1.3
+berth sandbox start --sandbox sbx_01abc
+```
+
+新镜像拉不下来也不会丢文件，换回旧镜像再启动就行。
 
 ### 暂停和恢复
 
@@ -384,12 +418,15 @@ berth org update --max-sandboxes 20 --max-sandbox-cpu-milli 16000 --max-sandbox-
 | 没有可用的服务器 | 沙箱需要装了 gVisor 的工作服务器，见[安装 gVisor](/docs/platform/podman#gvisor) |
 | 写文件提示空间不足 | 调大 `--disk-mb`，同时调大 `--memory-mb`，或者用持久化沙箱 |
 | 沙箱自己消失了 | 闲置太久。调大 `--idle-timeout-seconds` |
+| 提示超出演示模式上限（`demo_limit`） | 这台面板开着演示模式。请平台管理员豁免你的组织 |
 | 不能停止 | 只有持久化沙箱能停止，普通沙箱只能销毁 |
 
 ## 给平台管理员 {#platform}
 
 - **想启动更快**：提前下载常用模板的镜像，只占磁盘。还可以预先准备几个空容器，每个大约占 20 到 50 MB 内存。
 - **服务器装不了 gVisor**：可以允许普通运行方式，但隔离会弱很多，只适合运行可信的代码。
+
+- **面板开着演示模式**：可以让某个组织不受沙箱规格上限的限制，令牌权限和组织配额照常检查。在**设置 → 平台 → 演示模式**里打开，或者运行 `berth platform demo-sandbox-exemption-set --org org_example --exempt=true`。
 
 ```bash
 berth platform sandbox-settings-set --prepull-templates python,node,alpine

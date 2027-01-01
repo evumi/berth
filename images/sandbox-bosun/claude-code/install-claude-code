@@ -1,0 +1,3 @@
+#!/bin/sh
+# Installs the latest Claude Code without waiting for bosund to start.
+exec /usr/local/lib/berth/install-program claude

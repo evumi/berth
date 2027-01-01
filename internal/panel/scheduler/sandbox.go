@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
@@ -19,6 +20,10 @@ var (
 	ErrNoSandboxEgressNode = errors.New("no worker node with sandbox egress firewall isolation is online")
 	// ErrInsufficientSandboxMemory means eligible sandbox workers exist but none has enough free memory.
 	ErrInsufficientSandboxMemory = errors.New("no eligible sandbox worker has enough free memory")
+	// ErrNoSandboxArchNode means no eligible sandbox worker has a CPU architecture the image runs on.
+	ErrNoSandboxArchNode = errors.New("no worker node with a CPU architecture this sandbox image supports is online")
+	// ErrNoSandboxStartupNode means no eligible sandbox worker supervises startup processes.
+	ErrNoSandboxStartupNode = errors.New("no worker node that supports sandbox startup processes is online; upgrade a worker agent")
 )
 
 // SandboxCaps reports live sandbox capabilities advertised by connected node agents.
@@ -39,6 +44,11 @@ type SandboxPlacementRequest struct {
 	// Persistent: the sandbox keeps its files until someone deletes it, so an Ephemeral node,
 	// which goes away with them, is not an option.
 	Persistent bool
+	// Architectures lists the GOARCH names the image runs on; empty means any. A node that has not
+	// reported its architecture does not match.
+	Architectures []string
+	// RequireStartup: the sandbox has a startup process, which older agents do not know.
+	RequireStartup bool
 }
 
 // SetSandboxCaps installs the live sandbox capability lookup. Call before scheduling sandboxes.
@@ -62,6 +72,15 @@ func (s *Scheduler) sandboxSupported(nodeID string) bool {
 func (s *Scheduler) sandboxEgressSupported(nodeID string) bool {
 	c := s.getSandboxCaps()
 	return c != nil && c.Sandboxes(nodeID) && c.SandboxEgressIsolation(nodeID)
+}
+
+func (s *Scheduler) sandboxStartupSupported(nodeID string) bool {
+	c, ok := s.getSandboxCaps().(interface{ SandboxStartup(nodeID string) bool })
+	return ok && c.SandboxStartup(nodeID)
+}
+
+func (req SandboxPlacementRequest) archAllowed(n core.Node) bool {
+	return len(req.Architectures) == 0 || slices.Contains(req.Architectures, n.Arch)
 }
 
 // PickSandboxNode selects a schedulable worker node that satisfies all sandbox security,
@@ -110,6 +129,19 @@ func (s *Scheduler) PickSandboxNode(ctx context.Context, req SandboxPlacementReq
 	}
 	if len(withSandboxes) == 0 {
 		return core.Node{}, fmt.Errorf("%w: %w", ErrNoSandboxNode, ErrNoNode)
+	}
+
+	if len(req.Architectures) > 0 {
+		withSandboxes = slices.DeleteFunc(withSandboxes, func(n core.Node) bool { return !req.archAllowed(n) })
+		if len(withSandboxes) == 0 {
+			return core.Node{}, fmt.Errorf("%w: %w", ErrNoSandboxArchNode, ErrNoNode)
+		}
+	}
+	if req.RequireStartup {
+		withSandboxes = slices.DeleteFunc(withSandboxes, func(n core.Node) bool { return !s.sandboxStartupSupported(n.ID) })
+		if len(withSandboxes) == 0 {
+			return core.Node{}, fmt.Errorf("%w: %w", ErrNoSandboxStartupNode, ErrNoNode)
+		}
 	}
 
 	withRuntime := withSandboxes
@@ -181,6 +213,12 @@ func (s *Scheduler) pickPinnedSandboxNode(nodes []core.Node, regions []string, r
 	}
 	if !s.sandboxSupported(n.ID) {
 		return core.Node{}, fmt.Errorf("node %s does not support sandboxes: %w: %w", nodeLabel(n), ErrNoSandboxNode, ErrNoNode)
+	}
+	if !req.archAllowed(n) {
+		return core.Node{}, fmt.Errorf("node %s has an unsupported CPU architecture: %w: %w", nodeLabel(n), ErrNoSandboxArchNode, ErrNoNode)
+	}
+	if req.RequireStartup && !s.sandboxStartupSupported(n.ID) {
+		return core.Node{}, fmt.Errorf("node %s does not support sandbox startup processes: %w: %w", nodeLabel(n), ErrNoSandboxStartupNode, ErrNoNode)
 	}
 	if req.RequireRunsc && !n.Runsc {
 		return core.Node{}, fmt.Errorf("node %s does not have gVisor (runsc): %w: %w", nodeLabel(n), ErrNoRunscNode, ErrNoNode)

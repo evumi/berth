@@ -57,6 +57,16 @@ type SandboxStore interface {
 	// is allowed in any state so stop/expire/reconcile paths can wipe stale preview routes.
 	UpdateSandboxPreviewPorts(ctx context.Context, id string, ports []core.SandboxPreviewPort) error
 	ClearSandboxSecrets(ctx context.Context, id string) error
+	// ReleaseSandboxVolume clears volume_name, sets the final status (stopped or expired), clears
+	// the sealed secrets and records the removal for its node, in one transaction: an explicit kill or delete (or an
+	// expiry) has given the workspace volume up, so nobody may use or start the sandbox any more.
+	// The reaper first repeats the removal at retryAt.
+	ReleaseSandboxVolume(ctx context.Context, id string, final core.SandboxStatus, reason string, at, retryAt time.Time) error
+	// FinishSandboxRemoval forgets a recorded removal once the node has carried it out.
+	FinishSandboxRemoval(ctx context.Context, id string) error
+	// UpdateSandboxImage replaces the image the next start uses. It matches only a stopped sandbox
+	// that still owns its volume (core.ErrNotFound otherwise).
+	UpdateSandboxImage(ctx context.Context, id, template, image, registryCredentialID string) error
 	DeleteSandbox(ctx context.Context, id string) error
 	ActiveSandboxUsage(ctx context.Context) (count, cpuMilli, memoryMB int, err error)
 	// RetainedSandboxUsage returns the count of paused/pausing sandboxes and total retained
@@ -90,6 +100,11 @@ type SandboxSystemStore interface {
 	ExpiredSandboxes(ctx context.Context, now time.Time, limit int) ([]core.SandboxRef, error)
 	ActiveSandboxesByNode(ctx context.Context, nodeID string) ([]core.SandboxRef, error)
 	PausedSandboxesByNode(ctx context.Context, nodeID string) ([]core.SandboxRef, error)
+	// SandboxRemovalsByNode lists recorded removals the node has not confirmed (ID, OrgID, NodeID).
+	SandboxRemovalsByNode(ctx context.Context, nodeID string) ([]core.SandboxRef, error)
+	// ClaimSandboxRemovals returns up to limit recorded removals due at now, longest waiting first,
+	// and moves their next attempt to next, so one that keeps failing cannot hold up the others.
+	ClaimSandboxRemovals(ctx context.Context, now, next time.Time, limit int) ([]core.SandboxRef, error)
 	AllActiveSandboxPreviewRoutes(ctx context.Context) ([]core.SandboxPreviewRoute, error)
 	// MeterableSandboxes lists sandboxes that currently accrue compute or retained-storage usage
 	// (running, paused, or stopped with persistent volume).

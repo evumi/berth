@@ -12,6 +12,7 @@ import {
   GitFork,
   Globe,
   HardDrive,
+  ImageUp,
   KeyRound,
   Lock,
   Pause,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
+import { can } from '@/lib/rbac'
 import type { Sandbox, SandboxMountUsage, SandboxTokenIssueResponse } from '@/lib/types'
 import { cn, fmtBytes, fmtCpu, fmtMem, safeHttpUrl, shortId } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
@@ -32,6 +34,7 @@ import {
   canAccessSandboxes,
   canOperateSandboxes,
   useOrgMembership,
+  useOrgRole,
 } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { CopyButton, ErrorState, Mono, PageHeader } from '@/components/common'
@@ -49,6 +52,8 @@ import {
 import { SandboxFilesPanel } from '@/components/sandbox-files'
 import { SandboxConsolePanel } from '@/components/sandbox-console'
 import { SandboxTemplateIcon } from '@/components/sandbox-icons'
+import { SandboxChangeImageDialog } from '@/components/sandbox-change-image-dialog'
+import { SandboxStartupSection } from '@/components/sandbox-startup'
 import { SandboxMicroBar, SandboxUsageBars, computeUsagePercent } from '@/components/sandbox-metrics'
 import { SandboxPortsPanel } from '@/components/sandbox-ports'
 import { SandboxProcessesPanel } from '@/components/sandbox-processes-panel'
@@ -107,6 +112,7 @@ function SandboxDetailPage() {
   const membership = useOrgMembership(org)
   const allowed = canAccessSandboxes(membership)
   const canOperate = canOperateSandboxes(membership)
+  const isOwner = can(useOrgRole(org), 'owner')
 
   const [deleted, setDeleted] = React.useState(false)
   const sandboxQ = useQuery({ ...q.sandbox(org, sandboxId), enabled: allowed && !deleted })
@@ -124,6 +130,7 @@ function SandboxDetailPage() {
   const [extendSeconds, setExtendSeconds] = React.useState('900')
   const [snapshotOpen, setSnapshotOpen] = React.useState(false)
   const [snapshotName, setSnapshotName] = React.useState('')
+  const [imageOpen, setImageOpen] = React.useState(false)
   const [killOpen, setKillOpen] = React.useState(false)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
   const [tokenOpen, setTokenOpen] = React.useState(false)
@@ -150,6 +157,7 @@ function SandboxDetailPage() {
     setTerminalExpanded(false)
     setExtendOpen(false)
     setSnapshotOpen(false)
+    setImageOpen(false)
     setKillOpen(false)
     setDeleteOpen(false)
     setTokenOpen(false)
@@ -401,6 +409,9 @@ function SandboxDetailPage() {
   const cpuPct = isRunning ? computeUsagePercent(liveUsage?.cpu_milli, sbx.cpu_milli) : null
   const ramPct = isRunning ? computeUsagePercent(liveUsage?.memory_mb, sbx.memory_mb) : null
   const mounts = statsQ.data?.mounts?.length ? statsQ.data.mounts : fallbackMounts(sbx)
+  // Only owners may change the image of a sandbox that pulls with a registry credential.
+  const canChangeImage =
+    canOperate && sbx.status === 'stopped' && sbx.storage_mode === 'volume' && (isOwner || !sbx.registry_credential_id)
   const primaryPort = sbx.preview_ports?.[0]
   const primaryPortUrl = primaryPort ? safeHttpUrl(`https://${primaryPort.hostname}`) : undefined
 
@@ -530,6 +541,12 @@ function SandboxDetailPage() {
                 >
                   <Play className="size-3.5" />
                   {st.platformOps.start}
+                </Button>
+              )}
+              {canChangeImage && (
+                <Button type="button" size="sm" variant="secondary" onClick={() => setImageOpen(true)}>
+                  <ImageUp className="size-3.5" />
+                  {st.changeImage.action}
                 </Button>
               )}
               {isRunning && (
@@ -845,6 +862,8 @@ function SandboxDetailPage() {
         </div>
       </section>
 
+      {sbx.startup && <SandboxStartupSection startup={sbx.startup} />}
+
       {/* Env / Allowlist / Snapshot compact tags */}
       {((sbx.env?.length ?? 0) > 0 || (sbx.egress_allowlist?.length ?? 0) > 0 || sbx.from_snapshot_id) && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border-light bg-fill-weak/40 px-4 py-2.5 text-xs text-description">
@@ -1089,11 +1108,15 @@ function SandboxDetailPage() {
         </DialogContent>
       </Dialog>
 
+      {imageOpen && canChangeImage && (
+        <SandboxChangeImageDialog key={sbx.id} org={org} sandbox={sbx} onClose={() => setImageOpen(false)} />
+      )}
+
       <ConfirmDialog
         open={killOpen}
         onOpenChange={setKillOpen}
         title={st.killConfirmTitle(title)}
-        body={st.killConfirmBody}
+        body={sbx.storage_mode === 'volume' ? st.volumeLossBody : st.killConfirmBody}
         confirmLabel={st.kill}
         danger
         loading={kill.isPending}
@@ -1104,7 +1127,7 @@ function SandboxDetailPage() {
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
         title={st.deleteConfirmTitle(title)}
-        body={st.deleteConfirmBody}
+        body={sbx.storage_mode === 'volume' ? st.volumeLossBody : st.deleteConfirmBody}
         confirmLabel={st.delete}
         danger
         loading={del.isPending}

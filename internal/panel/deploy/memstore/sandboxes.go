@@ -32,6 +32,13 @@ func cloneSandbox(sb *core.Sandbox) *core.Sandbox {
 	if len(sb.EgressSecretsNonce) > 0 {
 		c.EgressSecretsNonce = append([]byte(nil), sb.EgressSecretsNonce...)
 	}
+	if sb.Startup != nil {
+		st := *sb.Startup
+		st.Argv, st.Env = slices.Clone(st.Argv), slices.Clone(st.Env)
+		c.Startup = &st
+	}
+	c.StartupEnvCiphertext = slices.Clone(sb.StartupEnvCiphertext)
+	c.StartupEnvNonce = slices.Clone(sb.StartupEnvNonce)
 	if sb.EgressSecretsMeta != nil {
 		c.EgressSecretsMeta = slices.Clone(sb.EgressSecretsMeta)
 	}
@@ -267,6 +274,39 @@ func (o *orgStore) ClearSandboxSecrets(ctx context.Context, id string) error {
 	sb.EnvNonce = nil
 	sb.EgressSecretsCiphertext = nil
 	sb.EgressSecretsNonce = nil
+	sb.StartupEnvCiphertext = nil
+	sb.StartupEnvNonce = nil
+	return nil
+}
+
+func (o *orgStore) ReleaseSandboxVolume(ctx context.Context, id string, final core.SandboxStatus, reason string, at, _ time.Time) error {
+	defer o.lock()()
+	sb, ok := o.s.sandboxes[id]
+	if !ok || sb.OrgID != o.org {
+		return notFound("sandbox", id)
+	}
+	sb.VolumeName, sb.Status, sb.Error, sb.StoppedAt = "", final, reason, at
+	sb.EnvCiphertext, sb.EnvNonce, sb.EgressSecretsCiphertext, sb.EgressSecretsNonce = nil, nil, nil, nil
+	sb.StartupEnvCiphertext, sb.StartupEnvNonce = nil, nil
+	return nil
+}
+
+// The deploy tests never reconnect a node with a removal pending, so none is recorded.
+func (o *orgStore) FinishSandboxRemoval(context.Context, string) error { return nil }
+func (y *system) ClaimSandboxRemovals(context.Context, time.Time, time.Time, int) ([]core.SandboxRef, error) {
+	return nil, nil
+}
+func (y *system) SandboxRemovalsByNode(context.Context, string) ([]core.SandboxRef, error) {
+	return nil, nil
+}
+
+func (o *orgStore) UpdateSandboxImage(ctx context.Context, id, template, image, registryCredentialID string) error {
+	defer o.lock()()
+	sb, ok := o.s.sandboxes[id]
+	if !ok || sb.OrgID != o.org || sb.Status != core.SandboxStopped || sb.StorageMode != core.SandboxStorageVolume || sb.VolumeName == "" {
+		return notFound("sandbox", id)
+	}
+	sb.Template, sb.Image, sb.RegistryCredentialID = template, image, registryCredentialID
 	return nil
 }
 

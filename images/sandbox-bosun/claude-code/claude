@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts the newest Claude Code there is, downloading it first if there is none.
+bin="$(/usr/local/lib/berth/install-program claude --if-missing)" || exit 1
+exec "$bin" "$@"

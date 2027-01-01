@@ -218,6 +218,36 @@ func addSandboxCrossTenantCases(t *testing.T, db *DB, a, b *graph, cases map[str
 			t.Fatalf("cross-org ClearSandboxSecrets modified A's secrets: %x / %x", got.EnvCiphertext, got.EnvNonce)
 		}
 	}
+	cases["ReleaseSandboxVolume"] = func(t *testing.T) {
+		notFound(t, sb.ReleaseSandboxVolume(ctx, sbxA.ID, core.SandboxStopped, "", time.Now(), time.Now()))
+	}
+	cases["FinishSandboxRemoval"] = func(t *testing.T) {
+		own := *sbxA
+		own.ID, own.Name, own.NodeID = "", "alpha-removed", removalNode(t, db)
+		must(t, sa.CreateSandbox(ctx, &own))
+		must(t, sa.ReleaseSandboxVolume(ctx, own.ID, core.SandboxStopped, "", time.Now(), time.Now()))
+		must(t, sb.FinishSandboxRemoval(ctx, own.ID))
+		refs, err := db.System().SandboxRemovalsByNode(ctx, own.NodeID)
+		must(t, err)
+		if len(refs) != 1 || refs[0].ID != own.ID || refs[0].OrgID != own.OrgID {
+			t.Fatalf("A's recorded removals = %+v", refs)
+		}
+		must(t, sa.DeleteSandbox(ctx, own.ID))
+	}
+	cases["UpdateSandboxImage"] = func(t *testing.T) {
+		own := *sbxA
+		own.ID, own.Name = "", "alpha-stopped"
+		own.StorageMode, own.VolumeName, own.Status = core.SandboxStorageVolume, "berth-sbx-alpha", core.SandboxStopped
+		must(t, sa.CreateSandbox(ctx, &own))
+		notFound(t, sb.UpdateSandboxImage(ctx, own.ID, "", "evil:1", ""))
+		notFound(t, sb.ReleaseSandboxVolume(ctx, own.ID, core.SandboxStopped, "", time.Now(), time.Now()))
+		got, err := sa.Sandbox(ctx, own.ID)
+		must(t, err)
+		if got.Image != sbxA.Image || got.VolumeName != "berth-sbx-alpha" {
+			t.Fatalf("A's sandbox changed: %+v", got)
+		}
+		must(t, sa.DeleteSandbox(ctx, own.ID))
+	}
 	cases["DeleteSandbox"] = func(t *testing.T) {
 		notFound(t, sb.DeleteSandbox(ctx, sbxA.ID))
 		got, err := sa.Sandbox(ctx, sbxA.ID)
@@ -1082,4 +1112,83 @@ func TestSandboxPlatformPersistenceAndUsageLedger(t *testing.T) {
 	if len(dayAfterPrune) != 1 || dayAfterPrune[0].ActiveSeconds != 60 {
 		t.Fatalf("daily usage lost after raw slice prune: %+v", dayAfterPrune)
 	}
+}
+
+func TestSandboxStartupAndImageUpdate(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "startup", 1)
+	os := db.Org(g.org.ID)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sbx := &core.Sandbox{
+		Name: "box", Image: "debian:13", NodeID: removalNode(t, db), Status: core.SandboxRunning,
+		StorageMode: core.SandboxStorageVolume, LifecycleMode: core.SandboxLifecyclePersistent, VolumeName: "berth-sbx-1",
+		Startup: &core.SandboxStartup{
+			Argv: []string{"/usr/local/bin/bosun", "daemon"}, Cwd: "/home/user",
+			Env: []core.SandboxEnvMeta{{Key: "TOKEN", Last4: "1234"}}, Restart: core.SandboxRestartAlways,
+		},
+		StartupEnvCiphertext: []byte("sc"), StartupEnvNonce: []byte("sn"),
+		LastActivityAt: now, ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	must(t, os.CreateSandbox(ctx, sbx))
+	got, err := os.Sandbox(ctx, sbx.ID)
+	must(t, err)
+	if !reflect.DeepEqual(got.Startup, sbx.Startup) || string(got.StartupEnvCiphertext) != "sc" || string(got.StartupEnvNonce) != "sn" {
+		t.Fatalf("startup did not round trip: %+v", got.Startup)
+	}
+	if err := os.UpdateSandboxImage(ctx, sbx.ID, "", "debian:14", ""); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("image of a running sandbox changed: %v", err)
+	}
+	must(t, os.UpdateSandboxState(ctx, sbx.ID, core.SandboxStopped, "", "", now))
+	must(t, os.UpdateSandboxImage(ctx, sbx.ID, "tpl", "debian:14", ""))
+	got, err = os.Sandbox(ctx, sbx.ID)
+	must(t, err)
+	if got.Image != "debian:14" || got.Template != "tpl" || got.VolumeName != "berth-sbx-1" {
+		t.Fatalf("after image update: %+v", got)
+	}
+	must(t, os.ClearSandboxSecrets(ctx, sbx.ID))
+	must(t, os.UpdateSandboxState(ctx, sbx.ID, core.SandboxRunning, "", "", time.Time{}))
+	must(t, os.ReleaseSandboxVolume(ctx, sbx.ID, core.SandboxExpired, "expired", now, now.Add(time.Minute)))
+	if got, err := os.Sandbox(ctx, sbx.ID); err != nil || got.Status != core.SandboxExpired || got.Error != "expired" || !got.StoppedAt.Equal(now) || len(got.StartupEnvCiphertext) != 0 {
+		t.Fatalf("released sandbox = %+v, %v; want it expired without secrets", got, err)
+	}
+	for _, c := range []struct {
+		at   time.Duration
+		want int
+	}{{0, 0}, {time.Minute, 1}, {2 * time.Minute, 0}, {time.Hour, 1}} {
+		due, err := db.System().ClaimSandboxRemovals(ctx, now.Add(c.at), now.Add(c.at+10*time.Minute), 5)
+		must(t, err)
+		if len(due) != c.want || (c.want == 1 && (due[0].ID != sbx.ID || due[0].NodeID != sbx.NodeID || due[0].OrgID != sbx.OrgID)) {
+			t.Fatalf("removals due after %s = %+v, want %d", c.at, due, c.want)
+		}
+	}
+	got, err = os.Sandbox(ctx, sbx.ID)
+	must(t, err)
+	refs, err := db.System().SandboxRemovalsByNode(ctx, sbx.NodeID)
+	must(t, err)
+	if len(refs) != 1 || refs[0].ID != sbx.ID || refs[0].OrgID != sbx.OrgID {
+		t.Fatalf("recorded removals = %+v", refs)
+	}
+	must(t, db.Org("org_other").FinishSandboxRemoval(ctx, sbx.ID)) // another organization's removal stays
+	if refs, _ := db.System().SandboxRemovalsByNode(ctx, sbx.NodeID); len(refs) != 1 {
+		t.Fatal("another organization finished the removal")
+	}
+	must(t, os.FinishSandboxRemoval(ctx, sbx.ID))
+	if refs, _ := db.System().SandboxRemovalsByNode(ctx, sbx.NodeID); len(refs) != 0 {
+		t.Fatalf("removals after finish = %+v", refs)
+	}
+	if got.VolumeName != "" || len(got.StartupEnvCiphertext) != 0 || got.Startup == nil {
+		t.Fatalf("after release and clear: %+v", got)
+	}
+	if err := os.UpdateSandboxImage(ctx, sbx.ID, "", "debian:13", ""); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("image of a released sandbox changed: %v", err)
+	}
+}
+
+// removalNode creates a node: a removal is recorded only for one that still exists.
+func removalNode(t *testing.T, db *DB) string {
+	t.Helper()
+	n := &core.Node{Name: "machines", Status: core.NodeOnline, BackendIP: "127.0.0.1"}
+	must(t, db.System().UpsertNode(context.Background(), n))
+	return n.ID
 }

@@ -225,10 +225,13 @@ type SandboxProcess struct {
 	ID         string    `json:"id"`
 	Tag        string    `json:"tag,omitempty"`
 	CmdSummary string    `json:"cmd_summary"`
-	Status     string    `json:"status"` // "running" | "exited" | "killed"
+	Status     string    `json:"status"` // "running" | "exited" | "killed" | "backoff" (startup process only)
 	ExitCode   int       `json:"exit_code"`
 	StartedAt  time.Time `json:"started_at"`
 	ExitedAt   time.Time `json:"exited_at,omitzero"`
+	// RestartCount and NextRestartAt are set only for the startup process.
+	RestartCount  int       `json:"restart_count,omitempty"`
+	NextRestartAt time.Time `json:"next_restart_at,omitzero"`
 }
 
 // SandboxCodeContext describes one stateful code interpreter kernel context.
@@ -364,6 +367,9 @@ type Sandbox struct {
 	EnvCiphertext           []byte                    `json:"-"`
 	EnvNonce                []byte                    `json:"-"`
 	EnvMeta                 []SandboxEnvMeta          `json:"env"`
+	Startup                 *SandboxStartup           `json:"startup,omitempty"`
+	StartupEnvCiphertext    []byte                    `json:"-"`
+	StartupEnvNonce         []byte                    `json:"-"`
 	EgressSecretsCiphertext []byte                    `json:"-"`
 	EgressSecretsNonce      []byte                    `json:"-"`
 	EgressSecretsMeta       []SandboxEgressSecretMeta `json:"egress_secrets,omitempty"`
@@ -378,6 +384,49 @@ type Sandbox struct {
 	DataURL                 string                    `json:"data_url,omitempty"`
 	CreatedAt               time.Time                 `json:"created_at"`
 	StoppedAt               time.Time                 `json:"stopped_at,omitzero"`
+}
+
+// SandboxRestartPolicy says when the agent relaunches a sandbox's startup process after it exits.
+type SandboxRestartPolicy string
+
+const (
+	SandboxRestartNever     SandboxRestartPolicy = "never"
+	SandboxRestartOnFailure SandboxRestartPolicy = "on-failure"
+	SandboxRestartAlways    SandboxRestartPolicy = "always"
+)
+
+// SandboxStartupProcessID is the fixed process ID of the startup process in /processes.
+const SandboxStartupProcessID = "startup"
+
+// SandboxStartupInput is the startup process of a create request. Argv is stored and returned in
+// plain text, so secrets belong in Env.
+type SandboxStartupInput struct {
+	Argv    []string             `json:"argv"`
+	Cwd     string               `json:"cwd,omitempty"`
+	Env     map[string]string    `json:"env,omitempty"`
+	Restart SandboxRestartPolicy `json:"restart,omitempty"`
+}
+
+// SandboxStartup is the saved startup process of a sandbox. Env holds metadata only.
+type SandboxStartup struct {
+	Argv    []string             `json:"argv"`
+	Cwd     string               `json:"cwd"`
+	Env     []SandboxEnvMeta     `json:"env"`
+	Restart SandboxRestartPolicy `json:"restart"`
+	// Status is read from the node for a single sandbox; it is never stored or listed.
+	Status *SandboxStartupStatus `json:"status,omitempty"`
+}
+
+// SandboxStartupStatus is the live state of a startup process.
+type SandboxStartupStatus struct {
+	// State is running, backoff, exited, killed, stopped (the sandbox is not running) or unknown
+	// (the node did not answer).
+	State         string    `json:"state"`
+	ExitCode      *int      `json:"exit_code,omitempty"`
+	RestartCount  int       `json:"restart_count"`
+	StartedAt     time.Time `json:"started_at,omitzero"`
+	ExitedAt      time.Time `json:"exited_at,omitzero"`
+	NextRestartAt time.Time `json:"next_restart_at,omitzero"`
 }
 
 // SandboxLiveUsage is the latest ephemeral container CPU/RAM/network telemetry from the node agent.
@@ -483,6 +532,13 @@ type SandboxTemplate struct {
 	DefaultNetworkMode     SandboxNetworkMode `json:"default_network_mode,omitempty"`
 	DefaultEgressAllowlist []string           `json:"default_egress_allowlist,omitempty"`
 	RecommendedEnvKeys     []string           `json:"recommended_env_keys,omitempty"`
+	// DefaultStorageMode and DefaultLifecycleMode apply when the request names none.
+	DefaultStorageMode   SandboxStorageMode   `json:"default_storage_mode,omitempty"`
+	DefaultLifecycleMode SandboxLifecycleMode `json:"default_lifecycle_mode,omitempty"`
+	// Architectures limits placement to nodes of these GOARCH names; empty means any.
+	Architectures []string `json:"architectures,omitempty"`
+	// DefaultStartup is used when the create request names no startup process.
+	DefaultStartup *SandboxStartupInput `json:"default_startup,omitempty"`
 }
 
 // CustomSandboxTemplate is an org-scoped saved preset (image, resources, network policy, and

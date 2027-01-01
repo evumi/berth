@@ -29,6 +29,7 @@ import type {
   CustomSandboxTemplateInput,
   CustomSandboxTemplateUpdate,
   SandboxTemplatesResponse,
+  SandboxUpdateInput,
   ServicePublicPortsResponse,
   ValkeyMode,
   CloudProvider,
@@ -1058,6 +1059,8 @@ export const api = {
   platformDemo: () => request<DemoStatus>('/platform/demo'),
   updatePlatformDemo: (ttl_seconds: number) =>
     request<DemoStatus>('/platform/demo', { method: 'PUT', body: { ttl_seconds } }),
+  setOrgDemoSandboxExemption: (orgId: string, exempt: boolean) =>
+    request<{ org_id: string; exempt: boolean }>(`/platform/orgs/${encodeURIComponent(orgId)}/demo-sandbox-exemption`, { method: 'PUT', body: { exempt } }),
   initPlatformDemo: () => request<DemoStatus>('/platform/demo/init', { method: 'POST', body: {} }),
   cleanupPlatformDemo: () => request<DemoSweepReport>('/platform/demo/cleanup', { method: 'POST', body: {} }),
   platformFeatureFlags: () => list<PlatformFeatureFlag>('/platform/feature-flags'),
@@ -1239,6 +1242,8 @@ export const api = {
     request<SandboxFileWriteResponse>(`${o(org)}/sandboxes/${id(sandbox)}/files`, { method: 'PUT', body }),
   deleteSandboxFile: (org: string, sandbox: string, path: string) =>
     request<void>(`${o(org)}/sandboxes/${id(sandbox)}/files`, { method: 'DELETE', query: { path } }),
+  updateSandbox: (org: string, sandbox: string, body: SandboxUpdateInput) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}`, { method: 'PATCH', body }),
   setSandboxTimeout: (org: string, sandbox: string, idle_timeout_seconds: number) =>
     request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}/timeout`, { method: 'PATCH', body: { idle_timeout_seconds } }),
   killSandbox: (org: string, sandbox: string, reason?: string) =>

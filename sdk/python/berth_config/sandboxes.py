@@ -319,8 +319,10 @@ class SandboxClient(_Transport):
         env: Optional[Mapping[str, str]] = None,
         idle_timeout_seconds: Optional[int] = None,
         from_snapshot_id: Optional[str] = None,
+        startup: Optional[Mapping[str, Any]] = None,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
+        """startup is {argv, cwd?, env?, restart?}; argv is stored in plain text, so secrets belong in env."""
         payload: dict[str, Any] = {}
         optional: dict[str, Any] = {
             "name": name,
@@ -347,6 +349,7 @@ class SandboxClient(_Transport):
             "env": dict(env) if env is not None else None,
             "idle_timeout_seconds": idle_timeout_seconds,
             "from_snapshot_id": from_snapshot_id,
+            "startup": dict(startup) if startup is not None else None,
         }
         for k, v in optional.items():
             if v is not None:
@@ -378,6 +381,29 @@ class SandboxClient(_Transport):
         if not sandbox_id:
             raise BerthSandboxError("bad_request", "sandbox_id is required")
         data, _ = self._request("GET", f"/{_seg(sandbox_id)}")
+        return data
+
+    def update(
+        self,
+        sandbox_id: str,
+        *,
+        image: Optional[str] = None,
+        template: Optional[str] = None,
+        template_id: Optional[str] = None,
+        registry_credential_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Changes the image a stopped volume sandbox uses from its next start."""
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        optional = {
+            "image": image,
+            "template": template,
+            "template_id": template_id,
+            "registry_credential_id": registry_credential_id,
+        }
+        payload = {k: v for k, v in optional.items() if v is not None}
+        data, _ = self._request("PATCH", f"/{_seg(sandbox_id)}", body=payload)
         return data
 
     def exec(

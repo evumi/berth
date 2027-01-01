@@ -1,0 +1,41 @@
+#!/bin/sh
+# Starts the newest Bosun, from the image or the home volume. bosund first installs the latest
+# release; it is small, but a slow or missing network only delays the start by some seconds.
+install=/usr/local/lib/berth/install-program
+root="$HOME/.local/share/berth/bosun"
+# Nothing here may hold the daemon's output open: its supervisor waits for that to close.
+background() { (setsid "$install" "$1" > /dev/null 2>&1 &); }
+if [ "${1:-}" = daemon ]; then
+  # The agent is large, so it is installed in the background: the first task need not wait for it.
+  for agent in claude codex; do
+    [ ! -x "/usr/local/bin/$agent" ] || background "$agent"
+  done
+  later=
+  bin="$(timeout -k 5 20 "$install" bosun)" || {
+    later=1
+    bin="$("$install" bosun --if-missing)"
+  }
+  case "$bin" in
+    "$root"/*)
+      # A release that cannot stay up here must not take the machine down with it. Only starts since
+      # the sandbox itself started count (gVisor's uptime), so stopping it often is no sign of that.
+      version="$(basename "$(dirname "$bin")")"
+      now="$(date +%s)"
+      up="$(cut -d . -f 1 /proc/uptime 2> /dev/null)"
+      [ "${up:-600}" -lt 600 ] || up=600
+      starts="$(awk -v v="$version" -v since="$((now - up))" '$1 == v && $2 >= since' "$root/starts" 2> /dev/null)"
+      if [ "$(printf '%s\n' "$starts" | grep -c .)" -ge 5 ]; then
+        echo "Bosun $version stopped 5 times within 10 minutes; going back to the one before." >&2
+        bin="$(timeout -k 2 5 "$install" bosun --reject "$version")" || bin=
+      else
+        { printf '%s\n' "$starts" "$version $now" | grep . > "$root/starts"; } 2> /dev/null
+      fi
+      ;;
+  esac
+  [ -z "$later" ] || background bosun # for the next start
+else
+  # A new machine logs in while bosund is still being upgraded: wait to use the same version.
+  [ "${1:-}" != login ] || [ ! -e "$root/lock" ] || flock -w 20 "$root/lock" true
+  bin="$("$install" bosun --if-missing)"
+fi
+exec "${bin:-/usr/local/lib/bosun/bosun}" "$@"

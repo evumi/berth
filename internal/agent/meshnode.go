@@ -217,6 +217,9 @@ func (m *meshRuntime) SandboxStreamWriteFile(ctx context.Context, sandboxID, org
 func (m *meshRuntime) SandboxProcessOp(ctx context.Context, req *agentpb.SandboxProcessOp) (*agentpb.SandboxProcessResult, error) {
 	return m.jobs.SandboxProcessOp(ctx, req)
 }
+func (m *meshRuntime) RestoreSandboxStartup(ctx context.Context, sandboxID, orgID string) {
+	m.jobs.RestoreSandboxStartup(ctx, sandboxID, orgID)
+}
 func (m *meshRuntime) SandboxWatchFiles(ctx context.Context, sandboxID, orgID, dirPath string, debounce time.Duration, emit func(sandboxdata.WatchEvent) bool) error {
 	return m.jobs.SandboxWatchFiles(ctx, sandboxID, orgID, dirPath, debounce, emit)
 }

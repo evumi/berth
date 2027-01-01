@@ -132,6 +132,8 @@ type Runtime struct {
 
 	sbxProcsMu      sync.Mutex
 	sbxProcs        map[string]map[string]*sandboxManagedProc // sandbox_id -> proc_id -> handle
+	sbxStartups     map[string]*sandboxStartup                // sandbox_id -> supervisor; guarded by sbxProcsMu
+	sbxStartupTimes startupTimings                            // zero: defaultStartupTimings
 	sbxWatchMu      sync.Mutex
 	sbxWatchers     map[string]int // sandbox_id -> active watcher count
 	sbxCodeMu       sync.Mutex

@@ -117,12 +117,12 @@ func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string
 	})
 }
 
-const orgCols = `o.id, o.slug, o.name, o.created_at, o.max_services, o.max_memory_mb, o.max_cpu_milli, o.max_previews, o.max_static_sites, o.max_static_mb, o.max_public_ports, o.max_sandboxes, o.max_sandbox_cpu_milli, o.max_sandbox_memory_mb, o.max_paused_sandboxes, o.max_sandbox_storage_gb, o.terminal_for_members`
+const orgCols = `o.id, o.slug, o.name, o.created_at, o.max_services, o.max_memory_mb, o.max_cpu_milli, o.max_previews, o.max_static_sites, o.max_static_mb, o.max_public_ports, o.max_sandboxes, o.max_sandbox_cpu_milli, o.max_sandbox_memory_mb, o.max_paused_sandboxes, o.max_sandbox_storage_gb, o.terminal_for_members, o.demo_sandbox_exempt`
 
 func scanOrg(s scanner, extra ...any) (*core.Org, error) {
 	var o core.Org
 	var created int64
-	dest := append([]any{&o.ID, &o.Slug, &o.Name, &created, &o.MaxServices, &o.MaxMemoryMB, &o.MaxCPUMilli, &o.MaxPreviews, &o.MaxStaticSites, &o.MaxStaticMB, &o.MaxPublicPorts, &o.MaxSandboxes, &o.MaxSandboxCPUMilli, &o.MaxSandboxMemoryMB, &o.MaxPausedSandboxes, &o.MaxSandboxStorageGB, &o.TerminalForMembers}, extra...)
+	dest := append([]any{&o.ID, &o.Slug, &o.Name, &created, &o.MaxServices, &o.MaxMemoryMB, &o.MaxCPUMilli, &o.MaxPreviews, &o.MaxStaticSites, &o.MaxStaticMB, &o.MaxPublicPorts, &o.MaxSandboxes, &o.MaxSandboxCPUMilli, &o.MaxSandboxMemoryMB, &o.MaxPausedSandboxes, &o.MaxSandboxStorageGB, &o.TerminalForMembers, &o.DemoSandboxExempt}, extra...)
 	if err := s.Scan(dest...); err != nil {
 		return nil, err
 	}

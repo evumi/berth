@@ -21,6 +21,10 @@ export type SandboxIconKind =
 export function resolveSandboxIconKind(template?: string, image?: string, isCustomTemplate?: boolean): SandboxIconKind {
   const key = (template ?? '').trim().toLowerCase()
   switch (key) {
+    case 'bosun-claude-code':
+      return 'claude-code'
+    case 'bosun-codex':
+      return 'codex'
     case 'claude-code':
     case 'codex':
     case 'void':

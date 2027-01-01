@@ -217,3 +217,44 @@ func TestPersistentSandboxAvoidsTemporaryNodes(t *testing.T) {
 		t.Errorf("chosen by hand: %v", err)
 	}
 }
+
+type startupSandboxCaps struct {
+	fakeSandboxCaps
+	startup map[string]bool
+}
+
+func (c startupSandboxCaps) SandboxStartup(id string) bool { return c.startup[id] }
+
+func TestPickSandboxNodeArchAndStartup(t *testing.T) {
+	ctx := context.Background()
+	all := map[string]bool{"n_arm": true, "n_amd": true, "n_old": true, "n_unknown": true}
+	ns := nodes{
+		{ID: "n_arm", Worker: true, Arch: "arm64", MemoryMB: 65536, Status: core.NodeOnline},
+		{ID: "n_unknown", Worker: true, MemoryMB: 65536, Status: core.NodeOnline},
+		{ID: "n_old", Worker: true, Arch: "amd64", MemoryMB: 32768, Status: core.NodeOnline},
+		{ID: "n_amd", Worker: true, Arch: "amd64", MemoryMB: 8192, Status: core.NodeOnline},
+	}
+	s := New(ns, usage{})
+	s.SetSandboxCaps(startupSandboxCaps{fakeSandboxCaps{sbx: all}, map[string]bool{"n_arm": true, "n_amd": true, "n_unknown": true}})
+	for name, tc := range map[string]struct {
+		req  SandboxPlacementRequest
+		want string
+		err  error
+	}{
+		"arch and startup":     {SandboxPlacementRequest{Architectures: []string{"amd64"}, RequireStartup: true}, "n_amd", nil},
+		"arch only":            {SandboxPlacementRequest{Architectures: []string{"amd64"}}, "n_old", nil},
+		"no such arch":         {SandboxPlacementRequest{Architectures: []string{"riscv64"}}, "", ErrNoSandboxArchNode},
+		"pinned arm":           {SandboxPlacementRequest{NodeID: "n_arm", Architectures: []string{"amd64"}}, "", ErrNoSandboxArchNode},
+		"pinned unknown arch":  {SandboxPlacementRequest{NodeID: "n_unknown", Architectures: []string{"amd64"}}, "", ErrNoSandboxArchNode},
+		"pinned without agent": {SandboxPlacementRequest{NodeID: "n_old", RequireStartup: true}, "", ErrNoSandboxStartupNode},
+		"pinned amd":           {SandboxPlacementRequest{NodeID: "n_amd", Architectures: []string{"amd64"}, RequireStartup: true}, "n_amd", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.req.OrgID, tc.req.MemoryMB = "org_1", 512
+			got, err := s.PickSandboxNode(ctx, tc.req)
+			if !errors.Is(err, tc.err) || got.ID != tc.want {
+				t.Fatalf("picked %q, %v; want %q, %v", got.ID, err, tc.want, tc.err)
+			}
+		})
+	}
+}

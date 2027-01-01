@@ -365,6 +365,9 @@ message Hello {
   bool edge_pow = 472;
   // Serves /v1/flags on the environment config listener and /_berth/flags on Berth Edge.
   bool feature_flags = 473;
+  // Supervises CreateSandbox.startup. An older agent would create the sandbox without its main
+  // process, so the panel refuses instead.
+  bool sandbox_startup = 476;
 }
 
 message RunningJob {
@@ -3000,6 +3003,20 @@ message CreateSandbox {
   repeated SandboxEgressSecret egress_secrets = 24;
   int32 token_epoch = 25;
   bool persistent = 26;
+  // Supervised main process, launched beside the keepalive entrypoint (Hello.sandbox_startup).
+  SandboxStartup startup = 27;
+  // Under gVisor, programs in the sandbox may create user namespaces, so that an agent CLI can
+  // sandbox its own commands. Ignored under any other runtime.
+  bool nested_sandbox = 28;
+}
+
+// SandboxStartup is one argv the agent launches after every create and start of a sandbox and
+// relaunches with backoff when it exits. It shows up in process operations under id "startup".
+message SandboxStartup {
+  repeated string argv = 1;
+  string cwd = 2;
+  map<string, string> env = 3;
+  string restart = 4; // "never" | "on-failure" | "always"
 }
 
 message CreateSandboxResult {
@@ -3268,10 +3285,13 @@ message SandboxProcessInfo {
   string id = 1;
   string tag = 2;
   string cmd_summary = 3;
-  string status = 4; // "running" | "exited" | "killed"
+  string status = 4; // "running" | "exited" | "killed"; the startup process also "backoff"
   int32 exit_code = 5;
   int64 started_unix = 6;
   int64 exited_unix = 7;
+  // Startup process only.
+  int32 restart_count = 8;
+  int64 next_restart_unix = 9;
 }
 
 message SandboxProcessResult {

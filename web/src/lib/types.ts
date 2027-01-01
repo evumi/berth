@@ -3052,6 +3052,8 @@ export interface PlatformOrg {
   name: string
   slug: string
   created_at: string
+  /** Demo mode's sandbox limits are lifted for this organization. */
+  demo_sandbox_exempt?: boolean
 }
 export interface PlatformOrgsList {
   items: PlatformOrg[]
@@ -4214,6 +4216,7 @@ export interface Sandbox {
   env: SandboxEnvMeta[]
   egress_secrets?: SandboxEgressSecretMeta[]
   preview_ports?: SandboxPreviewPort[]
+  startup?: SandboxStartup
   from_snapshot_id?: string
   idle_timeout_seconds: number
   last_activity_at: string
@@ -4238,6 +4241,45 @@ export interface SandboxTemplate {
   default_network_mode?: SandboxNetworkMode
   default_egress_allowlist?: string[]
   recommended_env_keys?: string[]
+  default_storage_mode?: SandboxStorageMode
+  default_lifecycle_mode?: SandboxLifecycleMode
+  architectures?: string[]
+  default_startup?: SandboxStartupInput
+}
+
+export type SandboxRestartPolicy = 'always' | 'on-failure' | 'never'
+
+export interface SandboxStartupInput {
+  argv: string[]
+  cwd?: string
+  env?: Record<string, string>
+  restart?: SandboxRestartPolicy
+}
+
+export interface SandboxStartupStatus {
+  state: 'running' | 'backoff' | 'exited' | 'killed' | 'stopped' | 'unknown'
+  exit_code?: number
+  restart_count: number
+  started_at?: string
+  exited_at?: string
+  next_restart_at?: string
+}
+
+export interface SandboxStartup {
+  argv: string[]
+  cwd: string
+  env?: SandboxEnvMeta[]
+  restart: SandboxRestartPolicy
+  /** Only on GET of one sandbox. */
+  status?: SandboxStartupStatus
+}
+
+/** PATCH of a stopped volume sandbox; at most one of image, template and template_id. */
+export interface SandboxUpdateInput {
+  image?: string
+  template?: string
+  template_id?: string
+  registry_credential_id?: string
 }
 
 export interface CustomSandboxTemplate {
@@ -4291,6 +4333,9 @@ export interface SandboxDefaults {
   max_preview_ports?: number
   max_file_bytes?: number
   allow_standard_runtime?: boolean
+  max_cpu_milli?: number
+  max_memory_mb?: number
+  max_disk_mb?: number
 }
 
 export interface SandboxTemplatesResponse {
@@ -4324,6 +4369,7 @@ export interface SandboxCreateInput {
   egress_secrets?: SandboxEgressSecretInput[]
   idle_timeout_seconds?: number
   from_snapshot_id?: string
+  startup?: SandboxStartupInput
 }
 
 export interface SandboxExecInput {

@@ -230,6 +230,40 @@ type SandboxProcessRuntime interface {
 	SandboxProcessOp(ctx context.Context, req *agentpb.SandboxProcessOp) (*agentpb.SandboxProcessResult, error)
 }
 
+// SandboxStartupRuntime is implemented by *docker.Runtime and *meshRuntime: it resumes supervision
+// of startup processes that outlived an agent restart.
+type SandboxStartupRuntime interface {
+	RestoreSandboxStartup(ctx context.Context, sandboxID, orgID string)
+}
+
+// restoreStartups supervises the startup processes of running sandboxes this agent did not start.
+// It runs on its own: it takes each sandbox's lock, which a create may hold while it pulls.
+func (m *sandboxManager) restoreStartups(list []*agentpb.RunningSandbox) {
+	sr, ok := m.rt.(SandboxStartupRuntime)
+	if !ok || len(list) == 0 {
+		return
+	}
+	go func() {
+		for _, s := range list {
+			if s.GetState() != "running" {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			sr.RestoreSandboxStartup(ctx, s.GetSandboxId(), s.GetOrgId())
+			cancel()
+		}
+	}()
+}
+
+// StartupSupported reports whether this node supervises sandbox startup processes.
+func (m *sandboxManager) StartupSupported() bool {
+	if m == nil || m.rt == nil {
+		return false
+	}
+	_, ok := m.rt.(SandboxStartupRuntime)
+	return ok
+}
+
 // ProcessOp handles managed background processes inside a sandbox (P2e).
 func (m *sandboxManager) ProcessOp(ctx context.Context, req *agentpb.SandboxProcessOp) (*agentpb.SandboxProcessResult, error) {
 	if m == nil || m.rt == nil {
@@ -359,6 +393,7 @@ func (m *sandboxManager) ListSandboxes(ctx context.Context) ([]*agentpb.RunningS
 		return nil, err
 	}
 	m.syncDeadlines(list, listedAt)
+	m.restoreStartups(list)
 	out := make([]*agentpb.RunningSandbox, 0, len(list))
 	for _, s := range list {
 		cp := proto.Clone(s).(*agentpb.RunningSandbox)
@@ -461,6 +496,7 @@ func (m *sandboxManager) RunWatchdog(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	if list, err := m.rt.ListSandboxes(sctx); err == nil && len(list) > 0 {
 		m.seedDeadlines(list)
+		m.restoreStartups(list)
 	}
 	cancel()
 
@@ -642,7 +678,8 @@ func (m *sandboxManager) Destroy(ctx context.Context, req *agentpb.DestroySandbo
 	}
 	// H4: verify org ownership AND force-remove container FIRST before touching execs,
 	// previews, proxy, firewall blocked IPs, or deadlines!
-	if err := m.rt.DestroySandbox(ctx, sbxID, orgID); err != nil {
+	err := m.rt.DestroySandbox(ctx, sbxID, orgID)
+	if err != nil && !errors.Is(err, docker.ErrSandboxVolumeLeft) {
 		return err
 	}
 	m.cancelSandboxExecs(sbxID)
@@ -652,7 +689,7 @@ func (m *sandboxManager) Destroy(ctx context.Context, req *agentpb.DestroySandbo
 		_ = m.fw.ClearSandboxBlockedFwdIP(ctx, sbxID)
 	}
 	m.untrackDeadline(sbxID)
-	return nil
+	return err
 }
 
 func (m *sandboxManager) StartExec(sessCtx context.Context, streamID string, req *agentpb.SandboxExecStart) {

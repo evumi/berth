@@ -48,6 +48,8 @@ var sandboxCases = []specCase{
 		body: `{"path":"/home/user/hello.txt","content":"hello","encoding":"utf8","mode":"0644"}`},
 	{spec: "sandbox file-delete", args: []string{"sandbox", "file-delete", "--org", "org_1", "--sandbox", "sbx_1", "--path", "/home/user/hello.txt"},
 		method: "DELETE", uri: org + "/sandboxes/sbx_1/files?path=%2Fhome%2Fuser%2Fhello.txt"},
+	{spec: "sandbox update", args: []string{"sandbox", "update", "--org", "org_1", "--sandbox", "sbx_1", "--image", "ghcr.io/acme/box:2"},
+		method: "PATCH", uri: org + "/sandboxes/sbx_1", body: `{"image":"ghcr.io/acme/box:2"}`},
 	{spec: "sandbox timeout", args: []string{"sandbox", "timeout", "--org", "org_1", "--sandbox", "sbx_1", "--idle-timeout-seconds", "1800"},
 		method: "PATCH", uri: org + "/sandboxes/sbx_1/timeout",
 		body: `{"idle_timeout_seconds":1800}`},

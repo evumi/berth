@@ -6,22 +6,29 @@ on:
     tags: ["v*"]
     paths:
       - "images/sandbox-code-interpreter/**"
+      - "images/sandbox-bosun/**"
       - ".github/workflows/sandbox-images.yml"
   pull_request:
     paths:
       - "images/sandbox-code-interpreter/**"
+      - "images/sandbox-bosun/**"
       - ".github/workflows/sandbox-images.yml"
+  # Bosun and Codex releases reach the Bosun machine images within a day.
+  schedule:
+    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: sandbox-images-${{ github.ref }}
-  cancel-in-progress: true
+  # A scheduled run must neither cancel the build of a push nor take its place in the queue.
+  group: sandbox-images-${{ github.ref }}-${{ github.event_name == 'schedule' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   code-interpreter:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -66,3 +73,107 @@ jobs:
               --platform linux/amd64 \
               images/sandbox-code-interpreter
           fi
+
+  # Bosun machine images: bosund with one agent CLI each. linux/amd64 only.
+  bosun:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: claude-code
+            agent: claude
+            licenses: "AGPL-3.0-only" # Claude Code is not in the image
+          - target: codex
+            agent: codex
+            licenses: "AGPL-3.0-only AND Apache-2.0"
+    env:
+      IMAGE: ghcr.io/evumi/berth-sandbox-bosun-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Find the newest releases
+        id: latest
+        env:
+          AGENT: ${{ matrix.agent }}
+        run: |
+          set -eu
+          images/sandbox-bosun/latest.sh "$AGENT" > "$RUNNER_TEMP/build-args"
+          cat "$RUNNER_TEMP/build-args"
+          # For example "bosun-0.1.19-codex-0.180.0".
+          programs="$(sed -n 's/^\([A-Z]*\)_VERSION=/\1-/p' "$RUNNER_TEMP/build-args" | tr 'A-Z\n' 'a-z-' | sed 's/-$//')"
+          echo "programs=$programs" >> "$GITHUB_OUTPUT"
+          echo "source=$(git rev-parse HEAD:images/sandbox-bosun)" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          LICENSES: ${{ matrix.licenses }}
+          PROGRAMS: ${{ steps.latest.outputs.programs }}
+          SOURCE: ${{ steps.latest.outputs.source }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          args=()
+          while IFS= read -r line; do args+=(--build-arg "$line"); done < "$RUNNER_TEMP/build-args"
+          docker buildx build \
+            --platform linux/amd64 \
+            --target "$TARGET" \
+            --load \
+            "${args[@]}" \
+            --label "org.opencontainers.image.source=https://github.com/evumi/berth" \
+            --label "org.opencontainers.image.revision=${SHA}" \
+            --label "org.opencontainers.image.licenses=${LICENSES}" \
+            --label "berth.programs=${PROGRAMS}" \
+            --label "berth.source=${SOURCE}" \
+            --tag "${IMAGE}:build" \
+            images/sandbox-bosun
+
+      # Also installs the newest Claude Code, which the claude-code image downloads itself.
+      - name: Check
+        env:
+          AGENT: ${{ matrix.agent }}
+        run: |
+          docker pull --quiet "${IMAGE}:latest"
+          PUBLISHED="${IMAGE}:latest" images/sandbox-bosun/check.sh "${IMAGE}:build" "$AGENT"
+
+      # Sandboxes keep the digest they were given, so published images are never deleted. Every one
+      # has a tag of its own, which also keeps the previous one from becoming untagged.
+      - name: Push (main, tags, new releases)
+        if: github.event_name != 'pull_request' && github.repository == 'evumi/berth'
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          PROGRAMS: ${{ steps.latest.outputs.programs }}
+          SOURCE: ${{ steps.latest.outputs.source }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN: ${{ github.run_id }}.${{ github.run_attempt }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          if [ "$EVENT" = schedule ]; then
+            published="$(docker image inspect -f '{{index .Config.Labels "berth.programs"}} {{index .Config.Labels "berth.source"}}' "${IMAGE}:latest")"
+            if [ "$published" = "$PROGRAMS $SOURCE" ]; then
+              echo "latest already has $PROGRAMS" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          tags="${PROGRAMS}-${RUN}"
+          if [ "$EVENT" = push ]; then
+            tags="$tags sha-${SHA:0:12}"
+            if [ "$REF_TYPE" = "tag" ]; then tags="$tags $REF_NAME"; fi
+          fi
+          # latest goes last: it is what new sandboxes and upgrades resolve.
+          for tag in $tags latest; do
+            docker tag "${IMAGE}:build" "${IMAGE}:${tag}"
+            docker push "${IMAGE}:${tag}"
+          done
+          docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE}:build" >> "$GITHUB_STEP_SUMMARY"

@@ -51,6 +51,8 @@ var platformCases = []specCase{
 	{spec: "platform node-cleanup-run", args: []string{"platform", "node-cleanup-run"}, method: "POST", uri: "/api/v1/platform/node-cleanup/run"},
 	{spec: "platform node-cleanup-delete-volume", args: []string{"platform", "node-cleanup-delete-volume", "--node", "node_1", "--volume", "berth-old-data", "--confirm", "berth-old-data"}, method: "DELETE", uri: "/api/v1/platform/node-cleanup/nodes/node_1/volumes/berth-old-data", body: `{"confirm":"berth-old-data"}`},
 	{spec: "platform orgs", args: []string{"platform", "orgs"}, method: "GET", uri: "/api/v1/platform/orgs/"},
+	{spec: "platform demo-sandbox-exemption", args: []string{"platform", "demo-sandbox-exemption", "--org", "org_2"}, method: "GET", uri: "/api/v1/platform/orgs/org_2/demo-sandbox-exemption"},
+	{spec: "platform demo-sandbox-exemption-set", args: []string{"platform", "demo-sandbox-exemption-set", "--org", "org_2", "--exempt=true"}, method: "PUT", uri: "/api/v1/platform/orgs/org_2/demo-sandbox-exemption", body: `{"exempt":true}`},
 	{spec: "platform panel-domain", args: []string{"platform", "panel-domain"}, method: "GET", uri: "/api/v1/platform/panel-domain/"},
 	{spec: "platform panel-domain-set", args: []string{"platform", "panel-domain-set", "--domain", "panel.example.com", "--https-only"}, method: "PUT", uri: "/api/v1/platform/panel-domain/", body: `{"domain":"panel.example.com","https_only":true}`},
 	{spec: "platform panel-domain-delete", args: []string{"platform", "panel-domain-delete"}, method: "DELETE", uri: "/api/v1/platform/panel-domain/"},

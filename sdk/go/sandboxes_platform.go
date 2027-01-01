@@ -119,6 +119,9 @@ type SandboxProcess struct {
 	ExitCode   int       `json:"exit_code"`
 	StartedAt  time.Time `json:"started_at"`
 	ExitedAt   time.Time `json:"exited_at,omitempty"`
+	// RestartCount and NextRestartAt are set only for the startup process (ID "startup").
+	RestartCount  int       `json:"restart_count,omitempty"`
+	NextRestartAt time.Time `json:"next_restart_at,omitempty"`
 }
 
 // SandboxProcessStartOptions configures StartProcess.

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts the newest Codex there is.
+bin="$(/usr/local/lib/berth/install-program codex --if-missing)" || exit 1
+exec "$bin" "$@"

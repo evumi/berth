@@ -80,6 +80,9 @@ const (
 	codeUnavailable    = "unavailable"
 	codeNotImplemented = "not_implemented"
 	codeTooLarge       = "too_large"
+	// demo_limit: a sandbox request above demo mode's limits (422), or a sandbox feature demo
+	// mode turns off (403).
+	codeDemoLimit = "demo_limit"
 	// DNS provider / certificate scope errors (docs/DNS-PROVIDERS-AND-DB-TLS.md §5).
 	codeNoProviderForZone  = "no_provider_for_zone"
 	codeAmbiguousProvider  = "ambiguous_provider"

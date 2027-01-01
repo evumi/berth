@@ -72,6 +72,9 @@ var ErrSandboxesUnsupported = errors.New("sandbox command refused: upgrade this 
 // ErrSandboxEgressUnsupported: the node's agent does not enforce BERTH-SBX egress firewall isolation.
 var ErrSandboxEgressUnsupported = errors.New("sandbox egress refused: this node does not enforce sandbox egress firewall isolation")
 
+// ErrSandboxStartupUnsupported: the node's agent does not supervise sandbox startup processes.
+var ErrSandboxStartupUnsupported = errors.New("sandbox startup process refused: this node's agent is too old; upgrade it first")
+
 var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // NewID returns prefix + 20 random base32 characters (lowercase, so it is usable in Docker
@@ -565,6 +568,8 @@ type Capabilities struct {
 	Sandboxes bool
 	// SandboxEgressIsolation: BERTH-SBX-FWD/IN firewall chains are programmed for bsx-egress.
 	SandboxEgressIsolation bool
+	// SandboxStartup: supervises CreateSandbox.startup.
+	SandboxStartup bool
 	// Runsc: node has gVisor (runsc) runtime available (Hello.runsc).
 	Runsc bool
 	// SandboxCheckpoint: startup smoke probe verified gVisor memory checkpoint/restore works.
@@ -696,6 +701,12 @@ func (r *Registry) Sandboxes(nodeID string) bool {
 func (r *Registry) SandboxEgressIsolation(nodeID string) bool {
 	caps := r.Capabilities(nodeID)
 	return caps.Sandboxes && caps.SandboxEgressIsolation
+}
+
+// SandboxStartup reports whether the node's connected agent supervises sandbox startup processes.
+func (r *Registry) SandboxStartup(nodeID string) bool {
+	caps := r.Capabilities(nodeID)
+	return caps.Sandboxes && caps.SandboxStartup
 }
 
 // SupportsEphemeralRunner reports whether the node's agent can run isolated gVisor GitHub runners.
@@ -930,6 +941,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 			if mode := cs.GetNetworkMode(); mode != "" && mode != string(core.SandboxNetworkIsolated) && !caps.SandboxEgressIsolation {
 				return nil, ErrSandboxEgressUnsupported
 			}
+			if cs.GetStartup() != nil && !caps.SandboxStartup {
+				return nil, ErrSandboxStartupUnsupported
+			}
 		}
 		if fk := cmd.GetForkSandbox(); fk != nil {
 			caps := r.connCaps(c)
@@ -948,6 +962,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 			if mode := ss.GetSpec().GetNetworkMode(); mode != "" && mode != string(core.SandboxNetworkIsolated) && !caps.SandboxEgressIsolation {
 				return nil, ErrSandboxEgressUnsupported
 			}
+			if ss.GetSpec().GetStartup() != nil && !caps.SandboxStartup {
+				return nil, ErrSandboxStartupUnsupported
+			}
 		}
 		if rs := cmd.GetResumeSandbox(); rs != nil {
 			caps := r.connCaps(c)
@@ -956,6 +973,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 			}
 			if mode := rs.GetFallbackSpec().GetNetworkMode(); mode != "" && mode != string(core.SandboxNetworkIsolated) && !caps.SandboxEgressIsolation {
 				return nil, ErrSandboxEgressUnsupported
+			}
+			if rs.GetFallbackSpec().GetStartup() != nil && !caps.SandboxStartup {
+				return nil, ErrSandboxStartupUnsupported
 			}
 		}
 		if cmd.GetDestroySandbox() != nil || cmd.GetSandboxFileOp() != nil ||

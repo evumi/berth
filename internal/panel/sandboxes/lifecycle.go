@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/agentsrv"
 )
 
 const (
@@ -31,6 +32,13 @@ func (m *Manager) RunReaper(ctx context.Context) {
 			return
 		case <-tick.C:
 			m.ReapOnce(ctx)
+			// A node that does not answer must not hold up the next sweep.
+			if m.retryingRemovals.CompareAndSwap(false, true) {
+				go func() {
+					defer m.retryingRemovals.Store(false)
+					m.RetryRemovals(ctx)
+				}()
+			}
 		case <-m.pendingWake:
 			m.reconcilePendingTransitions(ctx)
 		}
@@ -121,6 +129,12 @@ func (m *Manager) reapOne(ctx context.Context, ref core.SandboxRef, now time.Tim
 	if !hardExpired && !idleExpired {
 		return false
 	}
+	if sbx.Status == core.SandboxStarting && volumeRetained(sbx) {
+		// A start interrupted by a panel restart is not an expiry: the workspace volume predates
+		// it. Stop whatever the node started and let the caller start again.
+		m.bestEffortStop(ref.NodeID, ref.OrgID, ref.ID, true)
+		return m.stopReconciledSandboxLocked(ctx, ref, "sandbox start did not complete", now)
+	}
 	if !hardExpired && sbx.Status == core.SandboxRunning {
 		switch sbx.IdleAction {
 		case core.SandboxIdlePause:
@@ -128,7 +142,9 @@ func (m *Manager) reapOne(ctx context.Context, ref core.SandboxRef, now time.Tim
 			if sbx.StorageMode == core.SandboxStorageVolume {
 				fb = "stop"
 			}
-			if _, perr := m.pauseLocked(ctx, ref.OrgID, "", ref.ID, PauseInput{Fallback: fb}); perr == nil {
+			_, perr := m.pauseLocked(ctx, ref.OrgID, "", ref.ID, PauseInput{Fallback: fb})
+			if perr == nil {
+				m.clearIdleRetry(ref.ID)
 				return len(sbx.PreviewPorts) > 0
 			}
 			// If Pause left the sandbox in pausing (transport/timeout outcome unknown), do not
@@ -136,19 +152,38 @@ func (m *Manager) reapOne(ctx context.Context, ref core.SandboxRef, now time.Tim
 			if cur, err := os.Sandbox(ctx, ref.ID); err == nil && cur.Status == core.SandboxPausing {
 				m.log.Warn("reaper: idle pause outcome unknown, deferring to reconciliation", "sandbox", ref.ID)
 				return false
+			} else if err != nil && keepOnIdleFailure(sbx) {
+				m.log.Warn("reaper: reload sandbox after failed idle pause", "sandbox", ref.ID, "err", err)
+				return false
+			}
+			if keepOnIdleFailure(sbx) {
+				m.deferIdleAction(ctx, sbx, now, perr)
+				return false
 			}
 			m.log.Warn("reaper: idle pause failed, falling back to expire", "sandbox", ref.ID)
 		case core.SandboxIdleStop:
 			if sbx.StorageMode == core.SandboxStorageVolume {
-				if _, serr := m.stopLocked(ctx, ref.OrgID, "", ref.ID, "idle stopped"); serr == nil {
+				_, serr := m.stopLocked(ctx, ref.OrgID, "", ref.ID, "idle stopped")
+				if serr == nil {
+					m.clearIdleRetry(ref.ID)
 					return len(sbx.PreviewPorts) > 0
+				}
+				if keepOnIdleFailure(sbx) {
+					m.deferIdleAction(ctx, sbx, now, serr)
+					return false
 				}
 				m.log.Warn("reaper: idle stop failed, falling back to expire", "sandbox", ref.ID)
 			}
 		}
 	}
+	// Waiting for the node can outlast the panel's own shutdown grace, and no later sweep finishes it.
+	ctx = context.WithoutCancel(ctx)
 	m.settleBeforeTransition(ctx, sbx)
 	m.forgetMeteringState(ref.ID)
+	if err := m.releaseVolume(ctx, os, sbx, core.SandboxExpired, "expired"); err != nil {
+		m.log.Warn("reaper: release sandbox volume", "sandbox", ref.ID, "err", err)
+		return false
+	}
 	if ref.NodeID != "" {
 		m.bestEffortDestroy(ref.NodeID, ref.OrgID, ref.ID)
 	}
@@ -186,6 +221,17 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 	for _, ref := range pausedRefs {
 		pausedByID[ref.ID] = ref
 	}
+	removals, err := m.store.System().SandboxRemovalsByNode(ctx, node.ID)
+	if err != nil {
+		// Unconfirmed removals stay recorded; the loop below only ever keeps their volumes.
+		m.log.Warn("reconcile sandboxes: load removals", "node", node.ID, "err", err)
+	}
+	// Last, because a removal can wait for a process to exit while the lists above grow stale.
+	defer m.replayRemovals(removals)
+	removing := make(map[string]bool, len(removals))
+	for _, ref := range removals {
+		removing[ref.ID] = true
+	}
 	reportedByID := make(map[string]*agentpb.RunningSandbox, len(hello.GetSandboxesRunning()))
 	refreshNeeded := false
 	now := m.now()
@@ -193,6 +239,9 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 	for _, rs := range hello.GetSandboxesRunning() {
 		sbxID := rs.GetSandboxId()
 		reportedByID[sbxID] = rs
+		if removing[sbxID] {
+			continue
+		}
 		if m.isCreating(sbxID) {
 			// In-flight Create/Start/Pause/Resume owns this container; never destroy or mark stopped mid-transition.
 			continue
@@ -222,8 +271,7 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 		}
 		ref, known := activeByID[sbxID]
 		if !known || ref.OrgID != rs.GetOrgId() {
-			// Unknown, terminal, or org-mismatched orphan container: remove immediately.
-			m.bestEffortDestroy(node.ID, rs.GetOrgId(), sbxID)
+			m.reconcileUnlistedSandbox(ctx, node.ID, rs.GetOrgId(), sbxID)
 			continue
 		}
 		if rs.GetState() != "running" {
@@ -237,12 +285,14 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 			}
 			// Sandboxes never auto-restart after container exit or node reboot.
 			// Preserve persistent named volumes instead of destroying them.
-			if ref.StorageMode == core.SandboxStorageVolume {
-				m.bestEffortStop(node.ID, ref.OrgID, ref.ID, true)
-			} else {
-				m.bestEffortDestroy(node.ID, ref.OrgID, ref.ID)
+			cleanup := func() {
+				if ref.StorageMode == core.SandboxStorageVolume {
+					m.bestEffortStop(node.ID, ref.OrgID, ref.ID, true)
+				} else {
+					m.bestEffortDestroy(node.ID, ref.OrgID, ref.ID)
+				}
 			}
-			if m.stopReconciledSandbox(ctx, ref, "sandbox container exited on node", now) {
+			if m.stopReconciledSandbox(ctx, ref, cleanup, "sandbox container exited on node", now) {
 				refreshNeeded = true
 			}
 			continue
@@ -289,7 +339,7 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 			if ref.Status == core.SandboxStarting {
 				reason = "sandbox start did not complete before node reconnect"
 			}
-			if m.stopReconciledSandbox(ctx, ref, reason, now) {
+			if m.stopReconciledSandbox(ctx, ref, nil, reason, now) {
 				refreshNeeded = true
 			}
 		case core.SandboxResuming:
@@ -371,21 +421,29 @@ func (m *Manager) reconcileRunningPreviews(ctx context.Context, ref core.Sandbox
 	return true
 }
 
-// DrainNode destroys all active sandboxes on nodeID and marks them stopped ("node drained")
-// so ephemeral sandboxes never block node drain.
+// DrainNode removes all active sandboxes from nodeID and marks them stopped ("node drained")
+// so ephemeral sandboxes never block node drain. Workspace volumes are kept.
 func (m *Manager) DrainNode(ctx context.Context, nodeID string) error {
 	refs, err := m.store.System().ActiveSandboxesByNode(ctx, nodeID)
 	if err != nil {
 		return err
 	}
 	now := m.now()
-	refreshNeeded := false
+	// A stop waits for the startup process to exit, so drain several sandboxes at once.
+	var refreshNeeded atomic.Bool
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, reaperConcurrency)
 	for _, ref := range refs {
-		if m.drainOne(ctx, nodeID, ref, now) {
-			refreshNeeded = true
-		}
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if m.drainOne(ctx, nodeID, ref, now) {
+				refreshNeeded.Store(true)
+			}
+		})
 	}
-	if refreshNeeded {
+	wg.Wait()
+	if refreshNeeded.Load() {
 		m.bestEffortRefreshRoutes(ctx)
 	}
 	return nil
@@ -395,8 +453,14 @@ func (m *Manager) drainOne(ctx context.Context, nodeID string, ref core.SandboxR
 	unlock := m.lockSandbox(ref.ID)
 	defer unlock()
 	os := m.store.Org(ref.OrgID)
-	if sbx, err := os.Sandbox(ctx, ref.ID); err == nil && sbx.StorageMode == core.SandboxStorageVolume {
-		// Preserve named workspace volume & secrets across node drain for persistent sandboxes.
+	sbx, err := os.Sandbox(ctx, ref.ID)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		m.log.Warn("drain: load sandbox", "sandbox", ref.ID, "err", err)
+		return false
+	}
+	if err == nil && sbx.StorageMode == core.SandboxStorageVolume {
+		// Preserve named workspace volume & secrets across node drain. When the node is offline the
+		// container survives; ReconcileHello stops it, still keeping the volume, on reconnect.
 		m.bestEffortStop(nodeID, ref.OrgID, ref.ID, true)
 		return m.stopReconciledSandboxLocked(ctx, ref, "node drained", now)
 	}
@@ -408,18 +472,36 @@ func (m *Manager) bestEffortStop(nodeID, orgID, sandboxID string, keepVolume boo
 	if m.agents == nil || nodeID == "" {
 		return
 	}
-	sctx, cancel := context.WithTimeout(context.Background(), defaultDestroyTimeout)
+	sctx, cancel := context.WithTimeout(context.Background(), defaultStopTimeout)
 	defer cancel()
-	_, _ = m.agents.Send(sctx, nodeID, &agentpb.PanelMessage{
+	res, err := m.agents.Send(sctx, nodeID, &agentpb.PanelMessage{
 		Cmd: &agentpb.PanelMessage_StopSandbox{
 			StopSandbox: &agentpb.StopSandbox{SandboxId: sandboxID, OrgId: orgID, KeepVolume: keepVolume},
 		},
 	})
+	switch {
+	case errors.Is(err, agentsrv.ErrNodeOffline):
+	case err != nil:
+		m.log.Warn("stop sandbox on agent", "node", nodeID, "sandbox", sandboxID, "err", err)
+	case !res.GetOk():
+		m.log.Warn("stop sandbox on agent", "node", nodeID, "sandbox", sandboxID, "err", res.GetError())
+	}
 }
 
-func (m *Manager) stopReconciledSandbox(ctx context.Context, ref core.SandboxRef, reason string, now time.Time) bool {
+// stopReconciledSandbox runs cleanup and marks the sandbox stopped, unless it was started or
+// changed in another way after ref was listed.
+func (m *Manager) stopReconciledSandbox(ctx context.Context, ref core.SandboxRef, cleanup func(), reason string, now time.Time) bool {
 	unlock := m.lockSandbox(ref.ID)
 	defer unlock()
+	if m.isCreating(ref.ID) {
+		return false
+	}
+	if cur, err := m.store.Org(ref.OrgID).Sandbox(ctx, ref.ID); err == nil && (cur.Status != ref.Status || cur.ContainerID != ref.ContainerID) {
+		return false
+	}
+	if cleanup != nil {
+		cleanup()
+	}
 	return m.stopReconciledSandboxLocked(ctx, ref, reason, now)
 }
 
@@ -428,7 +510,7 @@ func (m *Manager) stopReconciledSandboxLocked(ctx context.Context, ref core.Sand
 	sbx, err := os.Sandbox(ctx, ref.ID)
 	hadPreview := false
 	containerID := ref.ContainerID
-	keepSecrets := false
+	keepSecrets := ref.StorageMode == core.SandboxStorageVolume
 	if err == nil {
 		if !sbx.IsActive() {
 			return false

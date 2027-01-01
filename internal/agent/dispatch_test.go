@@ -577,3 +577,22 @@ func TestRunnerStopSelectRaceNeverDropsResultOrClearsKeep(t *testing.T) {
 		}
 	}
 }
+
+// A start waiting for a slot behind deploys would run after the destroy sent to undo it.
+func TestSandboxLifecycleDoesNotWaitForCommandSlots(t *testing.T) {
+	s := newSink()
+	d := newTestDispatcher(t, &fakeRuntime{}, s)
+	for range cap(d.cmdSem) {
+		d.cmdSem <- struct{}{}
+	}
+	ctx := context.Background()
+	for id, msg := range map[string]*agentpb.PanelMessage{
+		"start":   {Cmd: &agentpb.PanelMessage_StartSandbox{StartSandbox: &agentpb.StartSandbox{}}},
+		"stop":    {Cmd: &agentpb.PanelMessage_StopSandbox{StopSandbox: &agentpb.StopSandbox{}}},
+		"destroy": {Cmd: &agentpb.PanelMessage_DestroySandbox{DestroySandbox: &agentpb.DestroySandbox{}}},
+	} {
+		msg.RequestId = id
+		d.handle(ctx, ctx, msg)
+		s.nextResult(t, id)
+	}
+}

@@ -50,6 +50,9 @@ const zh = {
   cleanupDone: (p: number, s: number) => `已清理 ${p} 个临时项目、${s} 个临时服务`,
   lastSweepLabel: '上次巡检',
   lastSweepSummary: (p: number, s: number) => `清理 ${p} 个项目、${s} 个服务`,
+  exemptTitle: '沙箱限制豁免',
+  exemptHint: '被豁免的组织，成员和机器令牌创建沙箱时不受演示模式的规格上限限制；令牌权限和组织配额照常检查。共享 Demo 组织不能豁免。',
+  exemptSaved: (on: boolean): string => (on ? '已豁免，不受演示模式沙箱上限限制' : '已恢复演示模式沙箱上限'),
 }
 
 const en: typeof zh = {
@@ -100,6 +103,9 @@ const en: typeof zh = {
   cleanupDone: (p: number, s: number) => `Cleaned ${p} temporary projects and ${s} services`,
   lastSweepLabel: 'Last sweep',
   lastSweepSummary: (p: number, s: number) => `${p} projects, ${s} services deleted`,
+  exemptTitle: 'Sandbox limit exemptions',
+  exemptHint: 'Members and machine tokens of an exempt organization can create sandboxes above the demo limits. Token scopes and organization quotas still apply. The shared demo organization cannot be exempt.',
+  exemptSaved: (on: boolean): string => (on ? 'Demo sandbox limits lifted' : 'Demo sandbox limits restored'),
 }
 
 const ja: typeof zh = {
@@ -124,6 +130,9 @@ const ja: typeof zh = {
   disabledTitle: 'デモモードは無効です',
   statusActive: '有効',
   cleanupButton: '一時リソースを今すぐ削除',
+  exemptTitle: 'サンドボックス上限の免除',
+  exemptHint: '免除した組織のメンバーとマシントークンは、デモモードの上限を超えるサンドボックスを作成できます。トークンの権限と組織のクォータは引き続き適用されます。共有デモ組織は免除できません。',
+  exemptSaved: (on: boolean): string => (on ? 'デモの上限を免除しました' : 'デモの上限を元に戻しました'),
 }
 
 const es: typeof zh = {
@@ -148,6 +157,9 @@ const es: typeof zh = {
   disabledTitle: 'Modo demo desactivado',
   statusActive: 'Activo',
   cleanupButton: 'Limpiar recursos temporales',
+  exemptTitle: 'Exenciones del límite de sandboxes',
+  exemptHint: 'Los miembros y tokens de máquina de una organización exenta pueden crear sandboxes por encima de los límites de la demo. Se siguen aplicando los permisos del token y las cuotas. La organización demo compartida no puede estar exenta.',
+  exemptSaved: (on: boolean): string => (on ? 'Límites de demo eliminados' : 'Límites de demo restaurados'),
 }
 
 export function useDemoText() {

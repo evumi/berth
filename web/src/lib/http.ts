@@ -9,6 +9,7 @@ export type ErrorCode =
   | 'not_found'
   | 'conflict'
   | 'version_conflict'
+  | 'demo_limit'
   | 'invalid'
   | 'forbidden'
   | 'unauthorized'
@@ -52,6 +53,7 @@ export const KNOWN_CODES = new Set<string>([
   'not_found',
   'conflict',
   'version_conflict',
+  'demo_limit',
   'invalid',
   'forbidden',
   'unauthorized',

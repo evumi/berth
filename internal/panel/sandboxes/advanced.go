@@ -277,11 +277,17 @@ func protoProcToCore(p *agentpb.SandboxProcessInfo) *core.SandboxProcess {
 		return nil
 	}
 	out := &core.SandboxProcess{
+
 		ID:         p.GetId(),
 		Tag:        p.GetTag(),
 		CmdSummary: p.GetCmdSummary(),
 		Status:     p.GetStatus(),
 		ExitCode:   int(p.GetExitCode()),
+
+		RestartCount: int(p.GetRestartCount()),
+	}
+	if p.GetNextRestartUnix() > 0 {
+		out.NextRestartAt = time.Unix(p.GetNextRestartUnix(), 0).UTC()
 	}
 	if p.GetStartedUnix() > 0 {
 		out.StartedAt = time.Unix(p.GetStartedUnix(), 0).UTC()

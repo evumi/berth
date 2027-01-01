@@ -137,6 +137,11 @@ func TestOrgsAndMembers(t *testing.T) {
 	if o, _ := os.Get(ctx); o.Name != "Renamed" || o.TerminalForMembers || o.MaxPreviews != 7 || o.MaxMemoryMB != 1024 {
 		t.Fatalf("setting update %+v", o)
 	}
+	exempt := true
+	must(t, os.UpdateOrg(ctx, store.OrgUpdate{DemoSandboxExempt: &exempt}))
+	if o, _ := os.Get(ctx); !o.DemoSandboxExempt || o.Name != "Renamed" || o.MaxPreviews != 7 {
+		t.Fatalf("demo sandbox exemption update %+v", o)
+	}
 	must(t, os.UpdateOrg(ctx, store.OrgUpdate{}))
 	isErr(t, db.Org("org_missing").UpdateOrg(ctx, store.OrgUpdate{Name: &name}), core.ErrNotFound)
 	_, err = db.Org("org_missing").Get(ctx)
