@@ -29,8 +29,15 @@ def prune(store, keep, on_github):
     if keep < 1:
         raise ValueError('At least one release must be kept')
     found = release_keys(store.list())
+    # An upload that stopped has no manifest: it takes no place among the newest, and stays while
+    # it is newer than one of them, for a retry.
+    complete = sorted((t for t in found if t + '/release.json' in found[t]), key=version, reverse=True)
+    newest = complete[:keep]
+    kept = {t for t in found if not newest or version(t) >= version(newest[-1])}
+    # Release candidates must not push out the stable release before the current one: Homebrew and
+    # panels that checked a moment ago still download it.
+    kept.update([t for t in complete if version(t)[1]][:2])
     # Panels and installers follow a channel to its release, however old that is.
-    kept = set(sorted(found, key=version, reverse=True)[:keep])
     for channel in CHANNELS:
         current = store.read(channel)
         if current:

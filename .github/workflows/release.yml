@@ -483,13 +483,6 @@ jobs:
           fi
         done
       if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'evumi/berth'
-'on':
-  push:
-    branches:
-    - main
-    tags:
-    - v*
-  workflow_dispatch:
     # Last, and only a warning: by now the release is out, and the next one cleans up as well.
     - name: Keep the newest 3 releases on R2
       env:
@@ -507,3 +500,10 @@ jobs:
           echo "::warning title=R2 cleanup::old releases were not all deleted from R2 (see above); the release itself is unaffected"
         fi
       if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'evumi/berth'
+'on':
+  push:
+    branches:
+    - main
+    tags:
+    - v*
+  workflow_dispatch:

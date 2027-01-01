@@ -32,17 +32,23 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(s.tags(), {'v0.5.9', 'v0.5.10', 'v0.5.11'})
         self.assertEqual(s.deleted[0], 'v0.4.30/release.json')
     def test_channels_keep_their_release(self):
-        s = FakeStore(['v1.0.0', 'v1.1.0-rc.1', 'v1.1.0-rc.2', 'v1.1.0-rc.3', 'v1.1.0-rc.4'], latest='v1.0.0', next='v1.1.0-rc.4')
-        self.assertEqual(self.prune(s), ['v1.1.0-rc.1'])
-        self.assertIn('v1.0.0', s.tags())
+        s = FakeStore(['v0.1.0', 'v0.2.0-rc.1', 'v0.9.0', 'v1.0.0', 'v1.0.1', 'v1.0.2'], latest='v0.1.0', next='v0.2.0-rc.1')
+        self.assertEqual(self.prune(s), ['v0.9.0'])
     def test_a_release_sorts_after_its_candidates(self):
         s = FakeStore(['v1.1.0', 'v1.1.0-rc.1', 'v1.0.0', 'v0.9.0'], latest='v1.1.0')
         self.assertEqual(self.prune(s), ['v0.9.0'])
+    def test_candidates_do_not_push_out_the_previous_stable(self):
+        s = FakeStore(['v1.0.0', 'v1.0.1', 'v1.1.0-rc.1', 'v1.1.0-rc.2', 'v1.1.0'], latest='v1.1.0', next='v1.1.0-rc.2')
+        self.assertEqual(self.prune(s), ['v1.0.0'])
+    def test_an_incomplete_upload_takes_no_place(self):
+        s = FakeStore(['v1.0.0', 'v1.0.1', 'v1.0.2', 'v1.0.3', 'v1.0.4'], latest='v1.0.3')
+        for tag in ('v1.0.0', 'v1.0.4'): s.objects.remove(tag + '/release.json')
+        self.assertEqual(self.prune(s), ['v1.0.0'])
     def test_only_releases_that_github_has_are_deleted(self):
-        s = FakeStore(['v1.0.0', 'v1.0.1', 'v1.0.2'], latest='v1.0.2')
-        self.assertEqual(self.prune(s, keep=1, missing=['v1.0.0']), ['v1.0.1'])
+        s = FakeStore(['v0.9.0', 'v1.0.0', 'v1.0.1', 'v1.0.2'], latest='v1.0.2')
+        self.assertEqual(self.prune(s, keep=1, missing=['v0.9.0']), ['v1.0.0'])
     def test_nothing_else_in_the_bucket_is_touched(self):
-        s = FakeStore(['v1.0.0', 'v1.0.1'], latest='v1.0.1')
+        s = FakeStore(['v1.0.0', 'v1.0.1', 'v1.0.2'], latest='v1.0.2')
         other = ['versions/notes.txt', 'v1/latest.json', 'v1.0.0-/x', 'v1.0.0', 'vendor/v1.0.0/x']
         s.objects += other
         self.assertEqual(self.prune(s, keep=1), ['v1.0.0'])
@@ -51,6 +57,13 @@ class PruneTests(unittest.TestCase):
         s = FakeStore(['v1.0.0', 'v1.0.1'], latest='v1.0.1')
         self.assertEqual(self.prune(s), [])
         with self.assertRaises(ValueError): self.prune(s, keep=0)
+    def test_release_workflow_prunes_after_publishing(self):
+        # The step once landed under "on:", which made the whole workflow invalid.
+        text = (Path(__file__).parents[2] / '.github/workflows/release.yml').read_text()
+        job = text.index('\n  validate-and-release:')
+        on = text.index("\n'on':")
+        self.assertTrue(job < text.index('scripts/ci/publish-r2.py dist') < text.index('scripts/ci/prune-r2.py') < on)
+        self.assertEqual(text[on:].split(), ["'on':", 'push:', 'branches:', '-', 'main', 'tags:', '-', 'v*', 'workflow_dispatch:'])
     def test_r2_requests_stay_below_the_prefix(self):
         env = dict(R2_BUCKET='berth-releases', R2_ACCOUNT_ID='a' * 32, R2_PREFIX='berth', R2_PUBLIC_URL='https://releases.example.com',
                    R2_ACCESS_KEY_ID='id', R2_SECRET_ACCESS_KEY='secret')
