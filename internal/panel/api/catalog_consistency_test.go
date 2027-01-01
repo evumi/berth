@@ -170,6 +170,7 @@ var withoutCommand = map[string]bool{
 	"DELETE /orgs/{org}/projects/{project}/sandboxes/{sandbox}/files":                         true,
 	"GET /orgs/{org}/projects/{project}/sandboxes/{sandbox}/files/stream":                     true,
 	"PUT /orgs/{org}/projects/{project}/sandboxes/{sandbox}/files/stream":                     true,
+	"PATCH /orgs/{org}/projects/{project}/sandboxes/{sandbox}":                                true,
 	"PATCH /orgs/{org}/projects/{project}/sandboxes/{sandbox}/timeout":                        true,
 	"POST /orgs/{org}/projects/{project}/sandboxes/{sandbox}/stop":                            true,
 	"POST /orgs/{org}/projects/{project}/sandboxes/{sandbox}/start":                           true,

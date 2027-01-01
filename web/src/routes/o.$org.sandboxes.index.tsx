@@ -853,7 +853,7 @@ function SandboxesListPage() {
         open={!!killTarget}
         onOpenChange={(v) => { if (!v) setKillTarget(null) }}
         title={killTarget ? st.killConfirmTitle(sandboxTitle(killTarget, st.unnamed)) : ''}
-        body={st.killConfirmBody}
+        body={killTarget?.storage_mode === 'volume' ? st.volumeLossBody : st.killConfirmBody}
         confirmLabel={st.kill}
         danger
         loading={kill.isPending}
@@ -864,7 +864,7 @@ function SandboxesListPage() {
         open={!!deleteTarget}
         onOpenChange={(v) => { if (!v) setDeleteTarget(null) }}
         title={deleteTarget ? st.deleteConfirmTitle(sandboxTitle(deleteTarget, st.unnamed)) : ''}
-        body={st.deleteConfirmBody}
+        body={deleteTarget?.storage_mode === 'volume' ? st.volumeLossBody : st.deleteConfirmBody}
         confirmLabel={st.delete}
         danger
         loading={del.isPending}

@@ -274,10 +274,10 @@ func TestCrossTenant(t *testing.T) {
 		},
 		"UpdateOrg": func(t *testing.T) {
 			name, on, n := "hijack", true, 1
-			must(t, sb.UpdateOrg(ctx, store.OrgUpdate{Name: &name, MaxServices: &n, TerminalForMembers: &on}))
+			must(t, sb.UpdateOrg(ctx, store.OrgUpdate{Name: &name, MaxServices: &n, TerminalForMembers: &on, DemoSandboxExempt: &on}))
 			o, err := db.Org(a.org.ID).Get(ctx)
 			must(t, err)
-			if o.Name != "alpha" || o.MaxServices != 0 || o.TerminalForMembers {
+			if o.Name != "alpha" || o.MaxServices != 0 || o.TerminalForMembers || o.DemoSandboxExempt {
 				t.Fatal("org A was modified")
 			}
 			notFound(t, db.Org("org_doesnotexist").UpdateOrg(ctx, store.OrgUpdate{Name: &name}))

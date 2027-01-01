@@ -410,6 +410,7 @@ type OrgUpdate struct {
 	MaxPausedSandboxes  *int
 	MaxSandboxStorageGB *int
 	TerminalForMembers  *bool
+	DemoSandboxExempt   *bool
 }
 
 // StaticInventory is a batch of existing services and their production status.

@@ -11,9 +11,9 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// Isolated sandboxes, workspace snapshots, custom templates, and usage ledger (migrations 0107, 0108, 0110, 0111).
+// Isolated sandboxes, workspace snapshots, custom templates, and usage ledger (migrations 0107, 0108, 0110, 0111, 0129).
 
-const sandboxCols = `id, org_id, project_id, created_by, name, template, image, registry_credential_id, node_id, container_id, status, cpu_milli, memory_mb, disk_mb, pids_limit, network_mode, egress_allowlist_json, runtime_mode, rootfs_mode, env_ciphertext, env_nonce, env_meta_json, preview_ports_json, from_snapshot_id, idle_timeout_seconds, last_activity_at, expires_at, hard_expires_at, error, created_at, stopped_at, storage_mode, workspace_mode, lifecycle_mode, idle_action, volume_name, external_user_id, token_epoch, checkpoint_state, checkpoint_id, checkpoint_key, checkpoint_size_bytes, checkpoint_cpu_sig, last_metered_at, egress_secrets_ciphertext, egress_secrets_nonce, egress_secrets_meta_json`
+const sandboxCols = `id, org_id, project_id, created_by, name, template, image, registry_credential_id, node_id, container_id, status, cpu_milli, memory_mb, disk_mb, pids_limit, network_mode, egress_allowlist_json, runtime_mode, rootfs_mode, env_ciphertext, env_nonce, env_meta_json, preview_ports_json, from_snapshot_id, idle_timeout_seconds, last_activity_at, expires_at, hard_expires_at, error, created_at, stopped_at, storage_mode, workspace_mode, lifecycle_mode, idle_action, volume_name, external_user_id, token_epoch, checkpoint_state, checkpoint_id, checkpoint_key, checkpoint_size_bytes, checkpoint_cpu_sig, last_metered_at, egress_secrets_ciphertext, egress_secrets_nonce, egress_secrets_meta_json, startup_json, startup_env_ciphertext, startup_env_nonce`
 
 const sandboxSnapshotCols = `id, org_id, sandbox_id, project_id, name, template, image, storage_key, sha256, size_bytes, created_by, created_at`
 
@@ -87,7 +87,7 @@ func scanSandbox(s scanner) (*core.Sandbox, error) {
 	var sb core.Sandbox
 	var status, netMode, rtMode, rootfsMode string
 	var storageMode, workspaceMode, lifecycleMode, idleAction, ckptState string
-	var egressJSON, envMetaJSON, previewJSON, egressSecMetaJSON string
+	var egressJSON, envMetaJSON, previewJSON, egressSecMetaJSON, startupJSON string
 	var lastAct, exp, hardExp, created, stopped, lastMetered int64
 	if err := s.Scan(
 		&sb.ID, &sb.OrgID, &sb.ProjectID, &sb.CreatedBy, &sb.Name, &sb.Template, &sb.Image,
@@ -101,6 +101,7 @@ func scanSandbox(s scanner) (*core.Sandbox, error) {
 		&sb.VolumeName, &sb.ExternalUserID, &sb.TokenEpoch,
 		&ckptState, &sb.CheckpointID, &sb.CheckpointKey, &sb.CheckpointSizeBytes, &sb.CheckpointCPUSig,
 		&lastMetered, &sb.EgressSecretsCiphertext, &sb.EgressSecretsNonce, &egressSecMetaJSON,
+		&startupJSON, &sb.StartupEnvCiphertext, &sb.StartupEnvNonce,
 	); err != nil {
 		return nil, err
 	}
@@ -154,6 +155,11 @@ func scanSandbox(s scanner) (*core.Sandbox, error) {
 	if egressSecMetaJSON != "" && egressSecMetaJSON != "[]" && egressSecMetaJSON != "null" {
 		if err := json.Unmarshal([]byte(egressSecMetaJSON), &sb.EgressSecretsMeta); err != nil {
 			return nil, fmt.Errorf("sandbox %s egress_secrets_meta: %w", sb.ID, err)
+		}
+	}
+	if startupJSON != "" {
+		if err := json.Unmarshal([]byte(startupJSON), &sb.Startup); err != nil {
+			return nil, fmt.Errorf("sandbox %s startup: %w", sb.ID, err)
 		}
 	}
 	ports, err := unmarshalSandboxPreviewPorts(previewJSON)
@@ -245,6 +251,16 @@ func (s *orgStore) CreateSandbox(ctx context.Context, sb *core.Sandbox) error {
 		}
 		egressSecMetaJSON = string(b)
 	}
+	startupJSON := ""
+	if sb.Startup != nil {
+		st := *sb.Startup
+		st.Status = nil
+		b, err := json.Marshal(st)
+		if err != nil {
+			return fmt.Errorf("sandbox startup: %w", err)
+		}
+		startupJSON = string(b)
+	}
 	previewJSON, err := marshalSandboxPreviewPorts(sb.PreviewPorts)
 	if err != nil {
 		return err
@@ -262,6 +278,13 @@ func (s *orgStore) CreateSandbox(ctx context.Context, sb *core.Sandbox) error {
 	}
 	if esNonce == nil {
 		esNonce = []byte{}
+	}
+	suCipher, suNonce := sb.StartupEnvCiphertext, sb.StartupEnvNonce
+	if suCipher == nil {
+		suCipher = []byte{}
+	}
+	if suNonce == nil {
+		suNonce = []byte{}
 	}
 	return s.tx(ctx, func(t *orgStore) error {
 		if sb.ProjectID != "" {
@@ -283,7 +306,7 @@ func (s *orgStore) CreateSandbox(ctx context.Context, sb *core.Sandbox) error {
 				return err
 			}
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO sandboxes(`+sandboxCols+`) VALUES (`+placeholders(47)+`)`,
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO sandboxes(`+sandboxCols+`) VALUES (`+placeholders(50)+`)`,
 			sb.ID, t.org, sb.ProjectID, sb.CreatedBy, sb.Name, sb.Template, sb.Image,
 			sb.RegistryCredentialID, sb.NodeID, sb.ContainerID, string(sb.Status),
 			sb.CPUMilli, sb.MemoryMB, sb.DiskMB, sb.PidsLimit,
@@ -295,6 +318,7 @@ func (s *orgStore) CreateSandbox(ctx context.Context, sb *core.Sandbox) error {
 			sb.VolumeName, sb.ExternalUserID, sb.TokenEpoch,
 			string(sb.CheckpointState), sb.CheckpointID, sb.CheckpointKey, sb.CheckpointSizeBytes, sb.CheckpointCPUSig,
 			ts(sb.LastMeteredAt), esCipher, esNonce, egressSecMetaJSON,
+			startupJSON, suCipher, suNonce,
 		)
 		return mapErr(err, "sandbox")
 	})
@@ -507,9 +531,45 @@ func (s *orgStore) UpdateSandboxPreviewPorts(ctx context.Context, id string, por
 }
 
 func (s *orgStore) ClearSandboxSecrets(ctx context.Context, id string) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE sandboxes SET env_ciphertext = ?, env_nonce = ?, egress_secrets_ciphertext = ?, egress_secrets_nonce = ? WHERE org_id = ? AND id = ?`,
-		[]byte{}, []byte{}, []byte{}, []byte{}, s.org, id)
+	res, err := s.d.q.ExecContext(ctx, `UPDATE sandboxes SET env_ciphertext = ?, env_nonce = ?, egress_secrets_ciphertext = ?, egress_secrets_nonce = ?, startup_env_ciphertext = ?, startup_env_nonce = ? WHERE org_id = ? AND id = ?`,
+		[]byte{}, []byte{}, []byte{}, []byte{}, []byte{}, []byte{}, s.org, id)
 	return affected(res, err, "sandbox")
+}
+
+func (s *orgStore) ReleaseSandboxVolume(ctx context.Context, id string) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		res, err := t.d.q.ExecContext(ctx, `UPDATE sandboxes SET volume_name = '' WHERE org_id = ? AND id = ?`, t.org, id)
+		if err := affected(res, err, "sandbox"); err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO sandbox_removals (sandbox_id, org_id, node_id, created_at)
+			SELECT id, org_id, node_id, CAST(? AS BIGINT) FROM sandboxes
+			WHERE org_id = ? AND id = ? AND node_id IN (SELECT id FROM nodes)
+			ON CONFLICT (sandbox_id) DO NOTHING`, ts(time.Now()), t.org, id)
+		return err
+	})
+}
+
+func (s *orgStore) FinishSandboxRemoval(ctx context.Context, id string) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM sandbox_removals WHERE org_id = ? AND sandbox_id = ?`, s.org, id)
+	return err
+}
+
+func (s *orgStore) UpdateSandboxImage(ctx context.Context, id, template, image, registryCredentialID string) error {
+	if image == "" {
+		return fmt.Errorf("sandbox image required: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		if registryCredentialID != "" {
+			if _, err := t.RegistryCredential(ctx, registryCredentialID); err != nil {
+				return err
+			}
+		}
+		res, err := t.d.q.ExecContext(ctx, `UPDATE sandboxes SET template = ?, image = ?, registry_credential_id = ?
+			WHERE org_id = ? AND id = ? AND status = 'stopped' AND storage_mode = 'volume' AND volume_name <> ''`,
+			template, image, registryCredentialID, t.org, id)
+		return affected(res, err, "sandbox")
+	})
 }
 
 func (s *orgStore) DeleteSandbox(ctx context.Context, id string) error {
@@ -1153,6 +1213,24 @@ func (s *systemStore) PausedSandboxesByNode(ctx context.Context, nodeID string) 
 	return scanSandboxRefs(rows)
 }
 
+func (s *systemStore) SandboxRemovalsByNode(ctx context.Context, nodeID string) ([]core.SandboxRef, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT sandbox_id, org_id, node_id FROM sandbox_removals
+		WHERE node_id = ? ORDER BY created_at, sandbox_id`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.SandboxRef
+	for rows.Next() {
+		var r core.SandboxRef
+		if err := rows.Scan(&r.ID, &r.OrgID, &r.NodeID); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *systemStore) AllActiveSandboxPreviewRoutes(ctx context.Context) ([]core.SandboxPreviewRoute, error) {
 	rows, err := s.d.q.QueryContext(ctx, `SELECT id, org_id, node_id, preview_ports_json
 		FROM sandboxes
@@ -1212,12 +1290,14 @@ func (s *systemStore) MeterableSandboxes(ctx context.Context) ([]core.Sandbox, e
 
 func (s *systemStore) PruneOldSandboxes(ctx context.Context, before time.Time) (int64, error) {
 	b := ts(before)
-	// Never prune active sandboxes, paused sandboxes, or stopped sandboxes that still own
-	// a persistent volume or memory checkpoint. Usage ledger tables have no FK to sandboxes,
+	// Never prune active sandboxes, paused sandboxes, stopped sandboxes that still own a
+	// persistent volume or memory checkpoint, or persistent sandboxes an older release marked
+	// expired when a stop failed: the row is the only record of where their files are. Usage ledger tables have no FK to sandboxes,
 	// so billing history survives row pruning.
 	res, err := s.d.q.ExecContext(ctx, `DELETE FROM sandboxes
 		WHERE (status IN ('expired', 'failed')
 		       OR (status = 'stopped' AND storage_mode <> 'volume' AND checkpoint_state = 'none'))
+		  AND NOT (status = 'expired' AND lifecycle_mode = 'persistent' AND volume_name <> '')
 		  AND ((stopped_at > 0 AND stopped_at < ?) OR (stopped_at = 0 AND created_at < ?))`, b, b)
 	if err != nil {
 		return 0, err

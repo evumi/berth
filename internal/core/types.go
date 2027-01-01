@@ -54,6 +54,8 @@ type Org struct {
 	MaxSandboxStorageGB int `json:"max_sandbox_storage_gb"`
 	// TerminalForMembers lets members (not only owners) open terminals into containers.
 	TerminalForMembers bool `json:"terminal_for_members"`
+	// DemoSandboxExempt lifts demo mode's sandbox limits for this org (platform admin only).
+	DemoSandboxExempt bool `json:"demo_sandbox_exempt"`
 }
 
 type Membership struct {

@@ -125,6 +125,7 @@ export const en: Messages = {
   } as Record<string, string>,
   errors: {
     version_conflict: 'Another publish is pending or the live version changed. Close the upload dialog and review the current deployment before publishing again.',
+    demo_limit: 'This is above the demo mode limits.',
     not_found: 'We could not find that. It may have been deleted.',
     conflict: 'This operation conflicts with the current state. Check the details and try again.',
     invalid: 'Something in the form is not right. Check the highlighted fields.',

@@ -6,6 +6,8 @@ import type {
   SandboxPlatformSettings,
   SandboxPreviewPort,
   SandboxSnapshot,
+  SandboxStartup,
+  SandboxStartupInput,
   SandboxTemplate,
 } from '@/lib/types'
 
@@ -17,6 +19,24 @@ interface MockDeps {
   err: (status: number, code: string, message: string, field?: string) => Response
   admin: () => boolean
   role: () => string
+}
+
+function bosunTemplate(key: string, name: string, description: string, image: string): SandboxTemplate {
+  return {
+    key,
+    name,
+    description,
+    category: 'agent',
+    image,
+    default_cpu_milli: 1000,
+    default_memory_mb: 2048,
+    default_disk_mb: 10240,
+    default_network_mode: 'internet',
+    default_storage_mode: 'volume',
+    default_lifecycle_mode: 'persistent',
+    architectures: ['amd64'],
+    default_startup: { argv: ['/usr/local/bin/bosun', 'daemon'], restart: 'always' },
+  }
 }
 
 export const MOCK_SANDBOX_TEMPLATES: SandboxTemplate[] = [
@@ -46,6 +66,8 @@ export const MOCK_SANDBOX_TEMPLATES: SandboxTemplate[] = [
     default_egress_allowlist: ['api.openai.com', 'chatgpt.com', 'github.com', 'api.github.com', 'registry.npmjs.org'],
     recommended_env_keys: ['OPENAI_API_KEY'],
   },
+  bosunTemplate('bosun-claude-code', 'Bosun + Claude Code', 'Bosun machine running bosund with the Claude Code CLI', 'ghcr.io/evumi/berth-sandbox-bosun-claude-code:latest'),
+  bosunTemplate('bosun-codex', 'Bosun + OpenAI Codex', 'Bosun machine running bosund with the OpenAI Codex CLI', 'ghcr.io/evumi/berth-sandbox-bosun-codex:latest'),
   { key: 'alpine', name: 'Alpine 3.21', description: 'Minimal Alpine Linux container (~3.6 MB, fastest cold start)', category: 'linux', image: 'alpine:3.21', default_cpu_milli: 1000, default_memory_mb: 512, default_disk_mb: 256 },
   { key: 'void', name: 'Void Linux', description: 'Minimal musl Void Linux (~19.5 MB) with xbps package manager', category: 'linux', image: 'ghcr.io/void-linux/void-musl:latest', default_cpu_milli: 1000, default_memory_mb: 512, default_disk_mb: 256 },
   { key: 'debian', name: 'Debian 12 Slim', description: 'Minimal Debian Bookworm slim glibc Linux (~28 MB)', category: 'linux', image: 'debian:bookworm-slim', default_cpu_milli: 1000, default_memory_mb: 512, default_disk_mb: 256 },
@@ -129,6 +151,39 @@ const mockSandboxes: Sandbox[] = [
     created_at: iso(-8000_000),
     stopped_at: iso(-6900_000),
   },
+  {
+    id: 'sbx_bosundemo012345678',
+    org_id: 'org_harbor',
+    created_by: 'usr_lin',
+    name: 'bosun-machine',
+    template: 'bosun-claude-code',
+    image: 'ghcr.io/evumi/berth-sandbox-bosun-claude-code:latest',
+    node_id: 'node_tokyo1',
+    status: 'stopped',
+    cpu_milli: 1000,
+    memory_mb: 2048,
+    disk_mb: 10240,
+    pids_limit: 256,
+    network_mode: 'internet',
+    runtime_mode: 'runsc',
+    rootfs_mode: 'readonly',
+    storage_mode: 'volume',
+    lifecycle_mode: 'persistent',
+    idle_action: 'stop',
+    volume_name: 'bsx-vol-bosundemo',
+    env: [],
+    startup: {
+      argv: ['/usr/local/bin/bosun', 'daemon'],
+      cwd: '/home/user',
+      env: [{ key: 'BOSUN_TOKEN', last4: '7c1e' }],
+      restart: 'always',
+    },
+    idle_timeout_seconds: 900,
+    last_activity_at: iso(-5400_000),
+    expires_at: iso(-4500_000),
+    created_at: iso(-9000_000),
+    stopped_at: iso(-4500_000),
+  },
 ]
 
 const mockSnapshots: SandboxSnapshot[] = [
@@ -196,6 +251,16 @@ function listDir(sandboxId: string, dirPath: string): SandboxFileEntry[] {
     }
   }
   return Array.from(entries.values()).sort((a, b) => (a.is_dir !== b.is_dir ? (a.is_dir ? -1 : 1) : a.name.localeCompare(b.name)))
+}
+
+function mockStartup(input?: SandboxStartupInput): SandboxStartup | undefined {
+  if (!input) return undefined
+  return {
+    argv: input.argv,
+    cwd: input.cwd || '/home/user',
+    env: Object.entries(input.env ?? {}).map(([key, val]) => ({ key, last4: val.length > 4 ? val.slice(-4) : val })),
+    restart: input.restart ?? 'on-failure',
+  }
 }
 
 let seq = 100
@@ -392,6 +457,9 @@ export function installSandboxesMock({ on, json, err, admin, role }: MockDeps) {
       rootfs_mode: b?.rootfs_mode || ctpl?.rootfs_mode || 'readonly',
       env: envMeta,
       preview_ports: [],
+      storage_mode: b?.storage_mode || tpl?.default_storage_mode || 'tmpfs',
+      lifecycle_mode: b?.lifecycle_mode || tpl?.default_lifecycle_mode || 'ephemeral',
+      startup: mockStartup(b?.startup ?? tpl?.default_startup),
       from_snapshot_id: b?.from_snapshot_id || undefined,
       idle_timeout_seconds: idle,
       last_activity_at: new Date(nowTs).toISOString(),
@@ -406,7 +474,35 @@ export function installSandboxesMock({ on, json, err, admin, role }: MockDeps) {
 
   on('GET', '/orgs/:org/sandboxes/:sandbox', (m) => {
     const sbx = mockSandboxes.find((s) => s.org_id === m[1] && s.id === m[2])
-    return sbx ? json(200, sbx) : err(404, 'not_found', 'sandbox not found')
+    if (!sbx) return err(404, 'not_found', 'sandbox not found')
+    if (!sbx.startup) return json(200, sbx)
+    const status = { state: sbx.status === 'running' ? 'running' : 'stopped', restart_count: 0 }
+    return json(200, { ...sbx, startup: { ...sbx.startup, status } })
+  })
+
+  on('PATCH', '/orgs/:org/sandboxes/:sandbox', (m, b) => {
+    const denied = requireOperate()
+    if (denied) return denied
+    const sbx = mockSandboxes.find((s) => s.org_id === m[1] && s.id === m[2])
+    if (!sbx) return err(404, 'not_found', 'sandbox not found')
+    const ctpl = b?.template_id ? mockCustomTemplates.find((t) => t.org_id === m[1] && t.id === b.template_id) : undefined
+    const tpl = MOCK_SANDBOX_TEMPLATES.find((t) => t.key === b?.template)
+    const image: string | undefined = String(b?.image ?? '').trim() || ctpl?.image || tpl?.image
+    const credChanges = b?.registry_credential_id !== undefined && b.registry_credential_id !== (sbx.registry_credential_id ?? '')
+    const imageChanges = image !== undefined && image !== sbx.image
+    if (role() !== 'owner' && (credChanges || (sbx.registry_credential_id && imageChanges))) {
+      return err(403, 'forbidden', 'only owners can change image pull credentials')
+    }
+    if (sbx.storage_mode !== 'volume' || sbx.status !== 'stopped') {
+      return err(409, 'conflict', 'the image can only be changed for a stopped volume sandbox')
+    }
+    if (!image && b?.registry_credential_id === undefined) return err(422, 'invalid', 'image is required', 'image')
+    if (image) {
+      sbx.image = image
+      sbx.template = ctpl?.name || tpl?.key || (b?.image ? undefined : sbx.template)
+    }
+    if (b?.registry_credential_id !== undefined) sbx.registry_credential_id = b.registry_credential_id || undefined
+    return json(200, sbx)
   })
 
   on('POST', '/orgs/:org/sandboxes/:sandbox/exec', (m, b) => {

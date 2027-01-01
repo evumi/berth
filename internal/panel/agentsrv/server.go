@@ -581,7 +581,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			DatabasePitr: hello.GetDatabasePitr(), DBReadRoutes: hello.GetDbReadRoutes(), DBWriteRoute: hello.GetDbWriteRoute(), RegionalCells: hello.GetRegionalCells(),
 			PublicUDP: hello.GetPublicUdp(), PublicTCPForwarder: hello.GetPublicTcpForwarder(), PublicTCPProxyProtocol: hello.GetPublicTcpProxyProtocol(),
 			Sandboxes: hello.GetSandboxes(), SandboxEgressIsolation: hello.GetSandboxEgressIsolation(), Runsc: hello.GetRunsc(),
-			SandboxCheckpoint: hello.GetSandboxCheckpoint(), CPUSignature: hello.GetCpuSignature(), SandboxDataPort: int(hello.GetSandboxDataPort()),
+			SandboxCheckpoint: hello.GetSandboxCheckpoint(), SandboxStartup: hello.GetSandboxStartup(), CPUSignature: hello.GetCpuSignature(), SandboxDataPort: int(hello.GetSandboxDataPort()),
 			EphemeralRunner: hello.GetEphemeralRunner(), DedicatedCIRunner: hello.GetDedicatedCiRunner()},
 		dataplane: hello.GetDataplane(),
 		otelSem:   make(chan struct{}, 4)}

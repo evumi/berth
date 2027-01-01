@@ -97,6 +97,12 @@ func (m *Manager) buildStoredCreateSpec(ctx context.Context, orgID string, sbx *
 		redactVals = append(redactVals, rv...)
 	}
 
+	startup, err := m.openStartup(ctx, orgID, sbx)
+	if err != nil {
+		return nil, nil, err
+	}
+	redactVals = append(redactVals, startup.redact...)
+
 	var pbEgress []*agentpb.SandboxEgressSecret
 	if len(sbx.EgressSecretsCiphertext) > 0 && len(sbx.EgressSecretsNonce) > 0 {
 		if m.secrets == nil {
@@ -176,6 +182,8 @@ func (m *Manager) buildStoredCreateSpec(ctx context.Context, orgID string, sbx *
 		VolumeName:       sbx.VolumeName,
 		TokenEpoch:       int32(max(sbx.TokenEpoch, 1)),
 		Persistent:       sbx.LifecycleMode == core.SandboxLifecyclePersistent,
+		Startup:          startup.proto(),
+		NestedSandbox:    imageNestsSandbox(sbx.Image),
 	}
 	return spec, redactVals, nil
 }
@@ -207,7 +215,7 @@ func (m *Manager) stopLocked(ctx context.Context, orgID, actorUserID, sandboxID,
 	m.settleBeforeTransition(ctx, sbx)
 
 	if sbx.NodeID != "" && m.agents != nil {
-		callCtx, cancel := context.WithTimeout(ctx, defaultDestroyTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, defaultStopTimeout)
 		res, sendErr := m.agents.Send(callCtx, sbx.NodeID, &agentpb.PanelMessage{
 			Cmd: &agentpb.PanelMessage_StopSandbox{
 				StopSandbox: &agentpb.StopSandbox{
@@ -266,6 +274,9 @@ func (m *Manager) Start(ctx context.Context, orgID, actorUserID, sandboxID strin
 	if sbx.Status != core.SandboxStopped {
 		return nil, &StateError{Message: fmt.Sprintf("sandbox is %s, not stopped", sbx.Status)}
 	}
+	if sbx.VolumeName == "" {
+		return nil, &StateError{Message: "sandbox was killed and its workspace volume was removed"}
+	}
 	if sbx.NodeID == "" || m.agents == nil {
 		return nil, &UnavailableError{Message: "sandbox worker node is unavailable"}
 	}
@@ -314,6 +325,10 @@ func (m *Manager) Start(ctx context.Context, orgID, actorUserID, sandboxID strin
 			rawErr = res.GetError()
 		}
 		safeErr := scrubSecrets(rawErr, secretsList...)
+		if sendErr != nil && !isSandboxCmdNotDispatched(sendErr) {
+			// The node may still finish this start; do not leave a container behind a stopped record.
+			m.bestEffortStop(sbx.NodeID, orgID, sbx.ID, true)
+		}
 		_ = os.UpdateSandboxState(context.WithoutCancel(ctx), sbx.ID, core.SandboxStopped, "", safeErr, m.now())
 		if sendErr != nil {
 			return nil, &UnavailableError{Message: "worker node could not start sandbox: " + safeErr, Err: sendErr}
@@ -943,7 +958,8 @@ func (m *Manager) commitResumeResult(ctx context.Context, os store.OrgStore, sbx
 func isSandboxCmdNotDispatched(err error) bool {
 	return errors.Is(err, agentsrv.ErrNodeOffline) ||
 		errors.Is(err, agentsrv.ErrSandboxesUnsupported) ||
-		errors.Is(err, agentsrv.ErrSandboxEgressUnsupported)
+		errors.Is(err, agentsrv.ErrSandboxEgressUnsupported) ||
+		errors.Is(err, agentsrv.ErrSandboxStartupUnsupported)
 }
 
 func (m *Manager) deleteCheckpointArchiveBestEffort(ctx context.Context, orgID, archiveKey string) {
@@ -1352,6 +1368,8 @@ func (m *Manager) sanitizeSandbox(sbx *core.Sandbox) *core.Sandbox {
 	cp.EnvNonce = nil
 	cp.EgressSecretsCiphertext = nil
 	cp.EgressSecretsNonce = nil
+	cp.StartupEnvCiphertext = nil
+	cp.StartupEnvNonce = nil
 	cp.DataURL = m.sandboxDataURL(cp.NodeID, cp.ID)
 	m.attachLiveUsage(&cp)
 	return &cp

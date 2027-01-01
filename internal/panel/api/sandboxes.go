@@ -42,6 +42,8 @@ type SandboxesManager interface {
 	List(ctx context.Context, orgID, status, nodeID string, limit int) ([]core.Sandbox, error)
 	ListFiltered(ctx context.Context, orgID string, f store.SandboxFilter) ([]core.Sandbox, error)
 	Get(ctx context.Context, orgID, sandboxID string) (*core.Sandbox, error)
+	AttachStartupStatus(ctx context.Context, sbx *core.Sandbox)
+	UpdateImage(ctx context.Context, orgID, actorUserID, sandboxID string, in sandboxes.UpdateInput) (*core.Sandbox, error)
 	Stats(ctx context.Context, orgID, sandboxID string) (*core.SandboxStats, error)
 	IssueToken(ctx context.Context, orgID, actorUserID, sandboxID string, in sandboxes.IssueTokenInput) (*core.SandboxTokenIssueResult, error)
 	RevokeTokens(ctx context.Context, orgID, actorUserID, sandboxID, jti string, revokeAll bool) (int, error)
@@ -196,6 +198,7 @@ func (s *server) sandboxRoutes(r chi.Router, orgWide, orgEng, projEng func(http.
 	r.With(orgEng, s.requireSandboxEdit).Delete("/sandboxes/{sandbox}/files", s.deleteSandboxFile)
 	r.With(orgEng, s.requireSandboxEdit).Get("/sandboxes/{sandbox}/files/stream", s.getSandboxFileStream)
 	r.With(orgEng, s.requireSandboxEdit).Put("/sandboxes/{sandbox}/files/stream", s.putSandboxFileStream)
+	r.With(orgEng, s.requireSandboxEdit).Patch("/sandboxes/{sandbox}", s.patchSandbox)
 	r.With(orgEng, s.requireSandboxEdit).Patch("/sandboxes/{sandbox}/timeout", s.patchSandboxTimeout)
 	r.With(orgEng, s.requireSandboxEdit).Post("/sandboxes/{sandbox}/stop", s.stopSandbox)
 	r.With(orgEng, s.requireSandboxEdit).Post("/sandboxes/{sandbox}/start", s.startSandbox)
@@ -241,6 +244,7 @@ func (s *server) sandboxRoutes(r chi.Router, orgWide, orgEng, projEng func(http.
 	r.With(projEng, s.requireProjectSandbox).Delete("/projects/{project}/sandboxes/{sandbox}/files", s.deleteSandboxFile)
 	r.With(projEng, s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/files/stream", s.getSandboxFileStream)
 	r.With(projEng, s.requireProjectSandbox).Put("/projects/{project}/sandboxes/{sandbox}/files/stream", s.putSandboxFileStream)
+	r.With(projEng, s.requireProjectSandbox).Patch("/projects/{project}/sandboxes/{sandbox}", s.patchSandbox)
 	r.With(projEng, s.requireProjectSandbox).Patch("/projects/{project}/sandboxes/{sandbox}/timeout", s.patchSandboxTimeout)
 	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/stop", s.stopSandbox)
 	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/start", s.startSandbox)
@@ -337,6 +341,8 @@ func normalizeSandbox(sbx *core.Sandbox) *core.Sandbox {
 	out.EnvNonce = nil
 	out.EgressSecretsCiphertext = nil
 	out.EgressSecretsNonce = nil
+	out.StartupEnvCiphertext = nil
+	out.StartupEnvNonce = nil
 	if out.EnvMeta == nil {
 		out.EnvMeta = []core.SandboxEnvMeta{}
 	}
@@ -475,7 +481,7 @@ func (s *server) listSandboxTemplates(w http.ResponseWriter, r *http.Request) {
 		MaxPreviewPorts:       core.MaxSandboxPreviewPorts,
 		AllowStandardRuntime:  allowStandard,
 	}
-	if s.demoRestricted(r) {
+	if s.demoSandboxRestricted(r) {
 		defs.MaxCPUMilli = min(defs.MaxCPUMilli, demo.MaxSandboxCPUMilli)
 		defs.MaxMemoryMB = min(defs.MaxMemoryMB, demo.MaxSandboxMemoryMB)
 		defs.MaxDiskMB = min(defs.MaxDiskMB, demo.MaxSandboxDiskMB)
@@ -669,37 +675,11 @@ func (s *server) createSandbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if s.demoRestricted(r) {
-		if strings.TrimSpace(in.FromSnapshotID) != "" {
-			s.writeError(w, r, forbidden("sandbox snapshots are disabled in demo mode"))
+	if s.demoSandboxRestricted(r) {
+		if err := limitDemoCreate(&in); err != nil {
+			s.writeError(w, r, err)
 			return
 		}
-		maxIdle := int(demo.MaxSandboxTTL.Seconds())
-		if in.IdleTimeoutSeconds <= 0 || in.IdleTimeoutSeconds > maxIdle {
-			in.IdleTimeoutSeconds = maxIdle
-		}
-		// Clamp zero (template-inherited) and oversized requests so agent templates (e.g.
-		// code-interpreter 2000m/2048MB) cannot bypass demo single-VM guardrails.
-		if in.MemoryMB == 0 || in.MemoryMB > demo.MaxSandboxMemoryMB {
-			in.MemoryMB = demo.MaxSandboxMemoryMB
-		}
-		if in.CPUMilli == 0 || in.CPUMilli > demo.MaxSandboxCPUMilli {
-			in.CPUMilli = demo.MaxSandboxCPUMilli
-		}
-		maxDisk := demo.MaxSandboxDiskMB
-		if in.MemoryMB >= core.MinSandboxMemoryMB {
-			maxDisk = min(maxDisk, core.MaxSandboxTmpfsDiskMB(in.MemoryMB))
-		}
-		if in.DiskMB == 0 || in.DiskMB > maxDisk {
-			in.DiskMB = maxDisk
-		}
-		if in.PidsLimit == 0 || in.PidsLimit > demo.MaxSandboxPids {
-			in.PidsLimit = demo.MaxSandboxPids
-		}
-		in.StorageMode = core.SandboxStorageTmpfs
-		in.LifecycleMode = core.SandboxLifecycleEphemeral
-		in.IdleAction = core.SandboxIdleKill
-		in.RuntimeMode = core.SandboxRuntimeRunsc
 	}
 	sbx, err := s.d.Sandboxes.Create(s.sandboxCtx(r), orgID, user.ID, in)
 	if err != nil {
@@ -794,6 +774,10 @@ func (s *server) startSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	orgID := membership(r).OrgID
+	if err := s.checkDemoStored(r); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	sbx, err := s.d.Sandboxes.Start(s.sandboxCtx(r), orgID, s.user(r).ID, chi.URLParam(r, "sandbox"))
 	if err != nil {
 		s.writeError(w, r, err)
@@ -807,8 +791,8 @@ func (s *server) pauseSandbox(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("sandboxes"))
 		return
 	}
-	if s.demoRestricted(r) {
-		s.writeError(w, r, forbidden("pausing sandboxes is disabled in demo mode"))
+	if s.demoSandboxRestricted(r) {
+		s.writeError(w, r, demoDisabled("pausing sandboxes is disabled in demo mode"))
 		return
 	}
 	var in sandboxes.PauseInput
@@ -837,6 +821,10 @@ func (s *server) resumeSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	orgID := membership(r).OrgID
+	if err := s.checkDemoStored(r); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	res, err := s.d.Sandboxes.Resume(s.sandboxCtx(r), orgID, s.user(r).ID, chi.URLParam(r, "sandbox"), in)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -855,8 +843,8 @@ func (s *server) revertSandbox(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("sandboxes"))
 		return
 	}
-	if s.demoRestricted(r) {
-		s.writeError(w, r, forbidden("sandbox snapshots are disabled in demo mode"))
+	if s.demoSandboxRestricted(r) {
+		s.writeError(w, r, demoDisabled("sandbox snapshots are disabled in demo mode"))
 		return
 	}
 	orgID := membership(r).OrgID
@@ -904,36 +892,12 @@ func (s *server) forkSandbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if s.demoRestricted(r) {
+	if s.demoSandboxRestricted(r) {
 		src, _ := s.d.Sandboxes.Get(r.Context(), orgID, chi.URLParam(r, "sandbox"))
-		if src != nil && src.RuntimeMode == core.SandboxRuntimeStandard {
-			s.writeError(w, r, forbidden("standard runtime sandboxes are disabled in demo mode"))
+		if err := limitDemoFork(&in, src); err != nil {
+			s.writeError(w, r, err)
 			return
 		}
-		maxIdle := int(demo.MaxSandboxTTL.Seconds())
-		if in.IdleTimeoutSeconds <= 0 || in.IdleTimeoutSeconds > maxIdle {
-			in.IdleTimeoutSeconds = maxIdle
-		}
-		if in.MemoryMB > demo.MaxSandboxMemoryMB || (in.MemoryMB == 0 && (src == nil || src.MemoryMB > demo.MaxSandboxMemoryMB)) {
-			in.MemoryMB = demo.MaxSandboxMemoryMB
-		}
-		if in.CPUMilli > demo.MaxSandboxCPUMilli || (in.CPUMilli == 0 && (src == nil || src.CPUMilli > demo.MaxSandboxCPUMilli)) {
-			in.CPUMilli = demo.MaxSandboxCPUMilli
-		}
-		effMem := in.MemoryMB
-		if effMem == 0 && src != nil {
-			effMem = src.MemoryMB
-		}
-		maxDisk := demo.MaxSandboxDiskMB
-		if effMem >= core.MinSandboxMemoryMB {
-			maxDisk = min(maxDisk, core.MaxSandboxTmpfsDiskMB(effMem))
-		}
-		if in.DiskMB > maxDisk || (in.DiskMB == 0 && (src == nil || src.DiskMB > maxDisk)) {
-			in.DiskMB = maxDisk
-		}
-		in.StorageMode = core.SandboxStorageTmpfs
-		in.LifecycleMode = core.SandboxLifecycleEphemeral
-		in.IdleAction = core.SandboxIdleKill
 	}
 	sbx, err := s.d.Sandboxes.Fork(s.sandboxCtx(r), orgID, user.ID, chi.URLParam(r, "sandbox"), in)
 	if err != nil {
@@ -953,6 +917,7 @@ func (s *server) getSandbox(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.d.Sandboxes.AttachStartupStatus(r.Context(), sbx)
 	writeJSON(w, http.StatusOK, normalizeSandbox(sbx))
 }
 
@@ -968,6 +933,44 @@ func (s *server) getSandboxStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)
+}
+
+// patchSandbox changes the image a stopped sandbox uses from its next start.
+func (s *server) patchSandbox(w http.ResponseWriter, r *http.Request) {
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	m := membership(r)
+	sandboxID := chi.URLParam(r, "sandbox")
+	cur, err := s.d.Sandboxes.Get(r.Context(), m.OrgID, sandboxID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var in sandboxes.UpdateInput
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !core.CanManageOrg(m.Role) {
+		in.IfCredentialID = &cur.RegistryCredentialID
+		if in.RegistryCredentialID != nil && strings.TrimSpace(*in.RegistryCredentialID) != cur.RegistryCredentialID {
+			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "only owners can change image pull credentials", Field: "registry_credential_id"})
+			return
+		}
+		imageChanges := in.Template != nil || in.TemplateID != nil || in.Image != nil && strings.TrimSpace(*in.Image) != cur.Image
+		if cur.RegistryCredentialID != "" && imageChanges {
+			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "only owners can change the image of a sandbox with pull credentials", Field: "image"})
+			return
+		}
+	}
+	sbx, err := s.d.Sandboxes.UpdateImage(s.sandboxCtx(r), m.OrgID, s.user(r).ID, sandboxID, in)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, normalizeSandbox(sbx))
 }
 
 func (s *server) patchSandboxTimeout(w http.ResponseWriter, r *http.Request) {
@@ -988,10 +991,10 @@ func (s *server) patchSandboxTimeout(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if s.demoRestricted(r) {
-		maxIdle := int(demo.MaxSandboxTTL.Seconds())
-		if req.IdleTimeoutSeconds > maxIdle {
-			req.IdleTimeoutSeconds = maxIdle
+	if s.demoSandboxRestricted(r) {
+		if err := checkDemoMax("idle_timeout_seconds", req.IdleTimeoutSeconds, demoMaxIdleSeconds()); err != nil {
+			s.writeError(w, r, err)
+			return
 		}
 	}
 	sbx, err := s.d.Sandboxes.ExtendTimeout(s.sandboxCtx(r), orgID, sandboxID, req.IdleTimeoutSeconds)

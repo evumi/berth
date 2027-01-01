@@ -86,7 +86,7 @@ var sandboxSpecs = []*spec{
 		body: []field{
 			str("name", "name", "Display name (up to 64 characters)"),
 			str("project-id", "project_id", "Optional project ID to associate with this sandbox"),
-			str("template", "template", "Built-in template key (code-interpreter, claude-code, codex, alpine, void, debian, arch, base, python, node, bun, go, rust)"),
+			str("template", "template", "Built-in template key (code-interpreter, claude-code, codex, bosun-claude-code, bosun-codex, alpine, void, debian, arch, base, python, node, bun, go, rust)"),
 			str("template-id", "template_id", "Organization custom template ID (stpl_..., alternative to --template/--image)"),
 			str("image", "image", "Custom container image (alternative to --template/--template-id)"),
 			str("registry-credential-id", "registry_credential_id", "Organization registry credential ID for a private --image (org owners only)"),
@@ -108,6 +108,7 @@ var sandboxSpecs = []*spec{
 			str("from-snapshot-id", "from_snapshot_id", "Restore /home/user from this sandbox snapshot ID"),
 			raw("env", "env", "JSON object of environment variables {KEY: VALUE} (encrypted, never echoed)"),
 			raw("egress-secrets", "egress_secrets", "JSON array of host-side egress proxy credential injection rules"),
+			raw("startup", "startup", "JSON startup process {\"argv\":[...],\"cwd\":\"/home/user\",\"env\":{...},\"restart\":\"always|on-failure|never\"}, run on create and on every start"),
 		}},
 	{name: "sandbox exec", use: "Run a non-TTY command inside a running sandbox", method: "POST", path: sbxP + "/exec", scope: "sandboxes:write", dataFile: true,
 		body: []field{
@@ -150,6 +151,14 @@ var sandboxSpecs = []*spec{
 	{name: "sandbox file-delete", use: "Delete a file or directory inside a running sandbox", method: "DELETE", path: sbxP + "/files", scope: "sandboxes:write",
 		query:  []qparam{q("path", "path", "Absolute file or directory path inside the sandbox (required)")},
 		before: sandboxPathRequired},
+	{name: "sandbox update", use: "Change the image of a stopped volume sandbox; it applies on the next start", method: "PATCH", path: sbxP, scope: "sandboxes:write", dataFile: true,
+		body: []field{
+			str("image", "image", "Container image (alternative to --template/--template-id)"),
+			str("template", "template", "Built-in template key whose image to use"),
+			str("template-id", "template_id", "Organization custom template ID whose image to use"),
+			str("registry-credential-id", "registry_credential_id", "Registry credential ID for a private --image, empty string clears it (org owners only)"),
+		},
+		before: needsBody("at least one field or --data-file is required")},
 	{name: "sandbox timeout", use: "Extend or update a running sandbox's idle timeout (within the 24h hard limit)", method: "PATCH", path: sbxP + "/timeout", scope: "sandboxes:write",
 		body: []field{{flag: "idle-timeout-seconds", key: "idle_timeout_seconds", usage: "Idle timeout in seconds, 60-3600", kind: KindInt, required: true}}},
 	{name: "sandbox stop", use: "Stop a volume-backed sandbox while preserving its workspace volume", method: "POST", path: sbxP + "/stop", scope: "sandboxes:write", emptyObject: true},

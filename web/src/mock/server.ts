@@ -5110,10 +5110,24 @@ function platformHTTPSState() {
   return { ...state, scope: 'platform' as const, base_domain: 'preview.berth.example.com', db_certificate: platformDBCertState, providers: state.providers.map((p) => ({ ...p, source: 'platform' as const })) }
 }
 on('GET', '/platform/https', () => (platformAdmin ? json(200, platformHTTPSState()) : err(403, 'forbidden', 'Platform admin required')))
+const demoSandboxExempt = new Set<string>()
+on('GET', '/platform/demo', () =>
+  platformAdmin
+    ? json(200, { enabled: true, initialized: true, org_id: 'org_demo', org_slug: 'demows', org_name: 'Demo', user_email: 'demo@berth.demo', ttl_seconds: 14400, protected_projects: 1, temporary_projects: 2, temporary_services: 3 })
+    : err(403, 'forbidden', 'Platform admin required'),
+)
+on('PUT', '/platform/orgs/:org/demo-sandbox-exemption', (m, b) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const exempt = Boolean(b?.exempt)
+  const id = m[1] ?? ''
+  if (exempt) demoSandboxExempt.add(id)
+  else demoSandboxExempt.delete(id)
+  return json(200, { org_id: id, exempt })
+})
 on('GET', '/platform/orgs', () => {
   if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
   const items = F.orgs
-    .map((o) => ({ id: o.id, name: o.name, slug: o.slug, created_at: o.created_at }))
+    .map((o) => ({ id: o.id, name: o.name, slug: o.slug, created_at: o.created_at, demo_sandbox_exempt: demoSandboxExempt.has(o.id) }))
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   return json(200, { items })
 })

@@ -125,6 +125,7 @@ export const es: Messages = {
   } as Record<string, string>,
   errors: {
     version_conflict: 'Hay otra publicación en curso o la versión activa ha cambiado. Cierra el diálogo y comprueba el despliegue actual antes de volver a publicar.',
+    demo_limit: 'Supera los límites del modo demo.',
     not_found: 'No pudimos encontrarlo. Es posible que haya sido eliminado.',
     conflict: 'Esta operación entra en conflicto con el estado actual. Revisa los detalles e inténtalo de nuevo.',
     invalid: 'Algo en el formulario no es correcto. Revisa los campos resaltados.',

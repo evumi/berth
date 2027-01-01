@@ -5526,10 +5526,11 @@ clients to use sandboxes without granting `terminal` access to production contai
 | Method | Path | Role / Scope | Body / notes |
 |---|---|---|---|
 | GET / PUT | `/platform/sandboxes/settings` | platform admin (`platform:admin`) | `{allow_standard_runtime, prepull_templates, warm_pool}` — platform sandbox policy (warm pool defaults to empty / `0`) |
-| GET / POST | `/orgs/{org}/sandboxes/templates` | GET `viewer+` (`sandboxes:read`); POST `eng+` (`sandboxes:write`) | List built-in templates (`code-interpreter`, `claude-code`, `codex`, `alpine`, `void`, `debian`, `arch`, `base`, `python`, `node`, `bun`, `go`, `rust`), org custom templates, and resource defaults; or create a custom template preset (`registry_credential_id` requires org `owner`) |
+| GET / POST | `/orgs/{org}/sandboxes/templates` | GET `viewer+` (`sandboxes:read`); POST `eng+` (`sandboxes:write`) | List built-in templates (`code-interpreter`, `claude-code`, `codex`, `bosun-claude-code`, `bosun-codex`, `alpine`, `void`, `debian`, `arch`, `base`, `python`, `node`, `bun`, `go`, `rust`), org custom templates, and resource defaults; or create a custom template preset (`registry_credential_id` requires org `owner`) |
 | GET / PATCH / DELETE | `/orgs/{org}/sandboxes/templates/{template}` | GET `viewer+` (`sandboxes:read`); PATCH/DELETE `eng+` (`sandboxes:write`) | Inspect, update, or delete one org custom sandbox template (env returns `key` + `last4` only) |
-| GET / POST | `/orgs/{org}/sandboxes` (and `/orgs/{org}/projects/{project}/sandboxes`) | GET `viewer+` (`sandboxes:read`); POST `eng+` (`sandboxes:write`, 20/min) | List (`?status=&node_id=&project_id=&external_user_id=&limit=`) or create a sandbox (`{name?, project_id?, template?, template_id?, image?, registry_credential_id?, node_id?, cpu_milli?, memory_mb?, disk_mb?, pids_limit?, network_mode? ("isolated"\|"internet"\|"allowlist"), egress_allowlist?, egress_secrets?, runtime_mode? ("runsc"\|"standard"), rootfs_mode? ("readonly"\|"writable"), storage_mode? ("tmpfs"\|"volume"), workspace_mode? ("workspace-write"\|"read-only"), lifecycle_mode? ("ephemeral"\|"persistent"), idle_action? ("kill"\|"stop"\|"pause"), external_user_id?, env?, idle_timeout_seconds?, from_snapshot_id?}`) → 201 `Sandbox`. In `tmpfs` mode `disk_mb` is bounded to 75% of `memory_mb` (implicit defaults clamp automatically); `volume` mode supports persistent named volumes up to 50 GiB and breaks the 24h cap when `lifecycle_mode: "persistent"`. Project-scoped routes also accept project-scoped `bmt_` machine tokens and `selected_projects` members with strict project isolation. |
-| GET / DELETE | `/orgs/{org}/sandboxes/{sandbox}` | GET `viewer+` (`sandboxes:read`, or `bst_v1`); DELETE `eng+` (`sandboxes:write`) | Inspect sandbox metadata (env/egress_secrets return `key`/`name` + `last4` only, plus `data_url` when direct worker data plane is active) or destroy and delete record |
+| GET / POST | `/orgs/{org}/sandboxes` (and `/orgs/{org}/projects/{project}/sandboxes`) | GET `viewer+` (`sandboxes:read`); POST `eng+` (`sandboxes:write`, 20/min) | List (`?status=&node_id=&project_id=&external_user_id=&limit=`) or create a sandbox (`{name?, project_id?, template?, template_id?, image?, registry_credential_id?, node_id?, cpu_milli?, memory_mb?, disk_mb?, pids_limit?, network_mode? ("isolated"\|"internet"\|"allowlist"), egress_allowlist?, egress_secrets?, runtime_mode? ("runsc"\|"standard"), rootfs_mode? ("readonly"\|"writable"), storage_mode? ("tmpfs"\|"volume"), workspace_mode? ("workspace-write"\|"read-only"), lifecycle_mode? ("ephemeral"\|"persistent"), idle_action? ("kill"\|"stop"\|"pause"), external_user_id?, env?, idle_timeout_seconds?, from_snapshot_id?, startup?}`) → 201 `Sandbox`. `startup` is described in "Startup process" below. In `tmpfs` mode `disk_mb` is bounded to 75% of `memory_mb` (implicit defaults clamp automatically); `volume` mode supports persistent named volumes up to 50 GiB and breaks the 24h cap when `lifecycle_mode: "persistent"`. Project-scoped routes also accept project-scoped `bmt_` machine tokens and `selected_projects` members with strict project isolation. |
+| GET / DELETE | `/orgs/{org}/sandboxes/{sandbox}` | GET `viewer+` (`sandboxes:read`, or `bst_v1`); DELETE `eng+` (`sandboxes:write`) | Inspect sandbox metadata (env/egress_secrets return `key`/`name` + `last4` only, plus `data_url` when direct worker data plane is active) or destroy and delete record. GET of one sandbox adds `startup.status` |
+| PATCH | `/orgs/{org}/sandboxes/{sandbox}` (and `/orgs/{org}/projects/{project}/sandboxes/{sandbox}`) | `eng+` (`sandboxes:write`) | Change the image of a stopped `volume` sandbox: `{image? \| template? \| template_id?, registry_credential_id?}` → `Sandbox`. See "Changing the image" below |
 | GET | `/orgs/{org}/sandboxes/{sandbox}/stats` | `viewer+` (`sandboxes:read`, or `bst_v1` `stats`) | Live CPU/RAM/network counters plus `/home/user`, `/tmp`, and `/` mount usage |
 | POST | `/orgs/{org}/sandboxes/{sandbox}/stop` / `start` | `eng+` (`sandboxes:write`) | Stop a `volume`-backed sandbox (preserving its workspace volume and encrypted env/egress_secrets) or cold-start a stopped `volume` sandbox |
 | POST | `/orgs/{org}/sandboxes/{sandbox}/pause` / `resume` | `eng+` (`sandboxes:write`) | Memory-level gVisor (`runsc`) checkpoint/restore (`{archive?, fallback?: "stop"}` → `paused`; `{allow_cold_fallback?}` → `{sandbox, restored_mode: "memory"\|"cold_start"}`), gated by worker `Hello.sandbox_checkpoint` |
@@ -5542,7 +5543,7 @@ clients to use sandboxes without granting `terminal` access to production contai
 | GET / PUT | `/orgs/{org}/sandboxes/{sandbox}/files/stream` | `eng+` (`sandboxes:write`, or `bst_v1` `files:read`/`files:write`) | Streaming binary file download/upload (`?path=...&mode=...`, Panel fallback ≤ 4 MiB; direct worker `data_url` supports up to 1 GiB and `?archive=tar.gz` directory sync with zero Panel buffering) |
 | GET / POST / DELETE | `/orgs/{org}/sandboxes/{sandbox}/processes` (`/{proc}`, `/{proc}/logs`, `/{proc}/input`, `/{proc}/signal`) | `viewer+` / `eng+` (or `bst_v1` `processes`) | Managed background processes (max 16/sandbox, 1 MiB redacted ring buffer, gVisor-safe container signaling `INT\|TERM\|KILL\|HUP`) |
 | GET / POST / DELETE | `/orgs/{org}/sandboxes/{sandbox}/code/contexts` (`/{context}`, `/{context}/restart`) & `/code/run` | `viewer+` / `eng+` (or `bst_v1` `interpreter`) | Offline-capable stateful Python Code Interpreter over container-local Unix socket (`/tmp/.berth-kerneld.sock`) returning `stdout`, `stderr`, rich MIME `results[]` (`text`, `html`, `markdown`, `svg`, `png_base64`, `jpeg_base64`, `json`), and structured `error` |
-| PATCH | `/orgs/{org}/sandboxes/{sandbox}/timeout` | `eng+` (`sandboxes:write`) | `{idle_timeout_seconds}` — extend inactivity deadline (clamped to 24 h hard lifetime for ephemeral sandboxes) |
+| PATCH | `/orgs/{org}/sandboxes/{sandbox}/timeout` | `eng+` (`sandboxes:write`) | `{idle_timeout_seconds}` — restart the inactivity deadline: it becomes the time of the call plus `idle_timeout_seconds` (60–3600), for ephemeral and persistent sandboxes alike (ephemeral ones stay within their 24 h hard lifetime) |
 | POST | `/orgs/{org}/sandboxes/{sandbox}/kill` | `eng+` (`sandboxes:write`) | `{reason?}` — immediately stop and destroy the container |
 | POST / DELETE | `/orgs/{org}/sandboxes/{sandbox}/ports` (`/{port}`) | `eng+` (`sandboxes:write`) | Expose (`{container_port, protected?}` → 201 `{port, url, access_token?}`, `no-store`; `SandboxPreviewPort` omits internal `host_port`/`backend_addr`) or unexpose a temporary HTTPS preview port (max 2, non-isolated sandboxes) |
 | GET / DELETE | `/orgs/{org}/sandboxes/snapshots` (`/{snapshot}`) | GET `viewer+` (`sandboxes:read`); DELETE `eng+` (`sandboxes:write`) | List or delete encrypted S3 workspace snapshots (up to 2 GiB) |
@@ -5550,6 +5551,66 @@ clients to use sandboxes without granting `terminal` access to production contai
 | GET | `/orgs/{org}/sandboxes/usage` & `/usage/export` | `viewer+` (`sandboxes:read`) | Query immutable sandbox usage ledger (`?granularity=hour\|day&group_by=org\|project\|external_user\|template\|sandbox&from=&to=&project_id=&external_user_id=&template=`) or export raw slices (`?format=ndjson\|csv`, `Cache-Control: no-store`); retained independently of 7-day sandbox row pruning |
 
 Direct worker data plane (P2d): when a base domain is configured and a worker node has active sandboxes, Traefik routes `https://sbx.<base>/v1/n/<node_id>/sandboxes/<sandbox>/{exec,exec/ws,terminal,stats,files,files/stream,files/watch,processes...,code/...}` directly to the node's lazy `sandboxdata` HTTP/WS server with local Ed25519 `bst_v1.*` verification (zero Panel round-trip, zero per-sandbox Traefik reload). `GET /files/watch` streams debounced SSE filesystem events (`?path=/home/user&debounce_ms=100`). At most 2 file transfers per sandbox, 8 per organization and 16 per node run at once; more wait for a slot, up to 32 per organization and 64 per node in all, then 429 `rate_limited`. Other operations do not wait for them. A transfer that spends more than a minute waiting for its client, plus the time the bytes moved so far take at 8 KiB/s, ends: an upload answers 408 `timeout` and writes nothing.
+
+### Workspace volumes
+
+Only an explicit `DELETE`, a `kill` of a sandbox that is not stopped, or the chosen
+`idle_action: "kill"` destroys the volume of a persistent sandbox. If the node is offline at that
+moment, it deletes the volume when it reconnects. `kill` on a stopped sandbox changes nothing; use
+`DELETE`. Deleting a project does not delete its sandboxes: delete them first. When an idle stop or pause fails
+or the node is offline, the sandbox keeps its volume, its secrets and its status, and the panel
+tries again after 30 s, doubling up to 10 minutes. A container that is still running when its
+sandbox is recorded as stopped is removed without its volume once the node reconnects, and so is one the panel has no record of.
+
+### Startup process
+
+`startup` is one process the node keeps running beside the sandbox:
+
+```json
+{"startup": {"argv": ["/usr/local/bin/bosun", "daemon"], "cwd": "/home/user", "env": {"KEY": "value"}, "restart": "always"}}
+```
+
+- `argv` is an array (a string is refused with 422); nothing is passed to a shell. It is stored and
+  returned in plain text, so secrets belong in `env`.
+- `cwd` defaults to `/home/user`. `restart` is `never`, `on-failure` or `always` (default).
+- `env` follows the rules of the sandbox's `env`: encrypted, redacted from logs, and returned as
+  `key` and `last4` only.
+- It runs as UID 1000 after create and after every `start`. After an exit it is restarted after
+  1 s, doubling up to 60 s; the delay resets once it has run for 60 s. An agent restart adopts the
+  running process instead of starting another.
+- `stop`, an idle stop and `kill` send TERM to the process and its children and wait up to 20 s
+  before the container is removed.
+- It appears in `/processes` under the ID `startup`, with its redacted log. Killing it there keeps
+  it down until the next `start`; any other exit follows `restart`. After an agent restart, output
+  is captured again from the next restart of the process.
+
+`GET` of one sandbox returns `startup: {argv, cwd, env, restart, status}` with `status`:
+`{state, exit_code?, restart_count, started_at?, exited_at?, next_restart_at?}`. `state` is
+`running`, `backoff`, `exited`, `killed`, `stopped` (the sandbox is not running) or `unknown` (the
+node did not answer). Lists omit `status`. Forks do not copy `startup`. A node whose agent is older
+than this feature is not chosen for such a sandbox.
+
+### Changing the image
+
+`PATCH` works only on a sandbox with `storage_mode: "volume"` and status `stopped`; anything else is
+409. The sandbox ID, its volume and its startup process stay the same, and the next `start` uses the
+new image. If that image cannot be pulled, the sandbox stays `stopped` with its volume, and another
+`PATCH` can set the old image again. Images are checked as on create, including the node's
+architecture. Only an owner may set `registry_credential_id`, or change the image of a sandbox that
+has one. An image on another registry drops the saved credential unless a new one is given; `""`
+removes it. Audited as `sandbox.update`.
+
+### Bosun machine templates
+
+`bosun-claude-code` and `bosun-codex` run `bosun daemon` as a startup process with `restart:
+"always"`. Their defaults are 1000m CPU, 2048 MB memory, a 10240 MB persistent volume and `internet`
+network access (bosund cannot use an HTTP proxy, so `allowlist` does not work). Pass `pids_limit:
+512`. The default organization quotas fit four running machines (`max_sandbox_memory_mb` 8192) and five
+in all (`max_sandbox_storage_gb` 50). The images are published for `linux/amd64` and are placed on amd64 nodes only.
+
+In `bosun-codex` sandboxes that run under gVisor on Docker, unprivileged programs may create user
+namespaces, so that Codex can confine its own commands with bubblewrap. No capability is added, and
+the setting is ignored under any other runtime.
 
 Org quotas (`PATCH /orgs/{org}/` and `GET /orgs/{org}/quota`) additionally accept and report
 `max_sandboxes` (default `10`), `max_sandbox_cpu_milli` (default `8000`),
@@ -5601,18 +5662,27 @@ Available when `berth-panel` runs with `--demo-mode` (`BERTH_DEMO_MODE=true`; op
 | PUT | `/platform/demo` | platform admin (`platform:admin`) | Update runtime TTL (`{ttl_seconds}` between `3600` and `86400`) |
 | POST | `/platform/demo/init` | platform admin (`platform:admin`) | Idempotently initialize the Demo Org and shared demo user after `/setup` |
 | POST | `/platform/demo/cleanup` | platform admin (`platform:admin`) | Immediately delete all non-protected projects, services, and sandboxes in Demo Org and trigger node image/cache cleanup; returns `SweepReport` |
+| GET / PUT | `/platform/orgs/{org}/demo-sandbox-exemption` | platform admin (`platform:admin`) | `{org_id, exempt}`; PUT `{exempt: bool}` lifts or restores the sandbox limits below for one organization, its members and its machine tokens. Off by default; 422 for the shared Demo Org. Audited as `platform.org_demo_sandbox_exemption.update` and, in the organization, `org.demo_sandbox_exemption.update` |
 
 While demo mode is active, `/auth/register` and `/auth/invitations/accept` return `403`,
 non-platform-admin services are capped at `1024 MB` RAM / `1000m` CPU / `1` replica (no autoscale,
 custom service/storage domains, public TCP/UDP ports, or external database ports across CRUD,
 Compose, templates, and portable import; arbitrary public Docker images are permitted), sandbox
-create/fork/timeout are clamped to `1h` / `512 MB` / `1000m` / `256 MB` tmpfs disk / `256` PIDs /
+create/fork/timeout are limited to `1h` / `512 MB` / `1000m` / `256 MB` tmpfs disk / `256` PIDs /
 ephemeral `kill` / `runsc` (no snapshots, pause, revert, or standard runtime, with `demo_protected`
 project isolation and periodic TTL sweep), portable export refuses `include_values` on read-only or
 `demo_protected` projects, and the shared demo account is blocked from modifying `/account/*`,
 creating orgs (`POST /orgs`), or mutating OAuth grants, org-wide variables, status pages, uptime
 monitors, alert silences, runner jobs, GitHub App connections, custom sandbox templates, and sandbox
 snapshots.
+
+A sandbox request above these limits is refused with 422 `demo_limit` and the `field` at fault; a
+sandbox feature that demo mode turns off answers 403 `demo_limit`. Nothing is reduced silently.
+Values the request leaves out are filled in from the limits, and the response carries the ones in
+effect (`cpu_milli`, `memory_mb`, `disk_mb`, `storage_mode`, `lifecycle_mode`, ...). An exempt
+organization skips these sandbox limits only, and a sandbox it made above them cannot be started or
+resumed once the exemption ends: token scopes, project scope, roles and organization
+quotas still apply. Organizations carry `demo_sandbox_exempt`.
 
 ## Platform feature flags
 

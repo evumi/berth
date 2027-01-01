@@ -32,6 +32,8 @@ following notices from upstream Go modules are preserved:
   - MinIO Cloud Storage — Copyright 2014-2020 MinIO, Inc. This product includes software developed at MinIO, Inc. (https://min.io/).
 - **`github.com/moby/patternmatcher`**
   - Docker — Copyright 2012-2017 Docker, Inc. This product includes software developed at Docker, Inc. (https://www.docker.com).
+- **`github.com/moby/profiles`** (the default seccomp profile, copied unmodified to `internal/agent/docker/seccomp_default.json`)
+  - Copyright 2012-2017 Docker, Inc. and the Moby contributors (Apache License 2.0).
 - **`github.com/pb33f/go-yaml`** and **`go.yaml.in/yaml/v4`**
   - Apache License 2.0 (Copyright 2011-2019 Canonical Ltd; Copyright 2025 The go-yaml Project Contributors); `internal/libyaml/*` ported from libyaml under MIT License (Copyright 2006-2010 Kirill Simonov).
 - **`github.com/skeema/knownhosts`**
@@ -87,6 +89,21 @@ image's license:
 | Managed libSQL | `ghcr.io/tursodatabase/libsql-server` | MIT | OSI-approved permissive license. |
 | Platform Object Storage | `vaults3/vaults3` | AGPL-3.0 | Unmodified upstream S3-compatible object storage container. |
 | Sandbox AI Agent Templates | `docker/sandbox-templates:claude-code-minimal`, `docker/sandbox-templates:codex` | Docker / third-party vendor terms | Optional sandbox templates; open Linux & runtime images (`alpine`, `debian`, `ubuntu`, `python`, `node`, `bun`, `go`, `rust`, `code-interpreter`) are also included. |
+
+### Images built and published by this repository
+
+Unlike the images above, `images/sandbox-bosun` packages third-party programs, unmodified, from
+their official releases. Each image carries the license texts under `/usr/local/share/licenses/`.
+They are separate programs that Berth starts in a sandbox; Berth itself stays Apache-2.0.
+
+| Image | Program | License | Source |
+|---|---|---|---|
+| `ghcr.io/evumi/berth-sandbox-bosun-claude-code`, `ghcr.io/evumi/berth-sandbox-bosun-codex` | Bosun 0.1.18 | AGPL-3.0-only | https://github.com/bosun-hq/bosun/tree/v0.1.18 |
+| `ghcr.io/evumi/berth-sandbox-bosun-claude-code` | Claude Code 2.1.358 | Proprietary, © Anthropic PBC. Not open source; use is subject to [Anthropic's legal agreements](https://code.claude.com/docs/en/legal-and-compliance) | npm `@anthropic-ai/claude-code-linux-x64` |
+| `ghcr.io/evumi/berth-sandbox-bosun-codex` | Codex CLI 0.180.0 (without its voice component) | Apache-2.0 | https://github.com/openai/codex/tree/rust-v0.180.0 |
+
+Both images are based on `ubuntu:24.04`, whose packages keep their own licenses
+(`/usr/share/doc/*/copyright`).
 
 ## 6. Markdown Renderer
 

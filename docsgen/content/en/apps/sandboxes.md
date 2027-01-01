@@ -73,6 +73,7 @@ berth sandbox terminal --sandbox sbx_01abc --shell bash
 |---|---|
 | Let an AI analyze data and draw charts. Variables stay for the next run | `code-interpreter` |
 | Run Claude Code or Codex in a sandbox | `claude-code`, `codex` |
+| A long-running [Bosun](https://github.com/bosun-hq/bosun) machine | `bosun-claude-code`, `bosun-codex` |
 | Run code in a particular language | `python`, `node`, `bun`, `go`, `rust` |
 | Get an ordinary Linux | `base` (Ubuntu), `debian`, `alpine` (smallest, starts fastest), `arch`, `void` |
 
@@ -204,6 +205,37 @@ berth sandbox start --sandbox sbx_01abc
 ```
 
 The files are on the server's disk, and the 24-hour limit does not apply. `--idle-action stop` makes it stop when idle instead of being deleted. Destroying it with `kill` still deletes the files.
+
+If a stop fails or the server goes offline, the files and secrets are kept and Berth tries again later.
+
+#### Run a program at every start
+
+Give the sandbox a startup process. It runs after the sandbox is created and after every start. When it exits, it is started again, after 1 second at first and up to 60 seconds later on:
+
+```bash
+berth sandbox create --name worker --image ghcr.io/acme/worker:1.2 \
+  --storage-mode volume --lifecycle-mode persistent --idle-action stop \
+  --startup '{"argv":["/usr/local/bin/worker","serve"],"restart":"always"}'
+```
+
+- `argv` is an array of arguments; no shell is involved. Put secrets in `env`, not in `argv`.
+- `restart` is `never`, `on-failure` or `always`.
+- When the sandbox stops, the program gets a TERM signal first and has up to 20 seconds to finish.
+- The sandbox's page shows its state, exit code and number of restarts.
+
+A startup process running in the background **is not activity**: an idle sandbox still stops. To keep it on, run `berth sandbox timeout` regularly.
+
+#### Change the image
+
+Stop the sandbox, change the image, then start it. The files and the sandbox ID stay the same:
+
+```bash
+berth sandbox stop --sandbox sbx_01abc
+berth sandbox update --sandbox sbx_01abc --image ghcr.io/acme/worker:1.3
+berth sandbox start --sandbox sbx_01abc
+```
+
+If the new image cannot be pulled, no files are lost: change back to the old image and start it.
 
 ### Pause and resume
 
@@ -384,12 +416,15 @@ No isolation is absolute. For something really dangerous, use a separate server 
 | No server is available | Sandboxes need a worker server with gVisor. See [installing gVisor](/docs/platform/podman#gvisor) |
 | No space left when writing a file | Raise `--disk-mb` together with `--memory-mb`, or use a persistent sandbox |
 | The sandbox disappeared | It was idle too long. Raise `--idle-timeout-seconds` |
+| It says the request is above the demo mode limits (`demo_limit`) | This panel runs in demo mode. Ask the platform administrator to exempt your organization |
 | It cannot be stopped | Only persistent sandboxes can be stopped. Ordinary ones can only be destroyed |
 
 ## For platform administrators {#platform}
 
 - **Faster starts**: download the images of common templates in advance, which uses disk space only. You can also keep a few empty containers ready, at roughly 20 to 50 MB of memory each.
 - **Servers that cannot run gVisor**: you can allow the standard runtime, but the isolation is much weaker, so use it for trusted code only.
+
+- **Panels in demo mode**: you can lift the sandbox size limits for one organization. Token permissions and organization quotas still apply. Turn it on in **Settings → Platform → Demo mode**, or run `berth platform demo-sandbox-exemption-set --org org_example --exempt=true`.
 
 ```bash
 berth platform sandbox-settings-set --prepull-templates python,node,alpine

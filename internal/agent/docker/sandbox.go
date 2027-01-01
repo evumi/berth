@@ -247,6 +247,9 @@ func sandboxDefaultsAndValidate(req *agentpb.CreateSandbox, now time.Time, proxy
 	if err := checkImageRef(req.GetImage()); err != nil {
 		return 0, 0, 0, 0, "", err
 	}
+	if err := validateStartup(req.GetStartup()); err != nil {
+		return 0, 0, 0, 0, "", err
+	}
 	cpuMilli = int(req.GetCpuMilli())
 	if cpuMilli == 0 {
 		cpuMilli = core.DefaultSandboxCPUMilli
@@ -823,6 +826,9 @@ func (r *Runtime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox,
 					return nil, err
 				}
 			}
+			if err := r.ensureSandboxStartup(sandboxID, orgID, existing.ID, req.GetStartup()); err != nil {
+				return nil, err
+			}
 			return &agentpb.CreateSandboxResult{ContainerId: existing.ID}, nil
 		}
 		return nil, errors.New("sandbox container already exists and is not running")
@@ -964,6 +970,11 @@ func (r *Runtime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox,
 	r.clearSandboxDeadlineOverride(sandboxID)
 	r.pruneSandboxCheckpoints(sandboxID, "")
 	r.cacheSandboxInfo(sandboxID, containerID, orgID, req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly))
+	r.clearStartupState(sandboxID)
+	if err := r.ensureSandboxStartup(sandboxID, orgID, containerID, req.GetStartup()); err != nil {
+		cleanup()
+		return nil, err
+	}
 	return &agentpb.CreateSandboxResult{ContainerId: containerID}, nil
 }
 
@@ -1016,6 +1027,15 @@ func (r *Runtime) createFreshSandbox(ctx context.Context, req *agentpb.CreateSan
 		return container.InspectResponse{}, err
 	}
 	opts.Config.Image = imgRef
+	// Podman's API takes a profile path instead of the profile, so it keeps its default there.
+	if req.GetNestedSandbox() && runtime == RuntimeGVisor && r.engine.EngineKind() == engine.Docker {
+		opt, err := nestedSandboxSecurityOpt()
+		if err != nil {
+			unlockImg()
+			return container.InspectResponse{}, err
+		}
+		opts.HostConfig.SecurityOpt = append(opts.HostConfig.SecurityOpt, opt)
+	}
 	r.engineLogConfig(opts.HostConfig)
 	wsReadOnly := req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly) && req.GetSnapshotKey() == ""
 	r.engineSandboxTmpfsRO(opts.HostConfig, diskMB, wsReadOnly)
@@ -1082,6 +1102,7 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 	}
 	var ownedIDs []string
 	var volumeNames []string
+	var runningID string
 	for _, c := range res.Items {
 		if c.Labels[LabelSandbox] != sandboxID {
 			continue
@@ -1093,6 +1114,9 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 			return ErrSandboxNotFound
 		}
 		ownedIDs = append(ownedIDs, c.ID)
+		if c.State == container.StateRunning {
+			runningID = c.ID
+		}
 		if v := c.Labels[LabelSandboxVolume]; v != "" {
 			volumeNames = append(volumeNames, v)
 		}
@@ -1131,6 +1155,11 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 
 	r.markRemoved("sbx:" + sandboxID)
 
+	if runningID != "" {
+		r.stopSandboxStartup(ctx, sandboxID, runningID)
+	}
+	// A supervisor still attached could save its state file again after it is removed below.
+	r.detachSandboxStartup(sandboxID)
 	for _, id := range ownedIDs {
 		if _, err := r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !cerrdefs.IsNotFound(err) {
 			return fmt.Errorf("remove sandbox container: %w", err)
@@ -1143,8 +1172,9 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 	}
 
 	r.removeSandboxNetwork(ctx, sandboxID)
+	var volErrs []error
 	for _, vol := range volumeNames {
-		r.removeSandboxVolume(ctx, vol)
+		volErrs = append(volErrs, r.removeSandboxVolume(ctx, vol))
 	}
 	// Also remove any orphaned named volume tagged for this (org, sandbox) when container was already stopped.
 	if vols, verr := r.cli.VolumeList(ctx, client.VolumeListOptions{
@@ -1152,16 +1182,19 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 	}); verr == nil {
 		for _, v := range vols.Items {
 			if v.Labels[LabelOrg] == orgID {
-				r.removeSandboxVolume(ctx, v.Name)
+				volErrs = append(volErrs, r.removeSandboxVolume(ctx, v.Name))
 			}
 		}
+	} else {
+		volErrs = append(volErrs, fmt.Errorf("list sandbox volumes: %w", verr))
 	}
 	r.RemoveSandboxCheckpoints(sandboxID)
 	var removedIDs []string
 	removedIDs = append(removedIDs, ownedIDs...)
 	removedIDs = append(removedIDs, warmOwnedIDs...)
 	r.forgetSandboxState(sandboxID, removedIDs...)
-	return nil
+	// The panel repeats the removal until no volume is left behind.
+	return errors.Join(volErrs...)
 }
 
 // DestroyExpiredSandbox removes a sandbox container whose hard deadline has elapsed.
@@ -2806,7 +2839,7 @@ func canClaimWarm(req *agentpb.CreateSandbox, cpuMilli, memMB, diskMB, pids int,
 	}
 	if req.GetStorageMode() == string(core.SandboxStorageVolume) ||
 		req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly) ||
-		req.GetPersistent() {
+		req.GetPersistent() || req.GetNestedSandbox() {
 		return false
 	}
 	if !req.GetReadonlyRootfs() || len(req.GetEnv()) > 0 || req.GetRegistryAuth() != nil {

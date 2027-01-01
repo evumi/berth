@@ -17,6 +17,8 @@ type platformOrg struct {
 	Name      string `json:"name"`
 	Slug      string `json:"slug"`
 	CreatedAt string `json:"created_at"`
+	// DemoSandboxExempt: demo mode's sandbox limits are lifted for this organization.
+	DemoSandboxExempt bool `json:"demo_sandbox_exempt"`
 }
 
 // getPlatformOrgs lists every organization for the platform admin UI, sorted by name. It is
@@ -35,7 +37,7 @@ func (s *server) getPlatformOrgs(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]platformOrg, len(orgs))
 	for i, o := range orgs {
-		out[i] = platformOrg{ID: o.ID, Name: o.Name, Slug: o.Slug, CreatedAt: o.CreatedAt.UTC().Format(time.RFC3339)}
+		out[i] = platformOrg{ID: o.ID, Name: o.Name, Slug: o.Slug, CreatedAt: o.CreatedAt.UTC().Format(time.RFC3339), DemoSandboxExempt: o.DemoSandboxExempt}
 	}
 	resp := map[string]any{"items": out}
 	if truncated {

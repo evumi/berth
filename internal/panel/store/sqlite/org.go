@@ -95,6 +95,9 @@ func (s *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	if u.TerminalForMembers != nil {
 		add("terminal_for_members", *u.TerminalForMembers)
 	}
+	if u.DemoSandboxExempt != nil {
+		add("demo_sandbox_exempt", *u.DemoSandboxExempt)
+	}
 	if len(sets) == 0 {
 		_, err := s.Get(ctx)
 		return err

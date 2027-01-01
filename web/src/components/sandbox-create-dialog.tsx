@@ -227,6 +227,8 @@ export function SandboxCreateDialog({
   const templates = templatesQ.data?.items.length ? templatesQ.data.items : FALLBACK_TEMPLATES
   const templatesRef = React.useRef(templates)
   templatesRef.current = templates
+  const defaultsRef = React.useRef(templatesQ.data?.defaults)
+  defaultsRef.current = templatesQ.data?.defaults
   const wasOpenRef = React.useRef(false)
   const customTemplates = templatesQ.data?.custom_templates ?? []
   const allowStandardRuntime = templatesQ.data?.defaults?.allow_standard_runtime
@@ -238,9 +240,17 @@ export function SandboxCreateDialog({
     setCustomImage('')
     setRegistryCredId('')
     if (!preserveSnapshot) setSnapshotId('')
-    setCpuMilli(String(tpl.default_cpu_milli || 1000))
-    setMemoryMb(String(tpl.default_memory_mb || 512))
-    setDiskMb(String(tpl.default_disk_mb || 256))
+    // Demo mode refuses values above its limits, so a larger template starts at the limit.
+    const lim = defaultsRef.current
+    setCpuMilli(String(Math.min(tpl.default_cpu_milli || 1000, lim?.max_cpu_milli ?? Infinity)))
+    setMemoryMb(String(Math.min(tpl.default_memory_mb || 512, lim?.max_memory_mb ?? Infinity)))
+    setDiskMb(String(Math.min(tpl.default_disk_mb || 256, lim?.max_disk_mb ?? Infinity)))
+    const storage = tpl.default_storage_mode ?? 'tmpfs'
+    const lifecycle = tpl.default_lifecycle_mode ?? 'ephemeral'
+    setStorageMode(storage)
+    setLifecycleMode(lifecycle)
+    // The dialog always sends idle_action, so mirror the server's default for a persistent volume.
+    setIdleAction(storage === 'volume' && lifecycle === 'persistent' ? 'stop' : 'kill')
     setRootfsMode('readonly')
     setIdleTimeout('300')
     setRuntimeMode('runsc')
@@ -279,9 +289,13 @@ export function SandboxCreateDialog({
     if (!preserveSnapshot) setSnapshotId('')
     setNetworkMode(ctpl.network_mode || 'isolated')
     setAllowlistRaw((ctpl.egress_allowlist ?? []).join('\n'))
-    setCpuMilli(String(ctpl.cpu_milli || 1000))
-    setMemoryMb(String(ctpl.memory_mb || 512))
-    setDiskMb(String(ctpl.disk_mb || 256))
+    const lim = defaultsRef.current
+    setCpuMilli(String(Math.min(ctpl.cpu_milli || 1000, lim?.max_cpu_milli ?? Infinity)))
+    setMemoryMb(String(Math.min(ctpl.memory_mb || 512, lim?.max_memory_mb ?? Infinity)))
+    setDiskMb(String(Math.min(ctpl.disk_mb || 256, lim?.max_disk_mb ?? Infinity)))
+    setStorageMode('tmpfs')
+    setLifecycleMode('ephemeral')
+    setIdleAction('kill')
     setRootfsMode(ctpl.rootfs_mode || 'readonly')
     setIdleTimeout(String(ctpl.idle_timeout_seconds || 300))
     setRuntimeMode(ctpl.runtime_mode || 'runsc')
@@ -302,6 +316,9 @@ export function SandboxCreateDialog({
     setCpuMilli('1000')
     setMemoryMb('512')
     setDiskMb('256')
+    setStorageMode('tmpfs')
+    setLifecycleMode('ephemeral')
+    setIdleAction('kill')
     setRootfsMode('readonly')
     setIdleTimeout('300')
     setRuntimeMode('runsc')

@@ -1239,6 +1239,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		Sandboxes:               a.disp.sandboxes != nil,
 		SandboxEgressIsolation:  a.sandboxEgressIsolation(),
 		SandboxesRunning:        sandboxesRunning,
+		SandboxStartup:          a.disp.sandboxes.StartupSupported(),
 		SandboxCheckpoint:       a.disp.sandboxes != nil && a.disp.sandboxes.CheckpointSupported(ctx),
 		CpuSignature:            docker.CPUSignature(),
 		SandboxDataPort:         a.disp.sandboxes.DataPort(),

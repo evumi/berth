@@ -902,6 +902,9 @@ func (o *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	if u.TerminalForMembers != nil {
 		x.TerminalForMembers = *u.TerminalForMembers
 	}
+	if u.DemoSandboxExempt != nil {
+		x.DemoSandboxExempt = *u.DemoSandboxExempt
+	}
 	return nil
 }
 

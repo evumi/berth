@@ -1555,8 +1555,8 @@ func TestSandboxCustomTemplatesAPI(t *testing.T) {
 		CustomTemplates []core.CustomSandboxTemplate `json:"custom_templates"`
 	}
 	e.engA.must(200, "GET", oA+"/sandboxes/templates", nil, &listResp)
-	if len(listResp.Items) != 13 || len(listResp.CustomTemplates) != 0 {
-		t.Fatalf("initial templates = %d built-in, %d custom; want 13 and 0", len(listResp.Items), len(listResp.CustomTemplates))
+	if len(listResp.Items) != 15 || len(listResp.CustomTemplates) != 0 {
+		t.Fatalf("initial templates = %d built-in, %d custom; want 15 and 0", len(listResp.Items), len(listResp.CustomTemplates))
 	}
 
 	// Viewer and selected_projects cannot create custom templates.
@@ -1596,7 +1596,7 @@ func TestSandboxCustomTemplatesAPI(t *testing.T) {
 		CustomTemplates []core.CustomSandboxTemplate `json:"custom_templates"`
 	}
 	e.selA.must(200, "GET", oA+"/sandboxes/templates", nil, &selList)
-	if len(selList.Items) != 13 || len(selList.CustomTemplates) != 0 {
+	if len(selList.Items) != 15 || len(selList.CustomTemplates) != 0 {
 		t.Fatalf("selected_projects should not see org-wide custom templates: %+v", selList)
 	}
 
@@ -2389,4 +2389,226 @@ func TestSandboxProcessesCodeInterpreterAndUsageLedger(t *testing.T) {
 	if rND.status != http.StatusOK || !strings.Contains(rND.header.Get("Content-Type"), "ndjson") || !strings.Contains(string(rND.body), `"external_user_id":"cust_42"`) {
 		t.Fatalf("usage NDJSON export unexpected: code=%d ct=%q body=%q", rND.status, rND.header.Get("Content-Type"), string(rND.body))
 	}
+}
+
+func TestSandboxStartupAndImageChangeHTTP(t *testing.T) {
+	e := newSandboxTestEnv(t, true)
+	oA, oB := "/orgs/"+e.orgA, "/orgs/"+e.orgB
+	var pA, pB struct {
+		Project core.Project `json:"project"`
+	}
+	e.ownerA.must(201, "POST", oA+"/projects", map[string]any{"name": "ProjA"}, &pA)
+	e.ownerA.must(201, "POST", oA+"/projects", map[string]any{"name": "ProjB"}, &pB)
+	token := func(project string, scopes ...string) string {
+		var out struct {
+			Secret string `json:"secret"`
+		}
+		e.ownerA.must(201, "POST", oA+"/machine-tokens", map[string]any{
+			"name": "bosun-" + project + scopes[len(scopes)-1], "project_id": project, "role": "eng", "scopes": scopes, "expires_in_days": 30,
+		}, &out)
+		return out.Secret
+	}
+	call := func(tok, method, path string, body any, want int, out any) string {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, apiPrefix+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		e.s.mux.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, rec.Code, want, rec.Body)
+		}
+		if out != nil {
+			if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rec.Body.String()
+	}
+	tokA := token(pA.Project.ID, oauth.ScopeSandboxesRead, oauth.ScopeSandboxesWrite)
+	tokB := token(pB.Project.ID, oauth.ScopeSandboxesRead, oauth.ScopeSandboxesWrite)
+	readA := token(pA.Project.ID, oauth.ScopeSandboxesRead)
+	sbxs := oA + "/projects/" + pA.Project.ID + "/sandboxes"
+
+	call(tokA, "POST", sbxs, map[string]any{"template": "debian", "startup": map[string]any{"argv": "sh -c bosun"}}, 422, nil)
+	call(tokA, "POST", sbxs, map[string]any{"template": "debian", "startup": map[string]any{"argv": []string{}}}, 422, nil)
+	const secret = "startup-plaintext-4321"
+	var sbx core.Sandbox
+	body := call(tokA, "POST", sbxs, map[string]any{
+		"template": "debian", "storage_mode": "volume", "lifecycle_mode": "persistent", "idle_action": "stop",
+		"startup": map[string]any{"argv": []string{"/bin/app"}, "env": map[string]string{"APP_TOKEN": secret}, "restart": "always"},
+	}, 201, &sbx)
+	path := sbxs + "/" + sbx.ID
+	var got core.Sandbox
+	body += call(tokA, "GET", path, nil, 200, &got)
+	body += call(tokA, "GET", sbxs, nil, 200, nil)
+	if strings.Contains(body, secret) {
+		t.Fatal("startup env value returned by the API")
+	}
+	if got.Startup == nil || got.Startup.Status == nil || got.Startup.Env[0].Last4 != "4321" {
+		t.Fatalf("startup in sandbox detail = %+v", got.Startup)
+	}
+
+	change := map[string]any{"image": "debian:trixie-slim"}
+	call(tokA, "PATCH", path, change, 409, nil)
+	call(tokA, "POST", path+"/stop", map[string]any{}, 200, nil)
+	call(readA, "PATCH", path, change, 403, nil)
+	call(tokB, "PATCH", path, change, 404, nil)
+	call(tokB, "PATCH", oA+"/projects/"+pB.Project.ID+"/sandboxes/"+sbx.ID, change, 404, nil)
+	e.ownerB.must(404, "PATCH", oB+"/sandboxes/"+sbx.ID, change, nil)
+	e.ownerB.must(404, "PATCH", oA+"/sandboxes/"+sbx.ID, change, nil)
+	e.viewA.must(403, "PATCH", oA+"/sandboxes/"+sbx.ID, change, nil)
+	call(tokA, "PATCH", path, map[string]any{"template_id": "sbt_x"}, 404, nil)
+	call(tokA, "PATCH", path, change, 200, &got)
+	if got.Image != "debian:trixie-slim" || got.ID != sbx.ID || got.VolumeName != sbx.VolumeName || got.Status != core.SandboxStopped {
+		t.Fatalf("after change: %+v", got)
+	}
+
+	// Only owners choose pull credentials, or move one to another image.
+	var cred core.RegistryCredential
+	e.ownerA.must(201, "POST", oA+"/registry-credentials", map[string]any{
+		"name": "ghcr", "server": "ghcr.io", "username": "bot", "password": "ghp_owner_secret_password_1234",
+	}, &cred)
+	private := map[string]any{"image": "ghcr.io/acme/box:1", "registry_credential_id": cred.ID}
+	e.engA.must(403, "PATCH", oA+"/sandboxes/"+sbx.ID, private, nil)
+	e.ownerA.must(422, "PATCH", oA+"/sandboxes/"+sbx.ID, map[string]any{"image": "quay.io/acme/box:1", "registry_credential_id": cred.ID}, nil)
+	e.ownerA.must(200, "PATCH", oA+"/sandboxes/"+sbx.ID, private, &got)
+	if got.RegistryCredentialID != cred.ID {
+		t.Fatalf("credential = %q", got.RegistryCredentialID)
+	}
+	e.engA.must(403, "PATCH", oA+"/sandboxes/"+sbx.ID, map[string]any{"image": "ghcr.io/acme/other:1"}, nil)
+	e.ownerA.must(200, "PATCH", oA+"/sandboxes/"+sbx.ID, map[string]any{"image": "ghcr.io/acme/box:2"}, &got)
+	if got.RegistryCredentialID != cred.ID {
+		t.Fatal("credential lost on a new tag of the same registry")
+	}
+	got = core.Sandbox{}
+	e.ownerA.must(200, "PATCH", oA+"/sandboxes/"+sbx.ID, change, &got)
+	if got.RegistryCredentialID != "" {
+		t.Fatal("credential kept for another registry")
+	}
+	var logs struct {
+		Items []core.AuditEntry `json:"items"`
+	}
+	raw := e.ownerA.must(200, "GET", oA+"/audit", nil, &logs)
+	if !strings.Contains(string(raw.body), "sandbox.update") || strings.Contains(string(raw.body), secret) {
+		t.Fatalf("audit: %s", raw.body)
+	}
+}
+
+// fakeDemo is demo mode switched on with its own shared organization.
+type fakeDemo struct {
+	DemoManager
+	orgID string
+}
+
+func (fakeDemo) Enabled() bool              { return true }
+func (fakeDemo) TTL() time.Duration         { return time.Hour }
+func (f fakeDemo) DemoOrgID() string        { return f.orgID }
+func (fakeDemo) IsDemoUser(string) bool     { return false }
+func (f fakeDemo) IsDemoOrg(id string) bool { return id == f.orgID }
+
+// A machine token of an organization without the exemption is told its request is too large; with
+// the exemption it gets exactly what it asked for, and every other check still applies.
+func TestDemoSandboxExemptionHTTP(t *testing.T) {
+	e := newSandboxTestEnv(t, true)
+	e.s.d.Demo = fakeDemo{orgID: e.orgA}
+	oB := "/orgs/" + e.orgB
+	exemption := func(org string) string { return "/platform/orgs/" + org + "/demo-sandbox-exemption" }
+
+	var proj, other struct {
+		Project core.Project `json:"project"`
+	}
+	e.ownerB.must(201, "POST", oB+"/projects", map[string]any{"name": "Machines"}, &proj)
+	e.ownerB.must(201, "POST", oB+"/projects", map[string]any{"name": "Other"}, &other)
+	var tok struct {
+		Secret string `json:"secret"`
+	}
+	e.ownerB.must(201, "POST", oB+"/machine-tokens", map[string]any{
+		"name": "bosun", "project_id": proj.Project.ID, "role": "eng", "expires_in_days": 30,
+		"scopes": []string{oauth.ScopeSandboxesRead, oauth.ScopeSandboxesWrite},
+	}, &tok)
+	call := func(method, path string, body any, want int) []byte {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, apiPrefix+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok.Secret)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		e.s.mux.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, rec.Code, want, rec.Body)
+		}
+		return rec.Body.Bytes()
+	}
+	sbxs := oB + "/projects/" + proj.Project.ID + "/sandboxes"
+	want := map[string]any{
+		"template": "debian", "cpu_milli": 1000, "memory_mb": 2048, "disk_mb": 10240,
+		"storage_mode": "volume", "lifecycle_mode": "persistent", "idle_action": "stop", "idle_timeout_seconds": 3600,
+	}
+	if b := call("POST", sbxs, want, 422); !bytes.Contains(b, []byte(`"demo_limit"`)) {
+		t.Fatalf("refusal = %s, want code demo_limit", b)
+	}
+
+	// Only a platform admin changes it: not the organization's owner, not its token.
+	on := map[string]any{"exempt": true}
+	e.ownerB.must(403, "PUT", exemption(e.orgB), on, nil)
+	e.ownerB.must(403, "GET", exemption(e.orgB), nil, nil)
+	call("PUT", exemption(e.orgB), on, 403)
+	e.ownerB.must(200, "PATCH", oB, map[string]any{"name": "Org B"}, nil)
+	e.ownerA.must(422, "PUT", exemption(e.orgB), map[string]any{}, nil)
+	e.ownerA.must(404, "PUT", exemption("org_missing"), on, nil)
+	e.ownerA.must(422, "PUT", exemption(e.orgA), on, nil) // the shared demo organization
+	e.ownerA.must(200, "PUT", exemption(e.orgB), on, nil)
+	e.ownerA.must(200, "PUT", exemption(e.orgB), on, nil) // no second audit entry
+
+	var sbx core.Sandbox
+	if err := json.Unmarshal(call("POST", sbxs, want, 201), &sbx); err != nil {
+		t.Fatal(err)
+	}
+	var got core.Sandbox
+	if err := json.Unmarshal(call("GET", sbxs+"/"+sbx.ID, nil, 200), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.CPUMilli != 1000 || got.MemoryMB != 2048 || got.DiskMB != 10240 || got.StorageMode != core.SandboxStorageVolume ||
+		got.LifecycleMode != core.SandboxLifecyclePersistent || got.IdleAction != core.SandboxIdleStop || got.IdleTimeoutSeconds != 3600 {
+		t.Fatalf("exempt sandbox = %+v, want what was requested", got)
+	}
+	call("PATCH", sbxs+"/"+sbx.ID+"/timeout", map[string]any{"idle_timeout_seconds": 3600}, 200)
+
+	// Project scope, token scopes and quotas are untouched.
+	call("POST", oB+"/projects/"+other.Project.ID+"/sandboxes", want, 404)
+	call("GET", oB+"/members", nil, 403)
+	one := 1
+	if err := e.db.Org(e.orgB).UpdateOrg(context.Background(), store.OrgUpdate{MaxSandboxes: &one}); err != nil {
+		t.Fatal(err)
+	}
+	if b := call("POST", sbxs, want, 429); !bytes.Contains(b, []byte(`"quota_exceeded"`)) {
+		t.Fatalf("quota refusal = %s", b)
+	}
+
+	var log struct {
+		Items []core.AuditEntry `json:"items"`
+	}
+	e.ownerB.must(200, "GET", oB+"/audit?limit=100", nil, &log)
+	n := 0
+	for _, a := range log.Items {
+		if a.Action == "org.demo_sandbox_exemption.update" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d audit entries for the exemption, want 1", n)
+	}
+
+	e.ownerA.must(200, "PUT", exemption(e.orgB), map[string]any{"exempt": false}, nil)
+	if b := call("POST", sbxs, want, 422); !bytes.Contains(b, []byte(`"demo_limit"`)) {
+		t.Fatalf("refusal after the exemption ended = %s", b)
+	}
+	// What it made while exempt can be stopped and deleted, not started again.
+	call("POST", sbxs+"/"+sbx.ID+"/stop", nil, 200)
+	if b := call("POST", sbxs+"/"+sbx.ID+"/start", nil, 422); !bytes.Contains(b, []byte(`"demo_limit"`)) {
+		t.Fatalf("start after the exemption ended = %s", b)
+	}
+	call("DELETE", sbxs+"/"+sbx.ID, nil, 204)
 }

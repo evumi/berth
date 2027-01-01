@@ -221,14 +221,38 @@ type sandboxManagedProc struct {
 	exitedAt time.Time
 	killed   bool
 	closed   bool
+
+	// Set only for the startup process, whose run is replaced on every restart.
+	sup         *sandboxStartup
+	restarts    int32
+	nextRestart time.Time
+}
+
+func (p *sandboxManagedProc) setSummary(red *redact.Redactor, argv []string) {
+	summary := red.String(strings.Join(argv, " "))
+	if len(summary) > 160 {
+		summary = summary[:157] + "..."
+	}
+	p.mu.Lock()
+	p.cmdSummary = summary
+	p.mu.Unlock()
+}
+
+func (p *sandboxManagedProc) started() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.startedAt
 }
 
 func (p *sandboxManagedProc) info() *agentpb.SandboxProcessInfo {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var exited int64
+	var exited, next int64
 	if !p.exitedAt.IsZero() {
 		exited = p.exitedAt.Unix()
+	}
+	if !p.nextRestart.IsZero() {
+		next = p.nextRestart.Unix()
 	}
 	return &agentpb.SandboxProcessInfo{
 		Id:          p.id,
@@ -238,10 +262,16 @@ func (p *sandboxManagedProc) info() *agentpb.SandboxProcessInfo {
 		ExitCode:    p.exitCode,
 		StartedUnix: p.startedAt.Unix(),
 		ExitedUnix:  exited,
+
+		RestartCount:    p.restarts,
+		NextRestartUnix: next,
 	}
 }
 
 func (p *sandboxManagedProc) writeStdin(data []byte) error {
+	if p.sup != nil {
+		return invalid("the startup process has no stdin")
+	}
 	p.mu.Lock()
 	if p.closed || p.status != "running" {
 		p.mu.Unlock()
@@ -270,6 +300,7 @@ func (p *sandboxManagedProc) signal(ctx context.Context, sig string) error {
 		p.killed = true
 	}
 	running := p.status == "running"
+	execID := p.execID
 	p.mu.Unlock()
 	if !running {
 		return nil
@@ -279,8 +310,8 @@ func (p *sandboxManagedProc) signal(ctx context.Context, sig string) error {
 	_, _, _ = execIO(sctx, p.cli, p.containerID, SandboxUser,
 		[]string{"/bin/sh", "-c", sandboxSignalProcScript, "--", sig, p.procTag}, nil, 4<<10)
 	if sig == "KILL" {
-		if p.execID != "" {
-			_, _ = KillExecTree(sctx, p.cli, p.execID, p.containerID)
+		if execID != "" {
+			_, _ = KillExecTree(sctx, p.cli, execID, p.containerID)
 		}
 		p.closeConn()
 	}
@@ -303,6 +334,7 @@ func (r *Runtime) CleanupSandboxProcesses(ctx context.Context, sandboxID string)
 	if r == nil || sandboxID == "" {
 		return
 	}
+	r.detachSandboxStartup(sandboxID)
 	r.sbxProcsMu.Lock()
 	procs := r.sbxProcs[sandboxID]
 	delete(r.sbxProcs, sandboxID)
@@ -336,7 +368,7 @@ func (r *Runtime) SandboxProcessOp(ctx context.Context, req *agentpb.SandboxProc
 			}
 		}
 		r.sbxProcsMu.Unlock()
-		sort.Slice(procs, func(i, j int) bool { return procs[i].startedAt.Before(procs[j].startedAt) })
+		sort.Slice(procs, func(i, j int) bool { return procs[i].started().Before(procs[j].started()) })
 		out := make([]*agentpb.SandboxProcessInfo, 0, len(procs))
 		for _, p := range procs {
 			out = append(out, p.info())
@@ -384,7 +416,12 @@ func (r *Runtime) SandboxProcessOp(ctx context.Context, req *agentpb.SandboxProc
 		if err != nil {
 			return nil, err
 		}
-		if err := p.signal(ctx, "KILL"); err != nil {
+		if p.sup != nil {
+			err = p.sup.kill(ctx)
+		} else {
+			err = p.signal(ctx, "KILL")
+		}
+		if err != nil {
 			return nil, err
 		}
 		return &agentpb.SandboxProcessResult{Process: p.info()}, nil
@@ -495,6 +532,9 @@ func (r *Runtime) startSandboxProcess(ctx context.Context, req *agentpb.SandboxP
 	if len(boxMap) >= sandboxMaxProcessesPerBox {
 		var oldestExited *sandboxManagedProc
 		for _, existing := range boxMap {
+			if existing.sup != nil {
+				continue
+			}
 			existing.mu.Lock()
 			st := existing.status
 			existing.mu.Unlock()

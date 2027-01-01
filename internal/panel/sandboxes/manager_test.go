@@ -33,6 +33,7 @@ type memStore struct {
 	nodes                 map[string]*core.Node
 	projects              map[string]*core.Project
 	settings              map[string][]byte
+	removals              map[string]core.SandboxRef
 	sandboxes             map[string]*core.Sandbox
 	snapshots             map[string]*core.SandboxSnapshot
 	templates             map[string]*core.CustomSandboxTemplate
@@ -133,6 +134,18 @@ func (s *memSysStore) ActiveSandboxesByNode(_ context.Context, nodeID string) ([
 	for _, x := range s.m.sandboxes {
 		if x.IsActive() && x.NodeID == nodeID {
 			out = append(out, core.SandboxRef{ID: x.ID, OrgID: x.OrgID, NodeID: x.NodeID, ContainerID: x.ContainerID, Status: x.Status, StorageMode: x.StorageMode, CreatedAt: x.CreatedAt})
+		}
+	}
+	return out, nil
+}
+
+func (s *memSysStore) SandboxRemovalsByNode(_ context.Context, nodeID string) ([]core.SandboxRef, error) {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	var out []core.SandboxRef
+	for _, r := range s.m.removals {
+		if r.NodeID == nodeID {
+			out = append(out, r)
 		}
 	}
 	return out, nil
@@ -307,6 +320,13 @@ func cloneSandbox(s *core.Sandbox) *core.Sandbox {
 	cp.EnvNonce = append([]byte(nil), s.EnvNonce...)
 	cp.EgressSecretsCiphertext = append([]byte(nil), s.EgressSecretsCiphertext...)
 	cp.EgressSecretsNonce = append([]byte(nil), s.EgressSecretsNonce...)
+	if s.Startup != nil {
+		st := *s.Startup
+		st.Argv, st.Env = slices.Clone(st.Argv), slices.Clone(st.Env)
+		cp.Startup = &st
+	}
+	cp.StartupEnvCiphertext = append([]byte(nil), s.StartupEnvCiphertext...)
+	cp.StartupEnvNonce = append([]byte(nil), s.StartupEnvNonce...)
 	return &cp
 }
 
@@ -471,6 +491,41 @@ func (o *memOrgStore) ClearSandboxSecrets(_ context.Context, id string) error {
 	s.EnvNonce = nil
 	s.EgressSecretsCiphertext = nil
 	s.EgressSecretsNonce = nil
+	s.StartupEnvCiphertext = nil
+	s.StartupEnvNonce = nil
+	return nil
+}
+
+func (o *memOrgStore) ReleaseSandboxVolume(_ context.Context, id string) error {
+	o.m.mu.Lock()
+	defer o.m.mu.Unlock()
+	s, ok := o.m.sandboxes[id]
+	if !ok || s.OrgID != o.orgID {
+		return core.ErrNotFound
+	}
+	s.VolumeName = ""
+	if o.m.removals == nil {
+		o.m.removals = map[string]core.SandboxRef{}
+	}
+	o.m.removals[id] = core.SandboxRef{ID: id, OrgID: o.orgID, NodeID: s.NodeID}
+	return nil
+}
+
+func (o *memOrgStore) FinishSandboxRemoval(_ context.Context, id string) error {
+	o.m.mu.Lock()
+	defer o.m.mu.Unlock()
+	delete(o.m.removals, id)
+	return nil
+}
+
+func (o *memOrgStore) UpdateSandboxImage(_ context.Context, id, template, image, credID string) error {
+	o.m.mu.Lock()
+	defer o.m.mu.Unlock()
+	s, ok := o.m.sandboxes[id]
+	if !ok || s.OrgID != o.orgID || s.Status != core.SandboxStopped || s.StorageMode != core.SandboxStorageVolume || s.VolumeName == "" {
+		return core.ErrNotFound
+	}
+	s.Template, s.Image, s.RegistryCredentialID = template, image, credID
 	return nil
 }
 
@@ -1074,8 +1129,8 @@ func newFixture(t *testing.T) *testFixture {
 
 func TestTemplatesCatalog(t *testing.T) {
 	tpls := Templates()
-	if len(tpls) != 13 {
-		t.Fatalf("got %d templates, want 13", len(tpls))
+	if len(tpls) != 15 {
+		t.Fatalf("got %d templates, want 15", len(tpls))
 	}
 	want := map[string]string{
 		"code-interpreter": "ghcr.io/evumi/berth-sandbox-code-interpreter:latest",
@@ -1605,7 +1660,7 @@ func TestLifecycleReaperReconcileAndDrain(t *testing.T) {
 		t.Fatal("reaper did not prune terminal sandbox older than 7 days")
 	}
 
-	// 2) ReconcileHello destroys unknown orphans, stops exited containers, marks vanished stopped, and triggers pool sync.
+	// 2) ReconcileHello stops unknown orphans but keeps their volumes, stops exited containers, marks vanished stopped, and triggers pool sync.
 	settingsJSON, _ := json.Marshal(core.SandboxPlatformSettings{PrepullTemplates: []string{"alpine"}})
 	f.st.settings[SystemSettingKey] = settingsJSON
 
@@ -1658,7 +1713,7 @@ func TestLifecycleReaperReconcileAndDrain(t *testing.T) {
 			sawPoolSync = slices.Equal(ps.GetPrepullImages(), []string{"alpine:3.21"})
 		}
 	}
-	if !slices.Contains(destroyedIDs, "sbx_orphan") || !slices.Contains(destroyedIDs, exitedSbx.ID) || slices.Contains(destroyedIDs, keepSbx.ID) {
+	if d, kept := f.agents.volumeCommands("sbx_orphan"); d != 0 || kept != 1 || !slices.Contains(destroyedIDs, exitedSbx.ID) || slices.Contains(destroyedIDs, keepSbx.ID) {
 		t.Fatalf("unexpected destroyed IDs during ReconcileHello: %v", destroyedIDs)
 	}
 	if !sawPoolSync {

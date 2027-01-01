@@ -106,6 +106,26 @@ describe('sandboxes mock API contract', () => {
     expect(settingsPut.data.warm_pool).toEqual({ python: 1 })
   })
 
+  it('changes the image only for a stopped volume sandbox', async () => {
+    const { call } = setup()
+    const base = '/orgs/org_harbor/sandboxes'
+
+    const ok = await call('PATCH', `${base}/sbx_bosundemo012345678`, { image: 'ghcr.io/acme/box:2' })
+    expect(ok.status).toBe(200)
+    expect(ok.data.image).toBe('ghcr.io/acme/box:2')
+    expect(ok.data.volume_name).toBe('bsx-vol-bosundemo')
+
+    const tmpfs = await call('PATCH', `${base}/sbx_node029876543210wxyz`, { image: 'node:24-slim' })
+    expect(tmpfs.status).toBe(409)
+
+    const created = await call('POST', base, { template: 'bosun-codex' })
+    expect(created.data.storage_mode).toBe('volume')
+    expect(created.data.startup.argv).toEqual(['/usr/local/bin/bosun', 'daemon'])
+    const running = await call('PATCH', `${base}/${created.data.id}`, { image: 'ghcr.io/acme/box:3' })
+    expect(running.status).toBe(409)
+    await call('DELETE', `${base}/${created.data.id}`)
+  })
+
   it('rejects viewer mutations and non-admin platform settings writes', async () => {
     const viewer = setup({ admin: false, role: 'viewer' })
     const createRes = await viewer.call('POST', '/orgs/org_harbor/sandboxes', { template: 'python' })

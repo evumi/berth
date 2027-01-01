@@ -2,6 +2,7 @@
 package sandboxes
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -45,6 +46,8 @@ var builtinTemplates = []core.SandboxTemplate{
 		DefaultEgressAllowlist: []string{"api.openai.com", "chatgpt.com", "github.com", "api.github.com", "registry.npmjs.org"},
 		RecommendedEnvKeys:     []string{"OPENAI_API_KEY"},
 	},
+	bosunTemplate("bosun-claude-code", "Bosun + Claude Code", "Bosun machine running bosund with the Claude Code CLI", "ghcr.io/evumi/berth-sandbox-bosun-claude-code:latest"),
+	bosunTemplate("bosun-codex", "Bosun + OpenAI Codex", "Bosun machine running bosund with the OpenAI Codex CLI", "ghcr.io/evumi/berth-sandbox-bosun-codex:latest"),
 	{
 		Key:             "alpine",
 		Name:            "Alpine 3.21",
@@ -147,9 +150,61 @@ var builtinTemplates = []core.SandboxTemplate{
 	},
 }
 
+// bosunTemplate is a long-running Bosun machine. bosund cannot use an HTTP proxy, so its network
+// is internet rather than allowlist, and its programs are published for amd64 only.
+func bosunTemplate(key, name, description, image string) core.SandboxTemplate {
+	return core.SandboxTemplate{
+		Key:                key,
+		Name:               name,
+		Description:        description,
+		Category:           "agent",
+		Image:              image,
+		DefaultCPUMilli:    1000,
+		DefaultMemoryMB:    2048,
+		DefaultDiskMB:      10240,
+		DefaultNetworkMode: core.SandboxNetworkInternet,
+		// A machine's identity and workspace live in /home/user, so they must outlive a stop.
+		DefaultStorageMode:   core.SandboxStorageVolume,
+		DefaultLifecycleMode: core.SandboxLifecyclePersistent,
+		Architectures:        []string{"amd64"},
+		DefaultStartup: &core.SandboxStartupInput{
+			Argv:    []string{"/usr/local/bin/bosun", "daemon"},
+			Restart: core.SandboxRestartAlways,
+		},
+	}
+}
+
+// imageArchitectures returns the GOARCH names image is published for, or nil when any node may
+// run it. It matches by repository, so a pinned tag or digest of a built-in image, also through a
+// custom template, is placed like the template itself.
+func imageArchitectures(image string) []string {
+	repo := imageRepository(image)
+	for _, tpl := range builtinTemplates {
+		if len(tpl.Architectures) > 0 && imageRepository(tpl.Image) == repo {
+			return tpl.Architectures
+		}
+	}
+	return nil
+}
+
+func imageRepository(image string) string {
+	image, _, _ = strings.Cut(image, "@")
+	if i := strings.LastIndexByte(image, ':'); i > strings.LastIndexByte(image, '/') {
+		image = image[:i]
+	}
+	return strings.ToLower(image)
+}
+
 func cloneBuiltinTemplate(t core.SandboxTemplate) core.SandboxTemplate {
 	t.DefaultEgressAllowlist = slices.Clone(t.DefaultEgressAllowlist)
 	t.RecommendedEnvKeys = slices.Clone(t.RecommendedEnvKeys)
+	t.Architectures = slices.Clone(t.Architectures)
+	if t.DefaultStartup != nil {
+		st := *t.DefaultStartup
+		st.Argv = slices.Clone(st.Argv)
+		st.Env = maps.Clone(st.Env)
+		t.DefaultStartup = &st
+	}
 	return t
 }
 
@@ -171,4 +226,12 @@ func LookupTemplate(key string) (core.SandboxTemplate, bool) {
 		}
 	}
 	return core.SandboxTemplate{}, false
+}
+
+// imageNestsSandbox reports whether the image's agent runs its commands in a sandbox of its own
+// (Codex with bubblewrap), which takes user namespaces. Only Berth's own Codex machine image gets
+// them, and the agent grants them only under gVisor.
+func imageNestsSandbox(image string) bool {
+	tpl, ok := LookupTemplate("bosun-codex")
+	return ok && imageRepository(image) == imageRepository(tpl.Image)
 }

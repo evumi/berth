@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
+import { Switch } from '@/components/ui/menu'
 
 const PRESET_HOURS = [3, 4, 5] as const
 
@@ -39,6 +40,16 @@ export function PlatformDemoSettingsSection() {
       qc.setQueryData(qk.platformDemo, st)
       void qc.invalidateQueries({ queryKey: qk.me })
       toast(d.initDone)
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const orgsQ = useQuery({ ...q.platformOrgs(), enabled: query.data?.enabled === true })
+  const exempt = useMutation({
+    mutationFn: ({ id, on }: { id: string; on: boolean }) => api.setOrgDemoSandboxExemption(id, on),
+    onSuccess: (_r, { on }) => {
+      void qc.invalidateQueries({ queryKey: qk.platformOrgs })
+      toast(d.exemptSaved(on))
     },
     onError: (e) => toastError(t, e),
   })
@@ -207,6 +218,32 @@ export function PlatformDemoSettingsSection() {
           </CardFooter>
         </Card>
       </form>
+
+      <Card>
+        <CardHeader className={SEC_HEAD} title={d.exemptTitle} description={d.exemptHint} />
+        <CardBody className={SEC_BODY}>
+          {orgsQ.isError ? (
+            <ErrorState error={orgsQ.error} onRetry={() => void orgsQ.refetch()} />
+          ) : (
+            <ul className="divide-y divide-border-light">
+              {(orgsQ.data?.items ?? []).filter((o) => o.id !== st.org_id).map((o) => (
+                <li key={o.id} className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
+                  <span className="min-w-0">
+                    <span className="block truncate text-base font-medium text-title">{o.name}</span>
+                    <Mono className="text-xs text-description">{o.slug}</Mono>
+                  </span>
+                  <Switch
+                    aria-label={`${d.exemptTitle}: ${o.name}`}
+                    checked={o.demo_sandbox_exempt === true}
+                    disabled={exempt.isPending}
+                    onCheckedChange={(on) => exempt.mutate({ id: o.id, on })}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardBody>
+      </Card>
 
       <Card>
         <CardHeader className={SEC_HEAD} title={d.cleanupTitle} description={d.cleanupHint} />

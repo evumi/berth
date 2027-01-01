@@ -51,6 +51,35 @@ type SandboxEnvMeta struct {
 	Last4 string `json:"last4"`
 }
 
+// SandboxStartupInput is the process a sandbox runs from every start. Argv is stored in plain
+// text, so secrets belong in Env.
+type SandboxStartupInput struct {
+	Argv    []string          `json:"argv"`
+	Cwd     string            `json:"cwd,omitempty"` // default /home/user
+	Env     map[string]string `json:"env,omitempty"`
+	Restart string            `json:"restart,omitempty"` // "always" (default) | "on-failure" | "never"
+}
+
+// SandboxStartup is the saved startup process of a sandbox. Env holds metadata only.
+type SandboxStartup struct {
+	Argv    []string         `json:"argv"`
+	Cwd     string           `json:"cwd"`
+	Env     []SandboxEnvMeta `json:"env,omitempty"`
+	Restart string           `json:"restart"`
+	// Status is set only by Get.
+	Status *SandboxStartupStatus `json:"status,omitempty"`
+}
+
+// SandboxStartupStatus is the live state of a startup process.
+type SandboxStartupStatus struct {
+	State         string    `json:"state"` // "running" | "backoff" | "exited" | "killed" | "stopped" | "unknown"
+	ExitCode      *int      `json:"exit_code,omitempty"`
+	RestartCount  int       `json:"restart_count"`
+	StartedAt     time.Time `json:"started_at,omitempty"`
+	ExitedAt      time.Time `json:"exited_at,omitempty"`
+	NextRestartAt time.Time `json:"next_restart_at,omitempty"`
+}
+
 // SandboxPreviewPort describes one exposed temporary HTTPS preview port on a sandbox.
 type SandboxPreviewPort struct {
 	ContainerPort int       `json:"container_port"`
@@ -93,6 +122,7 @@ type Sandbox struct {
 	CheckpointID         string                    `json:"checkpoint_id,omitempty"`
 	CheckpointSizeBytes  int64                     `json:"checkpoint_size_bytes,omitempty"`
 	Env                  []SandboxEnvMeta          `json:"env,omitempty"`
+	Startup              *SandboxStartup           `json:"startup,omitempty"`
 	EgressSecrets        []SandboxEgressSecretMeta `json:"egress_secrets,omitempty"`
 	PreviewPorts         []SandboxPreviewPort      `json:"preview_ports,omitempty"`
 	FromSnapshotID       string                    `json:"from_snapshot_id,omitempty"`
@@ -149,6 +179,11 @@ type SandboxTemplate struct {
 	DefaultNetworkMode     string   `json:"default_network_mode,omitempty"`
 	DefaultEgressAllowlist []string `json:"default_egress_allowlist,omitempty"`
 	RecommendedEnvKeys     []string `json:"recommended_env_keys,omitempty"`
+	Architectures          []string `json:"architectures,omitempty"`
+	DefaultStorageMode     string   `json:"default_storage_mode,omitempty"`
+	DefaultLifecycleMode   string   `json:"default_lifecycle_mode,omitempty"`
+
+	DefaultStartup *SandboxStartupInput `json:"default_startup,omitempty"`
 }
 
 // SandboxCreateOptions configures a new isolated sandbox.
@@ -177,6 +212,16 @@ type SandboxCreateOptions struct {
 	Env                  map[string]string          `json:"env,omitempty"`
 	EgressSecrets        []SandboxEgressSecretInput `json:"egress_secrets,omitempty"`
 	FromSnapshotID       string                     `json:"from_snapshot_id,omitempty"`
+	Startup              *SandboxStartupInput       `json:"startup,omitempty"`
+}
+
+// SandboxUpdateOptions changes the image of a stopped storage_mode=volume sandbox. Nil fields
+// keep their value.
+type SandboxUpdateOptions struct {
+	Image                *string `json:"image,omitempty"`
+	Template             *string `json:"template,omitempty"`
+	TemplateID           *string `json:"template_id,omitempty"`
+	RegistryCredentialID *string `json:"registry_credential_id,omitempty"`
 }
 
 // SandboxListOptions filters sandboxes returned by List.
@@ -380,6 +425,19 @@ func (c *SandboxClient) Get(ctx context.Context, sandboxID string) (*Sandbox, er
 	}
 	var out Sandbox
 	if err := c.doJSON(ctx, http.MethodGet, "/"+url.PathEscape(sandboxID), nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Update changes the image a stopped volume sandbox uses from its next start.
+func (c *SandboxClient) Update(ctx context.Context, sandboxID string, opts SandboxUpdateOptions) (*Sandbox, error) {
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return nil, &Error{Code: "bad_request", Message: "sandboxID is required"}
+	}
+	var out Sandbox
+	if err := c.doJSON(ctx, http.MethodPatch, "/"+url.PathEscape(sandboxID), nil, opts, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

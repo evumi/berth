@@ -47,6 +47,36 @@ export interface SandboxEnvMeta {
   last4: string;
 }
 
+export type SandboxRestartPolicy = 'always' | 'on-failure' | 'never';
+
+/** The process a sandbox runs from every start. argv is stored in plain text, so secrets belong in env. */
+export interface SandboxStartupInput {
+  argv: string[];
+  /** Default /home/user. */
+  cwd?: string;
+  env?: Record<string, string>;
+  /** Default always. */
+  restart?: SandboxRestartPolicy;
+}
+
+export interface SandboxStartupStatus {
+  state: 'running' | 'backoff' | 'exited' | 'killed' | 'stopped' | 'unknown';
+  exit_code?: number;
+  restart_count: number;
+  started_at?: string;
+  exited_at?: string;
+  next_restart_at?: string;
+}
+
+export interface SandboxStartup {
+  argv: string[];
+  cwd: string;
+  env?: SandboxEnvMeta[];
+  restart: SandboxRestartPolicy;
+  /** Only on get() of one sandbox. */
+  status?: SandboxStartupStatus;
+}
+
 export interface SandboxPreviewPort {
   container_port: number;
   host_port?: number;
@@ -87,6 +117,7 @@ export interface Sandbox {
   checkpoint_id?: string;
   checkpoint_size_bytes?: number;
   env?: SandboxEnvMeta[];
+  startup?: SandboxStartup;
   egress_secrets?: SandboxEgressSecretMeta[];
   preview_ports?: SandboxPreviewPort[];
   from_snapshot_id?: string;
@@ -139,6 +170,10 @@ export interface SandboxTemplate {
   default_network_mode?: SandboxNetworkMode;
   default_egress_allowlist?: string[];
   recommended_env_keys?: string[];
+  architectures?: string[];
+  default_storage_mode?: SandboxStorageMode;
+  default_lifecycle_mode?: SandboxLifecycleMode;
+  default_startup?: SandboxStartupInput;
 }
 
 export interface SandboxCreateOptions {
@@ -166,6 +201,15 @@ export interface SandboxCreateOptions {
   egress_secrets?: SandboxEgressSecretInput[];
   idle_timeout_seconds?: number;
   from_snapshot_id?: string;
+  startup?: SandboxStartupInput;
+}
+
+/** Image change of a stopped storage_mode=volume sandbox. Omitted fields keep their value. */
+export interface SandboxUpdateOptions {
+  image?: string;
+  template?: string;
+  template_id?: string;
+  registry_credential_id?: string;
 }
 
 export interface SandboxListOptions {
@@ -328,10 +372,13 @@ export interface SandboxProcess {
   id: string;
   tag?: string;
   cmd_summary: string;
-  status: 'running' | 'exited' | 'killed' | string;
+  status: 'running' | 'exited' | 'killed' | 'backoff' | string;
   exit_code: number;
   started_at: string;
   exited_at?: string;
+  /** Set only for the startup process (id "startup"). */
+  restart_count?: number;
+  next_restart_at?: string;
 }
 
 export interface SandboxProcessStartOptions {
@@ -785,6 +832,13 @@ export class SandboxClient {
     const id = sandboxId.trim();
     if (!id) throw new BerthError('bad_request', 'sandboxId is required');
     return this.request<Sandbox>('GET', `/${seg(id)}`);
+  }
+
+  /** Changes the image a stopped volume sandbox uses from its next start. */
+  async update(sandboxId: string, opts: SandboxUpdateOptions): Promise<Sandbox> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<Sandbox>('PATCH', `/${seg(id)}`, undefined, opts);
   }
 
   async exec(sandboxId: string, opts: SandboxExecOptions, reqOpts?: SandboxRequestOptions): Promise<SandboxExecResult> {

@@ -711,6 +711,8 @@ func (s *server) routes() http.Handler {
 				r.Get("/", s.getPlatformOrgs)
 				r.Get("/{org}/feature-flags", s.getPlatformOrgFeatureFlags)
 				r.Put("/{org}/feature-flags", s.putPlatformOrgFeatureFlags)
+				r.Get("/{org}/demo-sandbox-exemption", s.getOrgDemoSandboxExemption)
+				r.Put("/{org}/demo-sandbox-exemption", s.putOrgDemoSandboxExemption)
 			})
 			r.Route("/platform/feature-flags", func(r chi.Router) {
 				r.Use(s.requireAdmin)

@@ -82,6 +82,8 @@ func TestAnalyticsCapabilityMigration(t *testing.T) {
 	must(t, err)
 	_, err = raw.Exec(`ALTER TABLE services ADD COLUMN last_active_at INTEGER NOT NULL DEFAULT 0`)
 	must(t, err)
+	_, err = raw.Exec(`ALTER TABLE orgs ADD COLUMN demo_sandbox_exempt INTEGER NOT NULL DEFAULT 0`)
+	must(t, err)
 
 	web := buildGraph(t, db, "web", 1)
 	off := buildGraph(t, db, "off", 2)

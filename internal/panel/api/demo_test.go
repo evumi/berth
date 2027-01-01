@@ -469,14 +469,30 @@ func TestDemoModeEndToEndAndGuardrails(t *testing.T) {
 	if r := visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes", map[string]any{"name": "from-snap", "from_snapshot_id": "snap_1"}); r.Code != http.StatusForbidden {
 		t.Fatalf("create sandbox from snapshot in demo = %d (%s), want 403", r.Code, r.Body.String())
 	}
-	// Agent templates (e.g. code-interpreter: 2000m/2048MB/1024MB) and persistent/volume/standard flags must all be clamped.
+	// A request above a limit is refused with demo_limit, never reduced in silence.
+	wantDemoLimit := func(r *httptest.ResponseRecorder, status int, field string) {
+		t.Helper()
+		var e struct {
+			Error struct{ Code, Field string }
+		}
+		_ = json.Unmarshal(r.Body.Bytes(), &e)
+		if r.Code != status || e.Error.Code != "demo_limit" || e.Error.Field != field {
+			t.Fatalf("got %d %s, want %d demo_limit on %q", r.Code, r.Body.String(), status, field)
+		}
+	}
+	for field, v := range map[string]any{
+		"cpu_milli": 2000, "memory_mb": 2048, "disk_mb": 10240, "pids_limit": 512, "idle_timeout_seconds": 7200,
+		"storage_mode": "volume", "lifecycle_mode": "persistent", "idle_action": "stop", "runtime_mode": "standard",
+		"template": "bosun-codex",
+	} {
+		body := map[string]any{"name": "big", "template": "base"}
+		body[field] = v
+		wantDemoLimit(visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes", body), http.StatusUnprocessableEntity, field)
+	}
+	// Values left out come from the limits, not from a larger template (code-interpreter: 2000m/2048MB/1024MB).
 	rec = visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes", map[string]any{
-		"name":           "agent-tpl",
-		"template":       "code-interpreter",
-		"storage_mode":   "volume",
-		"lifecycle_mode": "persistent",
-		"idle_action":    "stop",
-		"runtime_mode":   "standard",
+		"name":     "agent-tpl",
+		"template": "code-interpreter",
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create clamped sandbox = %d (%s), want 201", rec.Code, rec.Body.String())
@@ -517,12 +533,10 @@ func TestDemoModeEndToEndAndGuardrails(t *testing.T) {
 	if r := visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes/sbx_large/fork", map[string]any{"project_id": showcaseID}); r.Code != http.StatusForbidden {
 		t.Fatalf("fork into protected showcase = %d (%s), want 403", r.Code, r.Body.String())
 	}
-	rec = visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes/sbx_large/fork", map[string]any{
-		"storage_mode":   "volume",
-		"lifecycle_mode": "persistent",
-		"idle_action":    "stop",
-		"disk_mb":        4096,
-	})
+	wantDemoLimit(visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes/sbx_large/fork", map[string]any{"storage_mode": "volume"}), http.StatusUnprocessableEntity, "storage_mode")
+	wantDemoLimit(visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes/sbx_large/fork", map[string]any{"disk_mb": 4096}), http.StatusUnprocessableEntity, "disk_mb")
+	wantDemoLimit(visitor.do(t, http.MethodPatch, "/orgs/"+loginOut.DemoOrgID+"/sandboxes/sbx_large/timeout", map[string]any{"idle_timeout_seconds": 7200}), http.StatusUnprocessableEntity, "idle_timeout_seconds")
+	rec = visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/sandboxes/sbx_large/fork", map[string]any{})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("fork org sandbox = %d (%s), want 201", rec.Code, rec.Body.String())
 	}

@@ -125,6 +125,7 @@ export const zh = {
   } as Record<string, string>,
   errors: {
     version_conflict: '有发布正在进行，或线上版本已变更。请关闭上传窗口，确认当前部署后再发布。',
+    demo_limit: '超出了演示模式的上限。',
     not_found: '找不到这个内容，可能已经被删掉了。',
     conflict: '当前状态不允许此操作，请查看详情后重试。',
     invalid: '填写的内容不对，请检查标红的地方。',

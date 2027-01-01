@@ -34,9 +34,11 @@ const (
 
 	sandboxEnvSecretPurpose    = "sandbox-env"
 	sandboxEgressSecretPurpose = "sandbox-egress-secret"
+	sandboxStartupEnvPurpose   = "sandbox-startup-env"
 	registryCredSecretPurpose  = "registry-credential"
 	defaultCreateTimeout       = 180 * time.Second
-	defaultDestroyTimeout      = 15 * time.Second
+	defaultDestroyTimeout      = 45 * time.Second // as defaultStopTimeout
+	defaultStopTimeout         = 45 * time.Second // the node waits up to 20 s for the startup process
 	defaultFileOpTimeout       = 30 * time.Second
 	defaultSnapshotTimeout     = 5 * time.Minute
 	defaultPoolSyncTimeout     = 15 * time.Second
@@ -202,6 +204,7 @@ type CreateInput struct {
 	IdleTimeoutSeconds   int                             `json:"idle_timeout_seconds,omitempty"`
 	Env                  map[string]string               `json:"env,omitempty"`
 	FromSnapshotID       string                          `json:"from_snapshot_id,omitempty"`
+	Startup              *core.SandboxStartupInput       `json:"startup,omitempty"`
 	ProjectScoped        bool                            `json:"-"`
 }
 
@@ -264,6 +267,9 @@ type Manager struct {
 	pending     map[string]*pendingTransition
 	pendingWake chan struct{}
 
+	idleRetryMu sync.Mutex
+	idleRetry   map[string]int // consecutive failed idle stops or pauses
+
 	meter meteringState
 }
 
@@ -313,6 +319,7 @@ func New(cfg Config) *Manager {
 		sbxLocks:       map[string]*sandboxLockEntry{},
 		pending:        map[string]*pendingTransition{},
 		pendingWake:    make(chan struct{}, 1),
+		idleRetry:      map[string]int{},
 	}
 }
 
@@ -524,57 +531,16 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 			image = snap.Image
 		}
 	}
-	sources := 0
-	if tplKey != "" {
-		sources++
+	sel, err := m.selectImage(ctx, os, tplKey, tplID, image, in.RegistryCredentialID)
+	if err != nil {
+		return nil, err
 	}
-	if tplID != "" {
-		sources++
-	}
-	if image != "" {
-		sources++
-	}
-	if sources == 0 {
-		return nil, invalid("template", "one of template, template_id, or image is required")
-	}
-	if sources > 1 {
-		return nil, invalid("image", "specify only one of template, template_id, or image")
-	}
-
-	var customTpl *core.CustomSandboxTemplate
-	var builtinTpl *core.SandboxTemplate
+	customTpl, builtinTpl := sel.custom, sel.builtin
+	tplKey, image = sel.template, sel.image
+	regCredID := sel.registryCredentialID
 	agentTemplate := ""
-	regCredID := strings.TrimSpace(in.RegistryCredentialID)
-	if tplID != "" {
-		var err error
-		customTpl, err = os.SandboxTemplate(ctx, tplID)
-		if err != nil {
-			return nil, err
-		}
-		tplKey = customTpl.Name
-		image = customTpl.Image
-		if regCredID == "" {
-			regCredID = customTpl.RegistryCredentialID
-		}
-		if !validSandboxImage(image, m.currentRegistryAddr()) {
-			return nil, invalid("image", "invalid or reserved container image reference")
-		}
-	} else if tplKey != "" {
-		tpl, ok := LookupTemplate(tplKey)
-		if !ok {
-			return nil, invalid("template", fmt.Sprintf("unknown sandbox template %q", tplKey))
-		}
-		if regCredID != "" {
-			return nil, invalid("registry_credential_id", "registry_credential_id cannot be used with a built-in template")
-		}
-		builtinTpl = &tpl
-		tplKey = tpl.Key
-		agentTemplate = tpl.Key
-		image = tpl.Image
-	} else {
-		if !validSandboxImage(image, m.currentRegistryAddr()) {
-			return nil, invalid("image", "invalid or reserved container image reference")
-		}
+	if builtinTpl != nil {
+		agentTemplate = builtinTpl.Key
 	}
 
 	cpuMilli := in.CPUMilli
@@ -606,6 +572,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	}
 
 	storageMode := in.StorageMode
+	if storageMode == "" && builtinTpl != nil {
+		storageMode = builtinTpl.DefaultStorageMode
+	}
 	if storageMode == "" {
 		storageMode = core.SandboxStorageTmpfs
 	}
@@ -625,6 +594,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	}
 
 	lifecycleMode := in.LifecycleMode
+	if lifecycleMode == "" && builtinTpl != nil {
+		lifecycleMode = builtinTpl.DefaultLifecycleMode
+	}
 	if lifecycleMode == "" {
 		lifecycleMode = core.SandboxLifecycleEphemeral
 	}
@@ -784,6 +756,15 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		return nil, invalid("idle_timeout_seconds", fmt.Sprintf("idle_timeout_seconds must be between %d and %d", core.MinSandboxIdleTimeoutSeconds, core.MaxSandboxIdleTimeoutSeconds))
 	}
 
+	startupIn := in.Startup
+	if startupIn == nil && builtinTpl != nil {
+		startupIn = builtinTpl.DefaultStartup
+	}
+	startup, err := newStartup(startupIn)
+	if err != nil {
+		return nil, err
+	}
+
 	mergedEnv := map[string]string{}
 	if customTpl != nil && len(customTpl.EnvCiphertext) > 0 {
 		tplEnv, err := m.openCustomTemplateEnv(ctx, orgID, customTpl)
@@ -806,29 +787,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	}
 
 	// Optional org-scoped private registry credential.
-	var regAuth *agentpb.RegistryAuth
-	if regCredID != "" {
-		cred, err := os.RegistryCredential(ctx, regCredID)
-		if err != nil {
-			return nil, err
-		}
-		host, ok := core.ImageRegistryHost(image)
-		if !ok || !strings.EqualFold(host, cred.Server) {
-			return nil, invalid("registry_credential_id", "the image registry host does not match the selected registry credential")
-		}
-		if m.secrets == nil {
-			return nil, &UnavailableError{Message: "registry credential decryption is unavailable"}
-		}
-		sealed, err := os.RegistryCredentialSecret(ctx, cred.ID)
-		if err != nil {
-			return nil, err
-		}
-		pw, err := m.secrets.OpenOrgSecret(ctx, orgID, registryCredSecretPurpose, cred.ID, sealed.Cipher, sealed.Nonce)
-		if err != nil {
-			return nil, fmt.Errorf("decrypt registry credential: %w", err)
-		}
-		regAuth = &agentpb.RegistryAuth{Username: cred.Username, Password: string(pw)}
-		clear(pw)
+	regAuth, err := m.openRegistryAuth(ctx, os, orgID, image, regCredID)
+	if err != nil {
+		return nil, err
 	}
 
 	var snapS3 *SnapshotS3Target
@@ -845,6 +806,7 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		defer clearSnapshotS3(snapS3)
 	}
 
+	redactVals = append(slices.Clone(redactVals), startup.redact...)
 	createSecrets := make([]string, 0, len(redactVals)+len(egressSecRedact)+len(snapS3Secrets)+2)
 	createSecrets = append(createSecrets, redactVals...)
 	createSecrets = append(createSecrets, egressSecRedact...)
@@ -888,6 +850,11 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		}
 	}
 
+	suCT, suNonce, err := m.sealStartupEnv(ctx, orgID, sbxID, startup)
+	if err != nil {
+		return nil, err
+	}
+
 	if m.nodes == nil || m.agents == nil {
 		return nil, &UnavailableError{Message: "sandbox scheduling is unavailable"}
 	}
@@ -898,6 +865,8 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		RequireRunsc:           runtimeMode == core.SandboxRuntimeRunsc,
 		RequireEgressIsolation: networkMode != core.SandboxNetworkIsolated,
 		Persistent:             lifecycleMode == core.SandboxLifecyclePersistent || storageMode == core.SandboxStorageVolume,
+		Architectures:          imageArchitectures(image),
+		RequireStartup:         startup.spec != nil,
 	})
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
@@ -950,6 +919,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		EgressSecretsCiphertext: esCT,
 		EgressSecretsNonce:      esNonce,
 		EgressSecretsMeta:       egressSecMeta,
+		Startup:                 startup.spec,
+		StartupEnvCiphertext:    suCT,
+		StartupEnvNonce:         suNonce,
 		FromSnapshotID:          fromSnapID,
 		IdleTimeoutSeconds:      idleSec,
 		LastActivityAt:          now,
@@ -1025,6 +997,8 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		VolumeName:       volumeName,
 		TokenEpoch:       int32(sbx.TokenEpoch),
 		Persistent:       lifecycleMode == core.SandboxLifecyclePersistent,
+		Startup:          startup.proto(),
+		NestedSandbox:    imageNestsSandbox(image),
 	}
 	if snap != nil && snapS3 != nil {
 		createReq.SnapshotS3 = snapS3.Target
@@ -1061,7 +1035,7 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		cleanCancel()
 
 		if sendErr != nil {
-			if errors.Is(sendErr, agentsrv.ErrNodeOffline) || errors.Is(sendErr, agentsrv.ErrSandboxesUnsupported) || errors.Is(sendErr, agentsrv.ErrSandboxEgressUnsupported) {
+			if isSandboxCmdNotDispatched(sendErr) {
 				return nil, &UnavailableError{Message: scrubSecrets(sendErr.Error(), createSecrets...), Err: sendErr}
 			}
 			if errors.Is(sendErr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
@@ -1104,6 +1078,8 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	sbx.EnvNonce = nil
 	sbx.EgressSecretsCiphertext = nil
 	sbx.EgressSecretsNonce = nil
+	sbx.StartupEnvCiphertext = nil
+	sbx.StartupEnvNonce = nil
 	sbx.DataURL = m.sandboxDataURL(sbx.NodeID, sbx.ID)
 
 	m.recordAudit(ctx, orgID, actorUserID, "sandbox.create", audit.Target("sandbox", sbx.ID), map[string]any{
@@ -1122,6 +1098,7 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		"memory_mb":        sbx.MemoryMB,
 		"disk_mb":          sbx.DiskMB,
 		"from_snapshot_id": sbx.FromSnapshotID,
+		"startup":          sbx.Startup != nil,
 	})
 	return sbx, nil
 }
@@ -1212,6 +1189,8 @@ func (m *Manager) ListFiltered(ctx context.Context, orgID string, f store.Sandbo
 		list[i].EnvNonce = nil
 		list[i].EgressSecretsCiphertext = nil
 		list[i].EgressSecretsNonce = nil
+		list[i].StartupEnvCiphertext = nil
+		list[i].StartupEnvNonce = nil
 		list[i].DataURL = m.sandboxDataURL(list[i].NodeID, list[i].ID)
 		m.attachLiveUsage(&list[i])
 	}
@@ -1228,6 +1207,8 @@ func (m *Manager) Get(ctx context.Context, orgID, sandboxID string) (*core.Sandb
 	sbx.EnvNonce = nil
 	sbx.EgressSecretsCiphertext = nil
 	sbx.EgressSecretsNonce = nil
+	sbx.StartupEnvCiphertext = nil
+	sbx.StartupEnvNonce = nil
 	sbx.DataURL = m.sandboxDataURL(sbx.NodeID, sbx.ID)
 	m.attachLiveUsage(sbx)
 	return sbx, nil
@@ -1708,6 +1689,10 @@ func (m *Manager) killLocked(ctx context.Context, orgID, sandboxID, reason strin
 	}
 	m.settleBeforeTransition(ctx, sbx)
 	m.forgetMeteringState(sbx.ID)
+	m.clearIdleRetry(sbx.ID)
+	if err := m.releaseVolume(ctx, os, sbx); err != nil {
+		return nil, fmt.Errorf("release sandbox volume: %w", err)
+	}
 	if sbx.NodeID != "" {
 		m.bestEffortDestroy(sbx.NodeID, orgID, sbx.ID)
 	}
@@ -1754,7 +1739,7 @@ func (m *Manager) Delete(ctx context.Context, orgID, sandboxID string) error {
 	if err != nil {
 		return err
 	}
-	if sbx.IsActive() || sbx.Status == core.SandboxStopping || sbx.IsRetainedStorage() {
+	if sbx.IsActive() || sbx.Status == core.SandboxStopping || sbx.IsRetainedStorage() || sbx.VolumeName != "" {
 		if sbx.IsActive() || sbx.Status == core.SandboxStopping || sbx.Status == core.SandboxPaused || sbx.Status == core.SandboxPausing {
 			if _, err := m.killLocked(ctx, orgID, sandboxID, "deleted"); err != nil {
 				return err
@@ -1763,6 +1748,9 @@ func (m *Manager) Delete(ctx context.Context, orgID, sandboxID string) error {
 			// Stopped persistent volume sandbox: settle retained storage and destroy volume/checkpoints on worker.
 			m.settleBeforeTransition(ctx, sbx)
 			m.forgetMeteringState(sbx.ID)
+			if err := m.releaseVolume(ctx, os, sbx); err != nil {
+				return fmt.Errorf("release sandbox volume: %w", err)
+			}
 			if sbx.NodeID != "" {
 				m.bestEffortDestroy(sbx.NodeID, orgID, sbx.ID)
 			}
@@ -1777,7 +1765,8 @@ func (m *Manager) Delete(ctx context.Context, orgID, sandboxID string) error {
 	if m.revocations != nil {
 		m.revocations.ForgetSandbox(sandboxID)
 	}
-	if err := os.DeleteSandbox(ctx, sandboxID); err != nil {
+	// The volume is gone by now, so a client that hangs up must not keep the record.
+	if err := os.DeleteSandbox(context.WithoutCancel(ctx), sandboxID); err != nil {
 		return err
 	}
 	m.recordAudit(ctx, orgID, actorFromContext(ctx), "sandbox.delete", audit.Target("sandbox", sandboxID), map[string]any{
@@ -2105,6 +2094,10 @@ func sandboxPlacementMessage(err error) string {
 		return scheduler.ErrNoRunscNode.Error()
 	case errors.Is(err, scheduler.ErrNoSandboxEgressNode):
 		return scheduler.ErrNoSandboxEgressNode.Error()
+	case errors.Is(err, scheduler.ErrNoSandboxArchNode):
+		return scheduler.ErrNoSandboxArchNode.Error()
+	case errors.Is(err, scheduler.ErrNoSandboxStartupNode):
+		return scheduler.ErrNoSandboxStartupNode.Error()
 	case errors.Is(err, scheduler.ErrInsufficientSandboxMemory):
 		return scheduler.ErrInsufficientSandboxMemory.Error()
 	case errors.Is(err, scheduler.ErrOutsideRegions):
@@ -2147,18 +2140,29 @@ func (m *Manager) touchActivity(ctx context.Context, orgID string, sbx *core.San
 	return nil
 }
 
+// bestEffortDestroy removes the container and volume on the node. A removal recorded by
+// releaseVolume is forgotten only once the node confirms it; until then every Hello repeats it.
 func (m *Manager) bestEffortDestroy(nodeID, orgID, sandboxID string) {
 	if m.agents == nil || nodeID == "" {
 		return
 	}
 	dctx, cancel := context.WithTimeout(context.Background(), defaultDestroyTimeout)
 	defer cancel()
-	if _, err := m.agents.Send(dctx, nodeID, &agentpb.PanelMessage{
+	res, err := m.agents.Send(dctx, nodeID, &agentpb.PanelMessage{
 		Cmd: &agentpb.PanelMessage_DestroySandbox{
 			DestroySandbox: &agentpb.DestroySandbox{SandboxId: sandboxID, OrgId: orgID},
 		},
-	}); err != nil && !errors.Is(err, agentsrv.ErrNodeOffline) {
+	})
+	switch {
+	case errors.Is(err, agentsrv.ErrNodeOffline):
+	case err != nil:
 		m.log.Warn("destroy sandbox on agent", "node", nodeID, "sandbox", sandboxID, "err", err)
+	case !res.GetOk():
+		m.log.Warn("destroy sandbox on agent", "node", nodeID, "sandbox", sandboxID, "err", res.GetError())
+	default:
+		if err := m.store.Org(orgID).FinishSandboxRemoval(dctx, sandboxID); err != nil {
+			m.log.Warn("finish sandbox removal", "sandbox", sandboxID, "err", err)
+		}
 	}
 }
 

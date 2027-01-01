@@ -26,6 +26,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"google.golang.org/protobuf/proto"
 
@@ -186,7 +187,11 @@ func (r *Runtime) StopSandbox(ctx context.Context, req *agentpb.StopSandbox) err
 	}
 	unlock := r.locks.lock("sbx:" + sbxID)
 	defer unlock()
+	return r.stopSandboxLocked(ctx, req)
+}
 
+func (r *Runtime) stopSandboxLocked(ctx context.Context, req *agentpb.StopSandbox) error {
+	sbxID, orgID := req.GetSandboxId(), req.GetOrgId()
 	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{
 		All:     true,
 		Filters: client.Filters{}.Add("label", LabelSandbox+"="+sbxID),
@@ -195,7 +200,7 @@ func (r *Runtime) StopSandbox(ctx context.Context, req *agentpb.StopSandbox) err
 		return fmt.Errorf("list sandbox containers: %w", err)
 	}
 	var ownedIDs []string
-	var volumeName string
+	var volumeName, runningID string
 	for _, c := range res.Items {
 		if c.Labels[LabelSandbox] != sbxID || c.Labels[LabelInstance] != "" || c.Labels[LabelSystem] != "" {
 			continue
@@ -204,12 +209,20 @@ func (r *Runtime) StopSandbox(ctx context.Context, req *agentpb.StopSandbox) err
 			return ErrSandboxNotFound
 		}
 		ownedIDs = append(ownedIDs, c.ID)
+		if c.State == container.StateRunning {
+			runningID = c.ID
+		}
 		if v := c.Labels[LabelSandboxVolume]; v != "" {
 			volumeName = v
 		}
 	}
+	if runningID != "" {
+		r.stopSandboxStartup(ctx, sbxID, runningID)
+	}
 	for _, id := range ownedIDs {
 		if _, err := r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: false}); err != nil && !cerrdefs.IsNotFound(err) {
+			// The panel still counts the sandbox as running, so its startup process must run too.
+			r.relaunchSandboxStartupLocked(sbxID, orgID)
 			return fmt.Errorf("stop sandbox container: %w", err)
 		}
 	}
@@ -219,6 +232,7 @@ func (r *Runtime) StopSandbox(ctx context.Context, req *agentpb.StopSandbox) err
 	r.clearPersistedSandboxSecrets(sbxID)
 	r.pruneSandboxCheckpoints(sbxID, "")
 	r.forgetSandboxState(sbxID, ownedIDs...)
+	r.clearStartupState(sbxID)
 	if !req.GetKeepVolume() && volumeName != "" {
 		r.removeSandboxVolume(ctx, volumeName)
 	} else if req.GetKeepVolume() && volumeName != "" {
@@ -236,6 +250,11 @@ func (r *Runtime) StartSandbox(ctx context.Context, req *agentpb.StartSandbox, p
 	if spec == nil {
 		return nil, invalid("start_sandbox spec is required")
 	}
+	// A container left by an earlier start or a stop that never arrived may run another image:
+	// replace it, keeping the volume.
+	if err := r.stopLeftoverSandbox(ctx, spec.GetSandboxId(), spec.GetOrgId()); err != nil {
+		return nil, err
+	}
 	r.clearRemovedFence(spec.GetSandboxId())
 	r.clearSandboxPaused(spec.GetSandboxId())
 	r.clearSandboxDeadlineOverride(spec.GetSandboxId())
@@ -246,6 +265,18 @@ func (r *Runtime) StartSandbox(ctx context.Context, req *agentpb.StartSandbox, p
 		return nil, err
 	}
 	return &agentpb.StartSandboxResult{ContainerId: cr.GetContainerId()}, nil
+}
+
+func (r *Runtime) stopLeftoverSandbox(ctx context.Context, sandboxID, orgID string) error {
+	if !sandboxIDRE.MatchString(sandboxID) || !sandboxIDRE.MatchString(orgID) {
+		return invalid("sandbox_id and org_id must match [a-z0-9_]{1,64}")
+	}
+	unlock := r.locks.lock("sbx:" + sandboxID)
+	defer unlock()
+	if _, found, err := r.findSandboxContainer(ctx, sandboxID, orgID); err != nil || !found {
+		return err
+	}
+	return r.stopSandboxLocked(ctx, &agentpb.StopSandbox{SandboxId: sandboxID, OrgId: orgID, KeepVolume: true})
 }
 
 // PauseSandbox takes a memory-level checkpoint of a running sandbox container, stops the
@@ -350,6 +381,15 @@ func (r *Runtime) PauseSandbox(ctx context.Context, req *agentpb.PauseSandbox) (
 		return nil, fmt.Errorf("prepare checkpoint dir: %w", err)
 	}
 	_ = os.RemoveAll(ckptPath)
+
+	// The checkpoint ends the container; a supervisor that saw that would try to restart into it.
+	r.detachSandboxStartup(sbxID)
+	defer func() {
+		// Nothing to do unless the pause failed or was rolled back and the container still runs.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		r.restoreSandboxStartupLocked(rctx, sbxID, orgID)
+	}()
 
 	if r.engine.EngineKind() == engine.Podman {
 		if r.libpod == nil {
@@ -476,6 +516,7 @@ func (r *Runtime) ResumeSandbox(ctx context.Context, req *agentpb.ResumeSandbox,
 			}
 			r.clearSandboxPaused(sbxID)
 			r.pruneSandboxCheckpoints(sbxID, "")
+			r.restoreSandboxStartupLocked(ctx, sbxID, orgID)
 			return &agentpb.ResumeSandboxResult{
 				ContainerId:  ins.ID,
 				RestoredMode: "memory",
@@ -566,6 +607,7 @@ func (r *Runtime) ResumeSandbox(ctx context.Context, req *agentpb.ResumeSandbox,
 		r.pruneSandboxCheckpoints(sbxID, "")
 		wsRO := ins.Container.Config != nil && ins.Container.Config.Labels[LabelSandboxWorkspace] == string(core.SandboxWorkspaceReadOnly)
 		r.cacheSandboxInfo(sbxID, containerID, orgID, wsRO)
+		r.restoreSandboxStartupLocked(ctx, sbxID, orgID)
 		return &agentpb.ResumeSandboxResult{
 			ContainerId:  containerID,
 			RestoredMode: "memory",
@@ -1305,18 +1347,24 @@ func (r *Runtime) clearRemovedFence(sandboxID string) {
 
 // removeSandboxVolume unmounts any loopback quota filesystem, removes the named Docker/Podman
 // volume, and deletes its backing sparse ext4 image when a persistent sandbox is destroyed.
-func (r *Runtime) removeSandboxVolume(ctx context.Context, volumeName string) {
+func (r *Runtime) removeSandboxVolume(ctx context.Context, volumeName string) error {
 	if volumeName == "" || !sandboxVolumeNameRE.MatchString(volumeName) {
-		return
+		return nil
 	}
 	r.unmountSandboxVolume(ctx, volumeName, true)
-	if _, err := r.cli.VolumeRemove(ctx, volumeName, client.VolumeRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) && r.log != nil {
-		r.log.Warn("remove sandbox volume failed", "volume", volumeName, "err", err)
+	var errs []error
+	if _, err := r.cli.VolumeRemove(ctx, volumeName, client.VolumeRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		errs = append(errs, fmt.Errorf("remove sandbox volume: %w", err))
 	}
 	imgPath := filepath.Join(r.volumeBaseDir(), volumeName+".img")
-	if err := os.Remove(imgPath); err != nil && !errors.Is(err, os.ErrNotExist) && r.log != nil {
-		r.log.Warn("remove sandbox volume image failed", "volume", volumeName, "path", imgPath, "err", err)
+	if err := os.Remove(imgPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("remove sandbox volume image: %w", err))
 	}
+	err := errors.Join(errs...)
+	if err != nil && r.log != nil {
+		r.log.Warn("remove sandbox volume failed", "volume", volumeName, "err", err)
+	}
+	return err
 }
 
 // ensureSandboxVolume ensures the named Docker/Podman volume for a persistent sandbox exists

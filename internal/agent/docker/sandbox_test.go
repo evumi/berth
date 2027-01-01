@@ -1135,6 +1135,8 @@ func TestDestroySandboxOrgScoping(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/volumes"):
+			_, _ = w.Write([]byte(`{"Volumes":[]}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
 			_ = json.NewEncoder(w).Encode([]container.Summary{{
 				ID: "ctr_owned",
@@ -1710,6 +1712,8 @@ func TestSyncSandboxPoolDoesNotBlockSandboxOpsDuringPullOrCreate(t *testing.T) {
 
 	cli := newUnixDockerServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/volumes"):
+			_, _ = w.Write([]byte(`{"Volumes":[]}`))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/images/"):
 			mu.Lock()
 			isPulled := pulled
