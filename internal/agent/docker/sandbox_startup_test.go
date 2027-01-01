@@ -374,12 +374,11 @@ func TestStartupKilledThroughAPIStaysDown(t *testing.T) {
 	eventually(t, "killed", func() bool { return startupInfo(t, r, "get").GetProcess().GetStatus() == "killed" })
 	next := newStartupRuntime(t, e, dir)
 	next.RestoreSandboxStartup(context.Background(), stSandbox, stOrg)
+	// The agent first looks whether the process is really gone.
+	eventually(t, "killed after agent restart", func() bool { return startupInfo(t, next, "get").GetProcess().GetStatus() == "killed" })
 	time.Sleep(60 * time.Millisecond)
 	if n := len(e.programs()); n != 1 {
 		t.Fatalf("killed process was started again (%d)", n)
-	}
-	if got := startupInfo(t, next, "get").GetProcess().GetStatus(); got != "killed" {
-		t.Fatalf("status after agent restart = %s", got)
 	}
 }
 
