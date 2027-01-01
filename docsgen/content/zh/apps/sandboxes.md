@@ -77,7 +77,7 @@ berth sandbox terminal --sandbox sbx_01abc --shell bash
 | 运行某种语言的代码 | `python`、`node`、`bun`、`go`、`rust` |
 | 要一个普通的 Linux | `base`（Ubuntu）、`debian`、`alpine`（最小、启动最快）、`arch`、`void` |
 
-`bosun-claude-code` 每次启动机器时都会从 Anthropic 官方获取最新版 Claude Code，所以第一次启动需要联网。升级失败时继续使用已有版本。不想重启也能升级：在沙箱里运行 `install-claude-code`。
+Bosun 机器每次启动时，都会从官方获取最新版的 Bosun，以及最新版的 Codex 或 Claude Code。升级失败时继续使用已有版本。镜像里不带 Claude Code，所以 `bosun-claude-code` 第一次启动需要联网。不想重启也能升级：在沙箱里运行 `install-codex` 或 `install-claude-code`。
 
 都不合适，可以用任意镜像，比如 `--image ghcr.io/acme/tool:1.2`。镜像里要有 `/bin/sh` 和 `sleep`。
 

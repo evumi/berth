@@ -1,0 +1,3 @@
+#!/bin/sh
+# Installs the latest Codex without waiting for bosund to start.
+exec /usr/local/lib/berth/install-program codex

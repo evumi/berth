@@ -23,7 +23,8 @@ permissions:
 
 concurrency:
   group: sandbox-images-${{ github.ref }}
-  cancel-in-progress: true
+  # A scheduled run must not cancel the build of a push.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   code-interpreter:
@@ -107,12 +108,14 @@ jobs:
           # For example "bosun-0.1.19-codex-0.180.0".
           programs="$(sed -n 's/^\([A-Z]*\)_VERSION=/\1-/p' "$RUNNER_TEMP/build-args" | tr 'A-Z\n' 'a-z-' | sed 's/-$//')"
           echo "programs=$programs" >> "$GITHUB_OUTPUT"
+          echo "source=$(git rev-parse HEAD:images/sandbox-bosun)" >> "$GITHUB_OUTPUT"
 
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
           LICENSES: ${{ matrix.licenses }}
           PROGRAMS: ${{ steps.latest.outputs.programs }}
+          SOURCE: ${{ steps.latest.outputs.source }}
           SHA: ${{ github.sha }}
         run: |
           set -eu
@@ -127,6 +130,7 @@ jobs:
             --label "org.opencontainers.image.revision=${SHA}" \
             --label "org.opencontainers.image.licenses=${LICENSES}" \
             --label "berth.programs=${PROGRAMS}" \
+            --label "berth.source=${SOURCE}" \
             --tag "${IMAGE}:build" \
             images/sandbox-bosun
 
@@ -134,7 +138,9 @@ jobs:
       - name: Check
         env:
           AGENT: ${{ matrix.agent }}
-        run: images/sandbox-bosun/check.sh "${IMAGE}:build" "$AGENT"
+        run: |
+          docker pull --quiet "${IMAGE}:latest"
+          PUBLISHED="${IMAGE}:latest" images/sandbox-bosun/check.sh "${IMAGE}:build" "$AGENT"
 
       # Sandboxes keep the digest they were given, so published images are never deleted. Every one
       # has a tag of its own, which also keeps the previous one from becoming untagged.
@@ -145,6 +151,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT: ${{ github.event_name }}
           PROGRAMS: ${{ steps.latest.outputs.programs }}
+          SOURCE: ${{ steps.latest.outputs.source }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           RUN: ${{ github.run_id }}.${{ github.run_attempt }}
@@ -153,9 +160,8 @@ jobs:
           set -eu
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
           if [ "$EVENT" = schedule ]; then
-            docker pull --quiet "${IMAGE}:latest"
-            published="$(docker image inspect -f '{{index .Config.Labels "berth.programs"}}' "${IMAGE}:latest")"
-            if [ "$published" = "$PROGRAMS" ]; then
+            published="$(docker image inspect -f '{{index .Config.Labels "berth.programs"}} {{index .Config.Labels "berth.source"}}' "${IMAGE}:latest")"
+            if [ "$published" = "$PROGRAMS $SOURCE" ]; then
               echo "latest already has $PROGRAMS" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi

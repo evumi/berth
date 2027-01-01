@@ -1,7 +1,34 @@
 #!/bin/sh
-# Starts bosun. The daemon also installs the latest Claude Code, so that the first task need not
-# wait for it. In the background: bosund must come up even when the download cannot.
+# Starts the newest Bosun, from the image or the home volume. bosund first installs the latest
+# release; it is small, but a slow or missing network only delays the start by some seconds.
+install=/usr/local/lib/berth/install-program
+root="$HOME/.local/share/berth/bosun"
 if [ "${1:-}" = daemon ]; then
-  (setsid /usr/local/bin/install-claude-code > /dev/null &)
+  # The agent is large, so it is installed in the background: the first task need not wait for it.
+  for agent in claude codex; do
+    [ ! -x "/usr/local/bin/$agent" ] || (setsid "$install" "$agent" > /dev/null &)
+  done
+  bin="$(timeout 20 "$install" bosun)" || {
+    (setsid "$install" bosun > /dev/null &) # for the next start
+    bin="$("$install" bosun --if-missing)"
+  }
+  case "$bin" in
+    "$root"/*)
+      # A release that cannot stay up here must not take the machine down with it.
+      version="$(basename "$(dirname "$bin")")"
+      now="$(date +%s)"
+      starts="$(awk -v v="$version" -v since="$((now - 120))" '$1 == v && $2 > since' "$root/starts" 2> /dev/null)"
+      if [ "$(printf '%s\n' "$starts" | grep -c .)" -ge 5 ]; then
+        echo "Bosun $version stopped 5 times within 2 minutes; going back to the one before." >&2
+        bin="$("$install" bosun --reject "$version")"
+      else
+        printf '%s\n' "$starts" "$version $now" | grep . > "$root/starts"
+      fi
+      ;;
+  esac
+else
+  # A new machine logs in while bosund is still being upgraded: wait to use the same version.
+  [ "${1:-}" != login ] || [ ! -e "$root/lock" ] || flock -w 20 "$root/lock" true
+  bin="$("$install" bosun --if-missing)"
 fi
-exec /usr/local/lib/bosun/bosun "$@"
+exec "${bin:-/usr/local/lib/bosun/bosun}" "$@"

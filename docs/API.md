@@ -5609,14 +5609,17 @@ network access (bosund cannot use an HTTP proxy, so `allowlist` does not work). 
 512`. The default organization quotas fit four running machines (`max_sandbox_memory_mb` 8192) and five
 in all (`max_sandbox_storage_gb` 50). The images are published for `linux/amd64` and are placed on amd64 nodes only.
 
-The `bosun-claude-code` image does not contain Claude Code, which is not open source. Each time
-`bosun daemon` starts, the machine looks up the latest version in Anthropic's npm package
-(`registry.npmjs.org`), downloads it in the background if it does not have it, checks it against the
-checksum npm publishes and that it runs, and then switches to it. It is kept on the volume
-(`~/.local/share/berth/claude-code`) together with the version before it, which running sessions may
-still use. `claude` waits only for the very first download. When a version cannot be downloaded or
-checked, the installed one stays in use and the next start tries again. To upgrade a machine without
-restarting it, run `install-claude-code` in the sandbox.
+Each time `bosun daemon` starts, the machine looks up the latest releases of Bosun (GitHub) and of
+its agent, Codex or Claude Code (`registry.npmjs.org`). A newer one is downloaded, checked against
+the checksum its publisher lists and for whether it runs, and then used. Bosun is upgraded before
+bosund starts, which delays the start by at most about 20 seconds; the agent is upgraded in the
+background, and sessions started after that use it. Upgrades are kept on the volume
+(`~/.local/share/berth`) with the version before them, which running sessions may still use. When a
+release cannot be downloaded or checked, the newest copy on the volume or in the image stays in use.
+A Bosun release that stops 5 times within 2 minutes is replaced by the version before it until there
+is a newer one. To upgrade the agent without a restart, run `install-codex` or `install-claude-code`.
+
+Claude Code is not open source and not in its image, so `claude` waits for the very first download.
 
 Both images are rebuilt within a day of a Bosun or Codex release and published once they pass their
 checks. A sandbox created from one of these templates stores the digest the template's tag names at
@@ -5624,7 +5627,7 @@ that moment (`ghcr.io/evumi/berth-sandbox-bosun-codex@sha256:...`), so its `imag
 it is changed. To upgrade a stopped machine, `PATCH` it with `{"template": "bosun-codex"}` and start
 it; `image` in the response is the new reference. To go back, stop it and `PATCH` it with
 `{"image": "<the previous reference>"}`: published images are not deleted. The volume and the sandbox
-ID stay. If ghcr.io does not answer, `PATCH` succeeds and leaves `image` as it was, and a new sandbox
+ID stay, and so do the upgrades on the volume: an older image does not bring back an older Bosun or agent. If ghcr.io does not answer, `PATCH` succeeds and leaves `image` as it was, and a new sandbox
 stores the tag.
 
 In `bosun-codex` sandboxes that run under gVisor on Docker, unprivileged programs may create user

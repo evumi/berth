@@ -1,0 +1,157 @@
+#!/bin/sh
+# install-program claude|codex|bosun [--if-missing | --reject VERSION]
+#
+# Installs the latest release of a program from its publisher into the home volume and prints the
+# path of the newest copy, which may be the one in the image. The bosun wrapper runs this whenever
+# bosund starts, so machines upgrade without a new image.
+#   --if-missing  takes the newest copy there is and never waits for an upgrade
+#   --reject      removes VERSION and does not install it again
+set -eu
+# A caller that gave up has closed our output: finish the install anyway, and let the traps run.
+trap '' PIPE
+program="$1"
+mode="${2:-}"
+builtin=
+case "$program" in
+  # Claude Code is not open source and so not in the image: each user gets it from Anthropic.
+  claude) name="Claude Code" dir=claude-code exe=claude ;;
+  codex) name=Codex dir=codex exe=bin/codex builtin=/opt/codex/vendor/x86_64-unknown-linux-musl/bin/codex builtin_version=/opt/codex/VERSION ;;
+  bosun) name=Bosun dir=bosun exe=bosun builtin=/usr/local/lib/bosun/bosun builtin_version=/usr/local/lib/bosun/VERSION ;;
+  *) echo "unknown program $program" >&2; exit 2 ;;
+esac
+npm=https://registry.npmjs.org
+root="$HOME/.local/share/berth/$dir"
+current="$root/current" # link to the version in use
+
+say() { echo "$*" >&2 || true; }
+newest() { printf '%s\n' "$@" | sort -V | tail -n 1; }
+
+# installed succeeds when the volume has a version that can run. v0.5.26-rc.1 left no link to it.
+installed() {
+  [ ! -x "$current/$exe" ] || return 0
+  found=
+  for d in "$root"/[0-9]*/; do
+    [ ! -x "$d/$exe" ] || found="$(newest "$found" "$(basename "$d")")"
+  done
+  [ -n "$found" ] || return 1
+  ln -sfn "$found" "$current"
+}
+# best prints the newest copy, here or in the image.
+best() {
+  if installed; then
+    have="$(readlink "$current")"
+    if [ -z "$builtin" ] || [ "$(newest "$have" "$(cat "$builtin_version")")" = "$have" ]; then
+      readlink -f "$current/$exe"
+      return 0
+    fi
+  fi
+  [ -n "$builtin" ] && echo "$builtin"
+}
+# give_up REASON: an upgrade that fails is no reason to stop using what is there.
+give_up() {
+  if path="$(best)"; then
+    say "$1 Keeping the $name that is installed."
+    echo "$path"
+    exit 0
+  fi
+  say "$1 The next use tries again."
+  exit 1
+}
+
+mkdir -p "$root" || { [ -n "$builtin" ] && echo "$builtin" && exit 0; exit 1; }
+exec 9> "$root/lock"
+if [ "$mode" = --if-missing ] && best; then
+  # What a killed install left. Whoever holds the lock may be using it, so do not wait for it.
+  set -- "$root"/tmp.*
+  if [ -e "$1" ] && flock -n 9; then rm -rf "$root"/tmp.*; fi
+  exit 0
+fi
+flock 9
+if [ "$mode" = --if-missing ] && best; then exit 0; fi # installed while we waited
+if [ "$mode" = --reject ]; then
+  echo "$3" > "$root/rejected"
+  rm -rf "${root:?}/$3"
+  best
+  exit 0
+fi
+
+rm -rf "$root"/tmp.*
+tmp="$(mktemp -d "$root/tmp.XXXXXX")" || give_up "No room for a new $name."
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# Downloads run without the lock: one that outlives this script must not hold up the next. One that
+# stalls is given up, since a first use waits for it.
+get() { curl -fsSL --retry 5 --retry-connrefused --connect-timeout 15 --speed-limit 1024 --speed-time 60 "$@" 9>&-; }
+fetch() { get -o "$2" "$1"; }
+field() { grep -o "\"$1\":\"[^\"]*\"" "$tmp/meta" | head -n 1 | cut -d '"' -f 4; }
+lookup_failed() { give_up "The latest $name version could not be looked up. Check the network."; }
+
+# The version becomes a path. Pre-releases are never the latest; refuse anything that looks like one.
+case "$program" in
+  bosun)
+    url="$(get -I -o /dev/null -w '%{url_effective}' https://github.com/bosun-hq/bosun/releases/latest)" || lookup_failed
+    version="${url##*/v}"
+    ;;
+  claude) fetch "$npm/@anthropic-ai/claude-code-linux-x64/latest" "$tmp/meta" || lookup_failed; version="$(field version)" ;;
+  codex) fetch "$npm/@openai/codex/latest" "$tmp/meta" || lookup_failed; version="$(field version)" ;;
+esac
+printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || give_up "No usable $name version was published."
+
+if [ -n "$builtin" ] && [ "$(newest "$version" "$(cat "$builtin_version")")" != "$version" ]; then best; exit 0; fi
+if [ -n "$builtin" ] && [ "$version" = "$(cat "$builtin_version")" ]; then best; exit 0; fi
+if [ "$version" = "$(cat "$root/rejected" 2> /dev/null || true)" ]; then give_up "$name $version kept stopping on this machine."; fi
+
+installed || true # links the version of v0.5.26-rc.1, which a session may be starting right now
+previous="$(readlink "$current" || true)"
+if [ ! -x "$root/$version/$exe" ]; then
+  say "Downloading $name $version..."
+  case "$program" in
+    bosun)
+      release="https://github.com/bosun-hq/bosun/releases/download/v$version"
+      fetch "$release/SHA256SUMS" "$tmp/meta" || lookup_failed
+      want="$(awk -v f="bosun-$version-linux-x64.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$tmp/meta")"
+      url="$release/bosun-$version-linux-x64.tar.gz" sum=sha256sum
+      ;;
+    claude) url="$npm/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-$version.tgz" sum=sha512sum ;;
+    codex)
+      fetch "$npm/@openai/codex/$version-linux-x64" "$tmp/meta" || lookup_failed
+      url="$npm/@openai/codex/-/codex-$version-linux-x64.tgz" sum=sha512sum
+      ;;
+  esac
+  if [ "$sum" = sha512sum ]; then
+    integrity="$(field integrity)"
+    case "$integrity" in sha512-?*) ;; *) give_up "npm returned no checksum for $name $version." ;; esac
+    want="$(printf %s "${integrity#sha512-}" | base64 -d 2> /dev/null | od -An -v -tx1 | tr -d ' \n')"
+  fi
+  fetch "$url" "$tmp/package" || give_up "$name $version could not be downloaded. Check the network."
+  printf '%s  %s\n' "$want" "$tmp/package" | "$sum" -c --status - 2> /dev/null ||
+    give_up "The download of $name $version does not match its checksum and was discarded."
+  mkdir "$tmp/new"
+  case "$program" in
+    bosun) set -- bosun ;;
+    claude) set -- --strip-components=1 package/claude package/LICENSE.md ;;
+    # Codex finds its helpers relative to its own binary. voice is speech input.
+    codex) set -- --strip-components=3 --exclude='*/codex-resources/voice' package/vendor/x86_64-unknown-linux-musl ;;
+  esac
+  tar -xzf "$tmp/package" --no-same-owner -C "$tmp/new" "$@" || give_up "$name $version could not be unpacked."
+  rm "$tmp/package"
+  chmod 0755 "$tmp/new/$exe"
+  # Nobody watches this upgrade, so a version that does not run here must not replace one that does.
+  case " $(timeout 60 "$tmp/new/$exe" --version 2> /dev/null 9>&- || true) " in
+    *" $version "*) ;;
+    *) give_up "$name $version does not run on this machine." ;;
+  esac
+  rm -rf "${root:?}/$version"
+  mv "$tmp/new" "$root/$version"
+fi
+if [ "$previous" != "$version" ]; then
+  ln -s "$version" "$tmp/current"
+  mv -T "$tmp/current" "$current"
+  # A session started before the switch may still run the previous version.
+  for d in "$root"/[0-9]*/; do
+    case "$(basename "$d")" in "$version" | "$previous") ;; *) rm -rf "$d" ;; esac
+  done
+fi
+rm -rf "$tmp"
+best

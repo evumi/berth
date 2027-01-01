@@ -18,15 +18,19 @@ run() {
 }
 run bosun --version
 # A machine joins an account with a ticket on standard input. The option is hidden from --help;
-# an unusable ticket gets past the argument parser only where it exists.
-ticket="$(docker run --rm "$image" bosun login --ticket --name check --relay wss://127.0.0.1:1 < /dev/null 2>&1 || true)"
-case "$ticket" in
-  *"Invalid pairing code or invitation"*) ;;
-  *) case "$(run bosun --version)" in
-    "bosun 0.1.18" | "bosun 0.1.19") echo "warning: this Bosun release has no login --ticket yet" >&2 ;;
-    *) echo "bosun login --ticket does not work: $ticket" >&2; exit 1 ;;
-  esac ;;
-esac
+# an unusable ticket gets past the argument parser only where it exists. Once a published image
+# (PUBLISHED) has the option, no later one may lose it.
+has_ticket() {
+  docker run --rm --network none "$1" bosun login --ticket --name check --relay wss://127.0.0.1:1 < /dev/null 2>&1 |
+    grep -q "Invalid pairing code or invitation"
+}
+if ! has_ticket "$image"; then
+  echo "::warning::this Bosun release cannot join an account with login --ticket" >&2
+  if [ -n "${PUBLISHED:-}" ] && has_ticket "$PUBLISHED"; then
+    echo "the published image can" >&2
+    exit 1
+  fi
+fi
 run "$agent" --version
 run sh -eu -c '
   other="$1"
@@ -60,6 +64,9 @@ else
     [ -z "$(find "$HOME/.local/share/berth/claude-code" -mindepth 1 ! -name lock)" ]
   '
 fi
+
+docker run --rm -i --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /home/user:uid=1000,gid=1000,exec "$image" sh -eu < "$(dirname "$0")/check-programs.sh"
 
 # No identity, account or credential may ship in the image.
 leftovers="$(docker run --rm --user 0 "$image" find /home /root \

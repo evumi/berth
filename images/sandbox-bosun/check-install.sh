@@ -102,6 +102,12 @@ rm "$root/current"
 OFFLINE=1 claude --version > /dev/null || fail "an existing version was not taken over"
 installed "takeover" "$V"
 
+# Their first upgrade keeps the version that a session may have just started.
+have 0.0.1
+rm "$root/current"
+install-claude-code > /dev/null 2>&1 || fail "upgrade without a link failed"
+installed "upgrade without a link" "$V" 0.0.1
+
 # A version that cannot be had or trusted leaves the installed one in use.
 sed 's/"integrity":"sha512-...../"integrity":"sha512-AAAAA/' "$SRC/latest.json" > "$SRC/tampered.json"
 sed "s/\"version\":\"$V\"/\"version\":\"9.9.9\"/" "$SRC/latest.json" > "$SRC/mislabelled.json"
