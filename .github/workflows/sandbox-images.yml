@@ -82,7 +82,7 @@ jobs:
         include:
           - target: claude-code
             agent: claude
-            licenses: "AGPL-3.0-only AND LicenseRef-Claude-Code"
+            licenses: "AGPL-3.0-only" # Claude Code is not in the image
           - target: codex
             agent: codex
             licenses: "AGPL-3.0-only AND Apache-2.0"
@@ -115,12 +115,8 @@ jobs:
           SHA: ${{ github.sha }}
         run: images/sandbox-bosun/check.sh "${IMAGE}:sha-${SHA:0:12}" "$AGENT"
 
-      # Claude Code is not open source. Its image is pushed only after the repository variable
-      # BOSUN_CLAUDE_CODE_PUBLISH is set to "true", which records that redistribution was approved.
       - name: Push (main and tags)
-        if: >-
-          github.event_name != 'pull_request' && github.repository == 'evumi/berth' &&
-          (matrix.target != 'claude-code' || vars.BOSUN_CLAUDE_CODE_PUBLISH == 'true')
+        if: github.event_name != 'pull_request' && github.repository == 'evumi/berth'
         env:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}

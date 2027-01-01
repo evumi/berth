@@ -5609,6 +5609,13 @@ network access (bosund cannot use an HTTP proxy, so `allowlist` does not work). 
 512`. The default organization quotas fit four running machines (`max_sandbox_memory_mb` 8192) and five
 in all (`max_sandbox_storage_gb` 50). The images are published for `linux/amd64` and are placed on amd64 nodes only.
 
+The `bosun-claude-code` image does not contain Claude Code, which is not open source. Each machine
+downloads the version the image names from Anthropic's npm package (`registry.npmjs.org`) when
+`bosun daemon` first starts, checks it against the checksum in the image and keeps it on the volume
+(`~/.local/share/berth/claude-code`). Later starts do not download again; a new image with another
+version does. Until the download is done `claude` waits for it, and after a failed one the next use
+tries again.
+
 In `bosun-codex` sandboxes that run under gVisor on Docker, unprivileged programs may create user
 namespaces, so that Codex can confine its own commands with bubblewrap. No capability is added, and
 the setting is ignored under any other runtime.

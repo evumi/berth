@@ -14,7 +14,7 @@ esac
 # A tmpfs over /home/user stands in for the sandbox volume: nothing may depend on files there.
 run() {
   docker run --rm --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --tmpfs /home/user:uid=1000,gid=1000 --tmpfs /tmp "$image" "$@"
+    --tmpfs /home/user:uid=1000,gid=1000,exec --tmpfs /tmp "$image" "$@"
 }
 run bosun --version
 run "$agent" --version
@@ -30,7 +30,25 @@ run sh -eu -c '
 if [ "$agent" = codex ]; then
   run sh -eu -c 'command -v bwrap >/dev/null; grep -q "check_for_update_on_startup = false" /etc/codex/config.toml'
 else
-  run sh -eu -c '[ "$DISABLE_AUTOUPDATER" = 1 ]'
+  # Claude Code may not ship in the image; the daemon downloads it, and a second use must not.
+  found="$(docker run --rm --user 0 "$image" find / -xdev -type f -iname '*claude*' -size +64k -print)"
+  [ -z "$found" ] || { echo "Claude Code is in the image: $found" >&2; exit 1; }
+  run sh -eu -c '
+    [ "$DISABLE_AUTOUPDATER" = 1 ]
+    . /usr/local/share/claude-code/release
+    (bosun daemon >/dev/null 2>&1 &)
+    bin="$HOME/.local/share/berth/claude-code/$VERSION/claude"
+    i=0; until [ -x "$bin" ]; do i=$((i+1)); [ "$i" -lt 180 ] || { echo "the daemon did not download Claude Code"; exit 1; }; sleep 1; done
+    out="$(https_proxy=http://127.0.0.1:9 claude --version 2>&1)"
+    case "$out" in "$VERSION "*) ;; *) echo "unexpected: $out"; exit 1 ;; esac
+    [ -s "$(dirname "$bin")/LICENSE.md" ]
+  '
+  # Without a network it fails with a message and leaves nothing half installed.
+  docker run --rm --network none --tmpfs /home/user:uid=1000,gid=1000,exec "$image" sh -eu -c '
+    if claude --version 2>/tmp/err; then exit 1; fi
+    grep -q "could not be downloaded" /tmp/err
+    [ -z "$(find "$HOME/.local/share/berth/claude-code" -mindepth 1 ! -name lock)" ]
+  '
 fi
 
 # No identity, account or credential may ship in the image.

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Starts bosun. The daemon also begins the Claude Code download, so that the first task need not
+# wait for it. In the background: bosund must come up even when the download cannot.
+if [ "${1:-}" = daemon ]; then
+  (setsid /usr/local/bin/install-claude-code > /dev/null &)
+fi
+exec /usr/local/lib/bosun/bosun "$@"

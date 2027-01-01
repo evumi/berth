@@ -77,6 +77,8 @@ berth sandbox terminal --sandbox sbx_01abc --shell bash
 | 运行某种语言的代码 | `python`、`node`、`bun`、`go`、`rust` |
 | 要一个普通的 Linux | `base`（Ubuntu）、`debian`、`alpine`（最小、启动最快）、`arch`、`void` |
 
+`bosun-claude-code` 在机器首次启动时从 Anthropic 官方下载 Claude Code，所以第一次启动需要联网。下载后保存在机器的持久卷里，之后不用再下载。
+
 都不合适，可以用任意镜像，比如 `--image ghcr.io/acme/tool:1.2`。镜像里要有 `/bin/sh` 和 `sleep`。
 
 ### 保存成自己的模板

@@ -1,4 +1,4 @@
-# Bosun machine images for Berth sandboxes: bosund with exactly one agent CLI.
+# Bosun machine images for Berth sandboxes: bosund for exactly one agent CLI.
 #
 #   docker buildx build --platform linux/amd64 --target claude-code images/sandbox-bosun
 #   docker buildx build --platform linux/amd64 --target codex       images/sandbox-bosun
@@ -30,16 +30,6 @@ RUN curl -fsSL --retry 3 -o bosun.tar.gz "https://github.com/bosun-hq/bosun/rele
     && curl -fsSL --retry 3 -o /out/usr/local/share/licenses/bosun/LICENSE "https://raw.githubusercontent.com/bosun-hq/bosun/v${BOSUN_VERSION}/LICENSE" \
     && echo "Source: https://github.com/bosun-hq/bosun/tree/v${BOSUN_VERSION}" > /out/usr/local/share/licenses/bosun/SOURCE
 
-FROM fetch AS fetch-claude-code
-ARG CLAUDE_CODE_VERSION=2.1.358
-ARG CLAUDE_CODE_INTEGRITY=sha512-hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA==
-RUN curl -fsSL --retry 3 -o claude.tgz "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${CLAUDE_CODE_VERSION}.tgz" \
-    && verify-npm claude.tgz "${CLAUDE_CODE_INTEGRITY}" \
-    && tar -xzf claude.tgz --no-same-owner \
-    && mkdir -p /out/usr/local/bin /out/usr/local/share/licenses/claude-code \
-    && install -m 0755 package/claude /out/usr/local/bin/claude \
-    && install -m 0644 package/LICENSE.md /out/usr/local/share/licenses/claude-code/LICENSE.md
-
 FROM fetch AS fetch-codex
 ARG CODEX_VERSION=0.180.0
 ARG CODEX_INTEGRITY=sha512-J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==
@@ -64,15 +54,22 @@ RUN apt-get update \
     && userdel -r ubuntu \
     && groupadd -g 1000 user \
     && useradd -m -u 1000 -g 1000 -s /bin/bash user
-COPY --from=fetch-bosun /out/ /
 ENV HOME=/home/user \
     LANG=C.UTF-8
 WORKDIR /home/user
 CMD ["/bin/bash"]
 
+# Claude Code is proprietary, so the image only knows its version and checksum: the machine
+# downloads it from Anthropic into the sandbox volume when bosund first starts.
 FROM base AS claude-code
-COPY --from=fetch-claude-code /out/ /
-# The image is replaced as a whole; an updater would install into the user's volume.
+ARG CLAUDE_CODE_VERSION=2.1.358
+ARG CLAUDE_CODE_INTEGRITY=sha512-hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA==
+COPY --from=fetch-bosun /out/usr/local/bin/bosun /usr/local/lib/bosun/bosun
+COPY --from=fetch-bosun /out/usr/local/share/ /usr/local/share/
+COPY --chmod=0755 claude-code/ /usr/local/bin/
+RUN mkdir -p /usr/local/share/claude-code \
+    && printf 'VERSION=%s\nINTEGRITY=%s\n' "$CLAUDE_CODE_VERSION" "$CLAUDE_CODE_INTEGRITY" > /usr/local/share/claude-code/release
+# The image is replaced as a whole; an updater would install a second copy into the user's volume.
 ENV DISABLE_AUTOUPDATER=1 \
     DISABLE_UPDATES=1
 USER 1000:1000
@@ -80,5 +77,6 @@ USER 1000:1000
 FROM base AS codex
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /var/log/apt /var/log/dpkg.log
+COPY --from=fetch-bosun /out/ /
 COPY --from=fetch-codex /out/ /
 USER 1000:1000

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts Claude Code, downloading it first if the home volume does not have this version yet.
+bin="$(/usr/local/bin/install-claude-code)" || exit 1
+exec "$bin" "$@"

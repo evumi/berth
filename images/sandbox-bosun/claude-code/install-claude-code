@@ -1,0 +1,36 @@
+#!/bin/sh
+# Downloads the Claude Code version this image was built for from Anthropic's npm package into the
+# home volume, and prints the path of the program. The image does not contain Claude Code: it is
+# not open source, so each user gets it from Anthropic.
+set -eu
+. /usr/local/share/claude-code/release # VERSION, INTEGRITY
+root="$HOME/.local/share/berth/claude-code"
+bin="$root/$VERSION/claude"
+if [ ! -x "$bin" ]; then
+  mkdir -p "$root"
+  # The daemon's download and the first use of claude meet here; the second one waits.
+  exec 9> "$root/lock"
+  flock 9
+  if [ ! -x "$bin" ]; then
+    rm -rf "$root"/tmp.*
+    tmp="$(mktemp -d "$root/tmp.XXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    echo "Downloading Claude Code $VERSION from Anthropic's npm package..." >&2
+    curl -fsSL --retry 5 --retry-connrefused --connect-timeout 15 -o "$tmp/claude.tgz" \
+      "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-$VERSION.tgz" ||
+      { echo "Claude Code could not be downloaded. Check the network; the next use tries again." >&2; exit 1; }
+    want="$(printf %s "${INTEGRITY#sha512-}" | base64 -d | od -An -v -tx1 | tr -d ' \n')"
+    printf '%s  %s\n' "$want" "$tmp/claude.tgz" | sha512sum -c --status - ||
+      { echo "The Claude Code download does not match its checksum and was discarded." >&2; exit 1; }
+    mkdir "$tmp/new"
+    tar -xzf "$tmp/claude.tgz" --no-same-owner --strip-components=1 -C "$tmp/new" package/claude package/LICENSE.md
+    chmod 0755 "$tmp/new/claude"
+    # Versions of earlier images. Nothing runs them: an image changes only while the sandbox is stopped.
+    for old in "$root"/*/; do
+      case "$old" in "$tmp/") ;; *) rm -rf "$old" ;; esac
+    done
+    mv "$tmp/new" "$root/$VERSION"
+  fi
+fi
+echo "$bin"
