@@ -118,7 +118,9 @@ exit 0`
 
 // Sandbox errors mapped to structured codes by the agent dispatcher.
 var (
-	ErrSandboxNotFound       = errors.New("sandbox container not found or not running")
+	ErrSandboxNotFound = errors.New("sandbox container not found or not running")
+	// ErrSandboxVolumeLeft is returned once the container is gone, so its network state must be released.
+	ErrSandboxVolumeLeft     = errors.New("the sandbox was removed but its volume was not")
 	ErrSandboxIsolated       = errors.New("isolated sandbox has no network interface")
 	ErrSandboxUtilityMissing = errors.New("image lacks required shell/file utilities")
 )
@@ -1194,7 +1196,10 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 	removedIDs = append(removedIDs, warmOwnedIDs...)
 	r.forgetSandboxState(sandboxID, removedIDs...)
 	// The panel repeats the removal until no volume is left behind.
-	return errors.Join(volErrs...)
+	if err := errors.Join(volErrs...); err != nil {
+		return fmt.Errorf("%w: %w", ErrSandboxVolumeLeft, err)
+	}
+	return nil
 }
 
 // DestroyExpiredSandbox removes a sandbox container whose hard deadline has elapsed.

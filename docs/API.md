@@ -5556,7 +5556,8 @@ Direct worker data plane (P2d): when a base domain is configured and a worker no
 
 Only an explicit `DELETE`, a `kill` of a sandbox that is not stopped, or the chosen
 `idle_action: "kill"` destroys the volume of a persistent sandbox. If the node is offline at that
-moment, it deletes the volume when it reconnects. `kill` on a stopped sandbox changes nothing; use
+moment, it deletes the volume when it reconnects. A removal the node refuses is repeated
+every 10 minutes. `kill` on a stopped sandbox changes nothing; use
 `DELETE`. Deleting a project does not delete its sandboxes: delete them first. When an idle stop or pause fails
 or the node is offline, the sandbox keeps its volume, its secrets and its status, and the panel
 tries again after 30 s, doubling up to 10 minutes. A container that is still running when its

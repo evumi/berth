@@ -30,6 +30,7 @@ type startupEngine struct {
 	gone       bool
 	removeFail bool
 	ignoreTerm bool
+	missKills  int // signals that find no process, as right after a launch
 	execs      map[string]*startupProc
 	order      []string
 	events     []string // "term", "kill", "remove"
@@ -110,6 +111,10 @@ func (e *startupEngine) script(cmd []string) int {
 	case sandboxSignalProcScript:
 		if cmd[4] == "KILL" {
 			e.events = append(e.events, "kill")
+			if e.missKills > 0 {
+				e.missKills--
+				return 0
+			}
 			for _, p := range alive(cmd[5]) {
 				e.endLocked(p, 137)
 			}
@@ -375,6 +380,52 @@ func TestStartupKilledThroughAPIStaysDown(t *testing.T) {
 	}
 	if got := startupInfo(t, next, "get").GetProcess().GetStatus(); got != "killed" {
 		t.Fatalf("status after agent restart = %s", got)
+	}
+}
+
+func TestStartupKillIsRepeatedUntilTheProcessIsGone(t *testing.T) {
+	e := &startupEngine{execs: map[string]*startupProc{}, missKills: 3}
+	r := newStartupRuntime(t, e, t.TempDir())
+	beginStartup(t, r, startupSpec(core.SandboxRestartAlways))
+	p := e.running(t, 1)
+	startupInfo(t, r, "kill")
+	eventually(t, "killed", func() bool { return startupInfo(t, r, "get").GetProcess().GetStatus() == "killed" })
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p.running {
+		t.Fatal("reported as killed while it still runs")
+	}
+}
+
+// The image is found again only through the engine's volume, so that must outlive it.
+func TestVolumeIsKeptUntilItsImageIsRemoved(t *testing.T) {
+	var removed int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/volumes/berth-sbx-1") {
+			removed++
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+	}))
+	defer srv.Close()
+	cli, err := client.New(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersion("1.51"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runtime{cli: cli, engine: engine.Config{Kind: engine.Docker}, log: slog.New(slog.DiscardHandler), sbxVolumeDir: t.TempDir()}
+	img := r.volumeBaseDir() + "/berth-sbx-1.img"
+	if err := os.MkdirAll(img+"/busy", 0o700); err != nil { // a directory with content cannot be removed
+		t.Fatal(err)
+	}
+	if err := r.removeSandboxVolume(context.Background(), "berth-sbx-1"); err == nil || removed != 0 {
+		t.Fatalf("err = %v, engine volume removals = %d; want an error and 0", err, removed)
+	}
+	if err := os.Remove(img + "/busy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.removeSandboxVolume(context.Background(), "berth-sbx-1"); err != nil || removed != 1 {
+		t.Fatalf("retry: err = %v, removals = %d", err, removed)
 	}
 }
 

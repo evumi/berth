@@ -219,13 +219,13 @@ func addSandboxCrossTenantCases(t *testing.T, db *DB, a, b *graph, cases map[str
 		}
 	}
 	cases["ReleaseSandboxVolume"] = func(t *testing.T) {
-		notFound(t, sb.ReleaseSandboxVolume(ctx, sbxA.ID))
+		notFound(t, sb.ReleaseSandboxVolume(ctx, sbxA.ID, core.SandboxStopped, "", time.Now(), time.Now()))
 	}
 	cases["FinishSandboxRemoval"] = func(t *testing.T) {
 		own := *sbxA
 		own.ID, own.Name, own.NodeID = "", "alpha-removed", removalNode(t, db)
 		must(t, sa.CreateSandbox(ctx, &own))
-		must(t, sa.ReleaseSandboxVolume(ctx, own.ID))
+		must(t, sa.ReleaseSandboxVolume(ctx, own.ID, core.SandboxStopped, "", time.Now(), time.Now()))
 		must(t, sb.FinishSandboxRemoval(ctx, own.ID))
 		refs, err := db.System().SandboxRemovalsByNode(ctx, own.NodeID)
 		must(t, err)
@@ -240,7 +240,7 @@ func addSandboxCrossTenantCases(t *testing.T, db *DB, a, b *graph, cases map[str
 		own.StorageMode, own.VolumeName, own.Status = core.SandboxStorageVolume, "berth-sbx-alpha", core.SandboxStopped
 		must(t, sa.CreateSandbox(ctx, &own))
 		notFound(t, sb.UpdateSandboxImage(ctx, own.ID, "", "evil:1", ""))
-		notFound(t, sb.ReleaseSandboxVolume(ctx, own.ID))
+		notFound(t, sb.ReleaseSandboxVolume(ctx, own.ID, core.SandboxStopped, "", time.Now(), time.Now()))
 		got, err := sa.Sandbox(ctx, own.ID)
 		must(t, err)
 		if got.Image != sbxA.Image || got.VolumeName != "berth-sbx-alpha" {
@@ -1147,7 +1147,21 @@ func TestSandboxStartupAndImageUpdate(t *testing.T) {
 		t.Fatalf("after image update: %+v", got)
 	}
 	must(t, os.ClearSandboxSecrets(ctx, sbx.ID))
-	must(t, os.ReleaseSandboxVolume(ctx, sbx.ID))
+	must(t, os.UpdateSandboxState(ctx, sbx.ID, core.SandboxRunning, "", "", time.Time{}))
+	must(t, os.ReleaseSandboxVolume(ctx, sbx.ID, core.SandboxExpired, "expired", now, now.Add(time.Minute)))
+	if got, err := os.Sandbox(ctx, sbx.ID); err != nil || got.Status != core.SandboxExpired || got.Error != "expired" || !got.StoppedAt.Equal(now) || len(got.StartupEnvCiphertext) != 0 {
+		t.Fatalf("released sandbox = %+v, %v; want it expired without secrets", got, err)
+	}
+	for _, c := range []struct {
+		at   time.Duration
+		want int
+	}{{0, 0}, {time.Minute, 1}, {2 * time.Minute, 0}, {time.Hour, 1}} {
+		due, err := db.System().ClaimSandboxRemovals(ctx, now.Add(c.at), now.Add(c.at+10*time.Minute), 5)
+		must(t, err)
+		if len(due) != c.want || (c.want == 1 && (due[0].ID != sbx.ID || due[0].NodeID != sbx.NodeID || due[0].OrgID != sbx.OrgID)) {
+			t.Fatalf("removals due after %s = %+v, want %d", c.at, due, c.want)
+		}
+	}
 	got, err = os.Sandbox(ctx, sbx.ID)
 	must(t, err)
 	refs, err := db.System().SandboxRemovalsByNode(ctx, sbx.NodeID)

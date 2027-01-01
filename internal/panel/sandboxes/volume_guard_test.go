@@ -9,6 +9,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/agentsrv"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // volumeFixture creates a persistent volume sandbox with secrets, as Bosun does.
@@ -305,5 +306,140 @@ func TestUnknownSandboxKeepsVolume(t *testing.T) {
 	f.hello(sbx.ID, "running")
 	if d, kept := f.agents.volumeCommands(sbx.ID); d != 0 || kept != 1 {
 		t.Fatalf("destroys = %d, stops keeping the volume = %d; want 0 and 1", d, kept)
+	}
+}
+
+// A client that hangs up while the node is slow must not leave a sandbox that looks usable but is
+// destroyed by the recorded removal later.
+func TestRemovalOutlivesItsRequest(t *testing.T) {
+	for name, remove := range map[string]func(context.Context, *testFixture, string) error{
+		"kill": func(ctx context.Context, f *testFixture, id string) error {
+			_, err := f.mgr.Kill(ctx, "org_a", id, "user killed")
+			return err
+		},
+		"delete": func(ctx context.Context, f *testFixture, id string) error { return f.mgr.Delete(ctx, "org_a", id) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, sbx := volumeFixture(t, core.SandboxIdleStop)
+			f.mgr.store = ctxStore{f.st}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f.agents.fail(func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+				if got := f.st.sandboxes[sbx.ID].Status; got != core.SandboxStopped {
+					t.Errorf("status while the node removes the sandbox = %s, want stopped", got)
+				}
+				cancel()
+				return nil, context.DeadlineExceeded
+			})
+			if err := remove(ctx, f, sbx.ID); err != nil {
+				t.Fatal(err)
+			}
+			got := f.st.sandboxes[sbx.ID]
+			if name == "delete" && got != nil || name == "kill" && (got.Status != core.SandboxStopped || len(got.EnvCiphertext) != 0) {
+				t.Fatalf("sandbox after %s = %+v", name, got)
+			}
+			if len(f.st.removals) != 1 {
+				t.Fatalf("recorded removals = %d, want 1", len(f.st.removals))
+			}
+		})
+	}
+}
+
+// ctxStore fails writes of a cancelled request, as a database does.
+type ctxStore struct{ *memStore }
+
+func (s ctxStore) Org(id string) store.OrgStore { return ctxOrgStore{s.memStore.Org(id)} }
+
+type ctxOrgStore struct{ store.OrgStore }
+
+func (s ctxOrgStore) UpdateSandboxState(ctx context.Context, id string, st core.SandboxStatus, ctr, msg string, at time.Time) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.OrgStore.UpdateSandboxState(ctx, id, st, ctr, msg, at)
+}
+
+func (s ctxOrgStore) ClearSandboxSecrets(ctx context.Context, id string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.OrgStore.ClearSandboxSecrets(ctx, id)
+}
+
+func (s ctxOrgStore) DeleteSandbox(ctx context.Context, id string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.OrgStore.DeleteSandbox(ctx, id)
+}
+
+// The node stays connected, so no Hello comes to repeat the removal.
+func TestFailedRemovalIsRetriedWithoutReconnect(t *testing.T) {
+	f, sbx := volumeFixture(t, core.SandboxIdleStop)
+	ctx := context.Background()
+	busy := func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		return &agentpb.CommandResult{Error: "volume is in use"}, nil
+	}
+	f.agents.fail(busy)
+	if err := f.mgr.Delete(ctx, "org_a", sbx.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range []struct {
+		wait time.Duration
+		fail bool
+		want int
+	}{{time.Minute, true, 0}, {removalRetry, true, 1}, {time.Minute, false, 0}, {removalRetry, false, 1}, {removalRetry, false, 0}} {
+		f.agents.reset()
+		if step.fail {
+			f.agents.fail(busy)
+		}
+		f.now = f.now.Add(step.wait)
+		f.mgr.RetryRemovals(ctx)
+		if d, _ := f.agents.volumeCommands(sbx.ID); d != step.want {
+			t.Fatalf("step %d: destroys = %d, want %d", i, d, step.want)
+		}
+	}
+}
+
+// A start that finishes while Hello works through its lists must not be marked stopped from them.
+func TestHelloDoesNotStopWhatChangedMeanwhile(t *testing.T) {
+	f, sbx := volumeFixture(t, core.SandboxIdleStop)
+	ref := core.SandboxRef{ID: sbx.ID, OrgID: "org_a", NodeID: "node_1", ContainerID: sbx.ContainerID, StorageMode: core.SandboxStorageVolume}
+	for name, change := range map[string]func(*core.SandboxRef){
+		"started":   func(r *core.SandboxRef) { r.Status = core.SandboxStarting },
+		"restarted": func(r *core.SandboxRef) { r.Status, r.ContainerID = core.SandboxRunning, "ctr_old" },
+	} {
+		old := ref
+		change(&old)
+		f.mgr.stopReconciledSandbox(context.Background(), old, func() { t.Errorf("%s: container was cleaned up", name) }, "missing", f.now)
+		if got := f.st.sandboxes[sbx.ID].Status; got != core.SandboxRunning {
+			t.Fatalf("%s: status = %s, want running", name, got)
+		}
+	}
+}
+
+// A panel that shuts down while the node stops an expired sandbox leaves nothing for a later sweep.
+func TestExpiryOutlivesShutdown(t *testing.T) {
+	f := newFixture(t)
+	sbx, err := f.mgr.Create(context.Background(), "org_a", "usr_1", CreateInput{
+		Template: "debian", StorageMode: core.SandboxStorageVolume, LifecycleMode: core.SandboxLifecycleEphemeral,
+		IdleAction: core.SandboxIdleKill, Env: map[string]string{"API_KEY": "secret-value"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mgr.store = ctxStore{f.st}
+	ctx, cancel := context.WithCancel(context.Background())
+	f.agents.fail(func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		if got := f.st.sandboxes[sbx.ID]; got.Status != core.SandboxExpired || len(got.EnvCiphertext) != 0 {
+			t.Errorf("while the node removes it: status %s, %d secret bytes", got.Status, len(got.EnvCiphertext))
+		}
+		cancel()
+		return nil, context.Canceled
+	})
+	f.now = f.st.sandboxes[sbx.ID].ExpiresAt.Add(time.Second)
+	f.mgr.ReapOnce(ctx)
+	if got := f.st.sandboxes[sbx.ID]; got.Status != core.SandboxExpired || len(f.st.removals) != 1 {
+		t.Fatalf("after shutdown: %+v, removals %d", got, len(f.st.removals))
 	}
 }

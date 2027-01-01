@@ -1192,6 +1192,27 @@ func TestSandboxLifecycleOrderingOrgIsolationAndIPReuse(t *testing.T) {
 	}
 	rt.destroyErr = nil
 
+	// 2b. Once the container is gone its address can be reused, so a leftover volume must not keep
+	// the network state; the error still reaches the panel, which repeats the removal.
+	rt.ips["sbx_left"] = []netip.Addr{netip.MustParseAddr("172.30.0.43")}
+	if _, err := mgr.Create(ctx, &agentpb.CreateSandbox{
+		SandboxId: "sbx_left", OrgId: "org_owner", Image: "alpine:3.21", NetworkMode: "allowlist",
+		EgressAllowlist: []string{"pypi.org"}, HardDeadlineUnix: time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.destroyErr = fmt.Errorf("%w: volume is in use", docker.ErrSandboxVolumeLeft)
+	if err := mgr.Destroy(ctx, &agentpb.DestroySandbox{SandboxId: "sbx_left", OrgId: "org_owner"}); !errors.Is(err, docker.ErrSandboxVolumeLeft) {
+		t.Fatalf("Destroy with a leftover volume = %v", err)
+	}
+	fw.mu.Lock()
+	_, stillBlocked = fw.blockedIPs["sbx_left"]
+	fw.mu.Unlock()
+	if stillBlocked {
+		t.Fatal("blocked IP kept although the container is gone")
+	}
+	rt.destroyErr = nil
+
 	// 3. Successful Destroy removes container FIRST, then clears blocked IP and unregisters proxy.
 	orderMu.Lock()
 	order = nil

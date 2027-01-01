@@ -3,6 +3,7 @@ package sandboxes
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -12,6 +13,9 @@ import (
 const (
 	idleRetryBase = 30 * time.Second
 	idleRetryMax  = 10 * time.Minute
+
+	removalRetry = 10 * time.Minute
+	removalBatch = 50
 )
 
 // volumeRetained reports whether sbx still owns a workspace volume that only an explicit kill or
@@ -36,10 +40,11 @@ func keepOnIdleFailure(sbx *core.Sandbox) bool {
 	return sbx.LifecycleMode == core.SandboxLifecyclePersistent && volumeRetained(sbx)
 }
 
-// releaseVolume records that the container of sbx, and its workspace volume if any, may be destroyed. It runs before the
-// destroy command so the decision survives an offline node or a panel restart.
-func (m *Manager) releaseVolume(ctx context.Context, os store.OrgStore, sbx *core.Sandbox) error {
-	if err := os.ReleaseSandboxVolume(ctx, sbx.ID); err != nil {
+// releaseVolume gives sbx its final status and records that its container, and its workspace volume if any,
+// may be destroyed. It runs before the destroy command so the decision survives an offline node or
+// a panel restart, and nobody keeps working in a sandbox whose removal is pending.
+func (m *Manager) releaseVolume(ctx context.Context, os store.OrgStore, sbx *core.Sandbox, final core.SandboxStatus, reason string) error {
+	if err := os.ReleaseSandboxVolume(ctx, sbx.ID, final, reason, m.now(), m.now().Add(removalRetry)); err != nil {
 		return err
 	}
 	sbx.VolumeName = ""
@@ -71,28 +76,44 @@ func (m *Manager) clearIdleRetry(sandboxID string) {
 	m.idleRetryMu.Unlock()
 }
 
-// replayRemovals repeats the kills and deletes the node has not confirmed, mostly because it was
-// offline. A stopped sandbox has no container for Hello to report, only a volume.
-func (m *Manager) replayRemovals(ctx context.Context, nodeID string) map[string]bool {
-	refs, err := m.store.System().SandboxRemovalsByNode(ctx, nodeID)
+// RetryRemovals repeats due kills and deletes that a node has not confirmed although it may have
+// stayed connected, for example because the volume was still in use.
+func (m *Manager) RetryRemovals(ctx context.Context) {
+	now := m.now()
+	refs, err := m.store.System().ClaimSandboxRemovals(ctx, now, now.Add(removalRetry), removalBatch)
 	if err != nil {
-		m.log.Warn("reconcile sandboxes: load removals", "node", nodeID, "err", err)
-		return nil
+		m.log.Warn("reaper: load sandbox removals", "err", err)
+		return
 	}
-	replayed := make(map[string]bool, len(refs))
+	m.replayRemovals(refs)
+}
+
+// replayRemovals sends recorded removals again. The agent treats a repeat as done, and a sandbox
+// with a recorded removal never starts again, so a repeat can only reach what was given up.
+func (m *Manager) replayRemovals(refs []core.SandboxRef) {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, reaperConcurrency)
 	for _, ref := range refs {
-		replayed[ref.ID] = true
-		unlock := m.lockSandbox(ref.ID)
-		m.bestEffortDestroy(nodeID, ref.OrgID, ref.ID)
-		unlock()
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			// A reconnect during a slow replay must not queue the same removal again.
+			if _, busy := m.removing.LoadOrStore(ref.ID, true); busy {
+				return
+			}
+			defer m.removing.Delete(ref.ID)
+			unlock := m.lockSandbox(ref.ID)
+			defer unlock()
+			m.bestEffortDestroy(ref.NodeID, ref.OrgID, ref.ID)
+		})
 	}
-	return replayed
+	wg.Wait()
 }
 
 // reconcileUnlistedSandbox removes a container the node reports but the panel does not list as
 // active or paused. The workspace volume goes with it only when the sandbox was killed or never
 // owned one. A missing record proves nothing (the panel database may be an older backup), so that
-// container is stopped and its volume kept; explicit deletes are replayed by replayRemovals.
+// container is stopped and its volume kept; explicit deletes are repeated from their own records.
 func (m *Manager) reconcileUnlistedSandbox(ctx context.Context, nodeID, orgID, sandboxID string) {
 	unlock := m.lockSandbox(sandboxID)
 	defer unlock()

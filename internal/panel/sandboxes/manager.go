@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -266,6 +267,9 @@ type Manager struct {
 	pendingMu   sync.Mutex
 	pending     map[string]*pendingTransition
 	pendingWake chan struct{}
+
+	removing         sync.Map // IDs of sandboxes whose recorded removal is being sent
+	retryingRemovals atomic.Bool
 
 	idleRetryMu sync.Mutex
 	idleRetry   map[string]int // consecutive failed idle stops or pauses
@@ -1687,10 +1691,12 @@ func (m *Manager) killLocked(ctx context.Context, orgID, sandboxID, reason strin
 	if !sbx.IsActive() && sbx.Status != core.SandboxStopping && sbx.Status != core.SandboxPaused && sbx.Status != core.SandboxPausing {
 		return m.sanitizeSandbox(sbx), nil
 	}
+	// Waiting for the node can outlast the client; what follows the release must still be done.
+	ctx = context.WithoutCancel(ctx)
 	m.settleBeforeTransition(ctx, sbx)
 	m.forgetMeteringState(sbx.ID)
 	m.clearIdleRetry(sbx.ID)
-	if err := m.releaseVolume(ctx, os, sbx); err != nil {
+	if err := m.releaseVolume(ctx, os, sbx, core.SandboxStopped, strings.TrimSpace(reason)); err != nil {
 		return nil, fmt.Errorf("release sandbox volume: %w", err)
 	}
 	if sbx.NodeID != "" {
@@ -1739,6 +1745,7 @@ func (m *Manager) Delete(ctx context.Context, orgID, sandboxID string) error {
 	if err != nil {
 		return err
 	}
+	ctx = context.WithoutCancel(ctx) // as in killLocked: a half-done delete must not keep the record
 	if sbx.IsActive() || sbx.Status == core.SandboxStopping || sbx.IsRetainedStorage() || sbx.VolumeName != "" {
 		if sbx.IsActive() || sbx.Status == core.SandboxStopping || sbx.Status == core.SandboxPaused || sbx.Status == core.SandboxPausing {
 			if _, err := m.killLocked(ctx, orgID, sandboxID, "deleted"); err != nil {
@@ -1748,7 +1755,7 @@ func (m *Manager) Delete(ctx context.Context, orgID, sandboxID string) error {
 			// Stopped persistent volume sandbox: settle retained storage and destroy volume/checkpoints on worker.
 			m.settleBeforeTransition(ctx, sbx)
 			m.forgetMeteringState(sbx.ID)
-			if err := m.releaseVolume(ctx, os, sbx); err != nil {
+			if err := m.releaseVolume(ctx, os, sbx, core.SandboxStopped, "deleted"); err != nil {
 				return fmt.Errorf("release sandbox volume: %w", err)
 			}
 			if sbx.NodeID != "" {
@@ -1765,8 +1772,7 @@ func (m *Manager) Delete(ctx context.Context, orgID, sandboxID string) error {
 	if m.revocations != nil {
 		m.revocations.ForgetSandbox(sandboxID)
 	}
-	// The volume is gone by now, so a client that hangs up must not keep the record.
-	if err := os.DeleteSandbox(context.WithoutCancel(ctx), sandboxID); err != nil {
+	if err := os.DeleteSandbox(ctx, sandboxID); err != nil {
 		return err
 	}
 	m.recordAudit(ctx, orgID, actorFromContext(ctx), "sandbox.delete", audit.Target("sandbox", sandboxID), map[string]any{
@@ -2141,7 +2147,7 @@ func (m *Manager) touchActivity(ctx context.Context, orgID string, sbx *core.San
 }
 
 // bestEffortDestroy removes the container and volume on the node. A removal recorded by
-// releaseVolume is forgotten only once the node confirms it; until then every Hello repeats it.
+// releaseVolume is forgotten only once the node confirms it; until then every Hello and the reaper repeat it.
 func (m *Manager) bestEffortDestroy(nodeID, orgID, sandboxID string) {
 	if m.agents == nil || nodeID == "" {
 		return

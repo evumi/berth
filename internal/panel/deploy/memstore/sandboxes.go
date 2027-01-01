@@ -279,18 +279,23 @@ func (o *orgStore) ClearSandboxSecrets(ctx context.Context, id string) error {
 	return nil
 }
 
-func (o *orgStore) ReleaseSandboxVolume(ctx context.Context, id string) error {
+func (o *orgStore) ReleaseSandboxVolume(ctx context.Context, id string, final core.SandboxStatus, reason string, at, _ time.Time) error {
 	defer o.lock()()
 	sb, ok := o.s.sandboxes[id]
 	if !ok || sb.OrgID != o.org {
 		return notFound("sandbox", id)
 	}
-	sb.VolumeName = ""
+	sb.VolumeName, sb.Status, sb.Error, sb.StoppedAt = "", final, reason, at
+	sb.EnvCiphertext, sb.EnvNonce, sb.EgressSecretsCiphertext, sb.EgressSecretsNonce = nil, nil, nil, nil
+	sb.StartupEnvCiphertext, sb.StartupEnvNonce = nil, nil
 	return nil
 }
 
 // The deploy tests never reconnect a node with a removal pending, so none is recorded.
 func (o *orgStore) FinishSandboxRemoval(context.Context, string) error { return nil }
+func (y *system) ClaimSandboxRemovals(context.Context, time.Time, time.Time, int) ([]core.SandboxRef, error) {
+	return nil, nil
+}
 func (y *system) SandboxRemovalsByNode(context.Context, string) ([]core.SandboxRef, error) {
 	return nil, nil
 }

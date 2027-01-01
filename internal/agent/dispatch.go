@@ -314,10 +314,12 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			// MySQL clone takes as long as the copy; the runner serializes per container.
 			sem = nil
 		case *agentpb.PanelMessage_SandboxFileOp, *agentpb.PanelMessage_SandboxSnapshotOp, *agentpb.PanelMessage_SandboxPoolSync, *agentpb.PanelMessage_SandboxUsage,
-			*agentpb.PanelMessage_StopSandbox, *agentpb.PanelMessage_DestroySandbox, *agentpb.PanelMessage_PauseSandbox, *agentpb.PanelMessage_ResumeSandbox, *agentpb.PanelMessage_RevertSandbox, *agentpb.PanelMessage_ForkSandbox,
+			*agentpb.PanelMessage_StartSandbox, *agentpb.PanelMessage_StopSandbox, *agentpb.PanelMessage_DestroySandbox, *agentpb.PanelMessage_PauseSandbox, *agentpb.PanelMessage_ResumeSandbox, *agentpb.PanelMessage_RevertSandbox, *agentpb.PanelMessage_ForkSandbox,
 			*agentpb.PanelMessage_SyncSandboxAuth, *agentpb.PanelMessage_SandboxProcessOp, *agentpb.PanelMessage_SandboxCodeOp:
 			// Sandbox file/usage/checkpoint/auth/process/code ops use their own bounded semaphores
 			// and must not hold deploy command slots. A stop waits up to 20 s for its process.
+			// Start, stop and destroy take the sandbox lock instead. None of them may wait for a
+			// slot alone: a queued start would run after the destroy that was sent to undo it.
 			sem = nil
 		}
 		abortCanceled := func() {

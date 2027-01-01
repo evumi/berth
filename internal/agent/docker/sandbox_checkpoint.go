@@ -255,7 +255,6 @@ func (r *Runtime) StartSandbox(ctx context.Context, req *agentpb.StartSandbox, p
 	if err := r.stopLeftoverSandbox(ctx, spec.GetSandboxId(), spec.GetOrgId()); err != nil {
 		return nil, err
 	}
-	r.clearRemovedFence(spec.GetSandboxId())
 	r.clearSandboxPaused(spec.GetSandboxId())
 	r.clearSandboxDeadlineOverride(spec.GetSandboxId())
 	r.clearPersistedSandboxSecrets(spec.GetSandboxId())
@@ -273,6 +272,8 @@ func (r *Runtime) stopLeftoverSandbox(ctx context.Context, sandboxID, orgID stri
 	}
 	unlock := r.locks.lock("sbx:" + sandboxID)
 	defer unlock()
+	// Under the lock: a destroy that comes after this must still stop the create that follows.
+	r.clearRemovedFence(sandboxID)
 	if _, found, err := r.findSandboxContainer(ctx, sandboxID, orgID); err != nil || !found {
 		return err
 	}
@@ -1352,15 +1353,16 @@ func (r *Runtime) removeSandboxVolume(ctx context.Context, volumeName string) er
 		return nil
 	}
 	r.unmountSandboxVolume(ctx, volumeName, true)
-	var errs []error
-	if _, err := r.cli.VolumeRemove(ctx, volumeName, client.VolumeRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-		errs = append(errs, fmt.Errorf("remove sandbox volume: %w", err))
-	}
+	// The image goes first: a retry finds it only through the engine's volume.
 	imgPath := filepath.Join(r.volumeBaseDir(), volumeName+".img")
-	if err := os.Remove(imgPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("remove sandbox volume image: %w", err))
+	err := os.Remove(imgPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		err = fmt.Errorf("remove sandbox volume image: %w", err)
+	} else if _, err = r.cli.VolumeRemove(ctx, volumeName, client.VolumeRemoveOptions{Force: true}); cerrdefs.IsNotFound(err) {
+		err = nil
+	} else if err != nil {
+		err = fmt.Errorf("remove sandbox volume: %w", err)
 	}
-	err := errors.Join(errs...)
 	if err != nil && r.log != nil {
 		r.log.Warn("remove sandbox volume failed", "volume", volumeName, "err", err)
 	}

@@ -465,9 +465,18 @@ func (s *sandboxStartup) isKilled() bool {
 // kill stops the process for good: it stays down until the sandbox starts again.
 func (s *sandboxStartup) kill(ctx context.Context) error {
 	s.mu.Lock()
-	if s.st.Finished || s.st.Killed {
+	if s.st.Finished {
 		s.mu.Unlock()
 		return nil
+	}
+	if s.st.Killed {
+		s.mu.Unlock()
+		select {
+		case <-s.done:
+			return nil
+		default: // the first signal missed it
+			return s.proc.signal(ctx, "KILL")
+		}
 	}
 	s.st.Killed = true
 	err := s.saveLocked()
@@ -482,10 +491,39 @@ func (s *sandboxStartup) kill(ctx context.Context) error {
 	return s.proc.signal(ctx, "KILL")
 }
 
+// enforceKill repeats the signal until the process is gone: the first one can fail, or arrive
+// before a process that was just launched is visible.
+func (s *sandboxStartup) enforceKill(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-s.done:
+		return
+	case <-s.killed:
+	}
+	tick := time.NewTicker(s.timings.adoptedPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.done:
+			return
+		case <-tick.C:
+			s.signalTree(ctx, "KILL")
+		}
+	}
+}
+
 func (s *sandboxStartup) run(ctx context.Context) {
 	defer close(s.done)
 	st := s.state()
+	go s.enforceKill(ctx)
 	if st.Killed {
+		for ctx.Err() == nil && s.alive(ctx) {
+			s.signalTree(ctx, "KILL")
+			s.sleep(ctx, s.timings.adoptedPoll)
+		}
 		s.update("killed", time.Time{}, func(*startupState) {})
 		return
 	}

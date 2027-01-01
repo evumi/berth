@@ -34,6 +34,7 @@ type memStore struct {
 	projects              map[string]*core.Project
 	settings              map[string][]byte
 	removals              map[string]core.SandboxRef
+	removalAt             map[string]time.Time
 	sandboxes             map[string]*core.Sandbox
 	snapshots             map[string]*core.SandboxSnapshot
 	templates             map[string]*core.CustomSandboxTemplate
@@ -134,6 +135,19 @@ func (s *memSysStore) ActiveSandboxesByNode(_ context.Context, nodeID string) ([
 	for _, x := range s.m.sandboxes {
 		if x.IsActive() && x.NodeID == nodeID {
 			out = append(out, core.SandboxRef{ID: x.ID, OrgID: x.OrgID, NodeID: x.NodeID, ContainerID: x.ContainerID, Status: x.Status, StorageMode: x.StorageMode, CreatedAt: x.CreatedAt})
+		}
+	}
+	return out, nil
+}
+
+func (s *memSysStore) ClaimSandboxRemovals(_ context.Context, now, next time.Time, _ int) ([]core.SandboxRef, error) {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	var out []core.SandboxRef
+	for id, r := range s.m.removals {
+		if !s.m.removalAt[id].After(now) {
+			s.m.removalAt[id] = next
+			out = append(out, r)
 		}
 	}
 	return out, nil
@@ -496,17 +510,19 @@ func (o *memOrgStore) ClearSandboxSecrets(_ context.Context, id string) error {
 	return nil
 }
 
-func (o *memOrgStore) ReleaseSandboxVolume(_ context.Context, id string) error {
+func (o *memOrgStore) ReleaseSandboxVolume(_ context.Context, id string, final core.SandboxStatus, reason string, at, retryAt time.Time) error {
 	o.m.mu.Lock()
 	defer o.m.mu.Unlock()
 	s, ok := o.m.sandboxes[id]
 	if !ok || s.OrgID != o.orgID {
 		return core.ErrNotFound
 	}
-	s.VolumeName = ""
+	s.VolumeName, s.Status, s.Error, s.StoppedAt = "", final, reason, at
+	s.EnvCiphertext, s.EnvNonce, s.StartupEnvCiphertext, s.StartupEnvNonce = nil, nil, nil, nil
 	if o.m.removals == nil {
-		o.m.removals = map[string]core.SandboxRef{}
+		o.m.removals, o.m.removalAt = map[string]core.SandboxRef{}, map[string]time.Time{}
 	}
+	o.m.removalAt[id] = retryAt
 	o.m.removals[id] = core.SandboxRef{ID: id, OrgID: o.orgID, NodeID: s.NodeID}
 	return nil
 }

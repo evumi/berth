@@ -4,6 +4,8 @@ CREATE TABLE sandbox_removals (
     sandbox_id TEXT PRIMARY KEY,
     org_id     TEXT NOT NULL,
     node_id    TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    created_at BIGINT NOT NULL
+    created_at BIGINT NOT NULL,
+    next_at    BIGINT NOT NULL
 );
 CREATE INDEX idx_sandbox_removals_node ON sandbox_removals(node_id);
+CREATE INDEX idx_sandbox_removals_next ON sandbox_removals(next_at);

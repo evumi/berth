@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -536,16 +537,20 @@ func (s *orgStore) ClearSandboxSecrets(ctx context.Context, id string) error {
 	return affected(res, err, "sandbox")
 }
 
-func (s *orgStore) ReleaseSandboxVolume(ctx context.Context, id string) error {
+func (s *orgStore) ReleaseSandboxVolume(ctx context.Context, id string, final core.SandboxStatus, reason string, at, retryAt time.Time) error {
 	return s.tx(ctx, func(t *orgStore) error {
-		res, err := t.d.q.ExecContext(ctx, `UPDATE sandboxes SET volume_name = '' WHERE org_id = ? AND id = ?`, t.org, id)
+		res, err := t.d.q.ExecContext(ctx, `UPDATE sandboxes SET volume_name = '', status = ?, error = ?, stopped_at = ?
+			WHERE org_id = ? AND id = ?`, string(final), reason, ts(at), t.org, id)
 		if err := affected(res, err, "sandbox"); err != nil {
 			return err
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO sandbox_removals (sandbox_id, org_id, node_id, created_at)
-			SELECT id, org_id, node_id, CAST(? AS BIGINT) FROM sandboxes
+		if err := t.ClearSandboxSecrets(ctx, id); err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO sandbox_removals (sandbox_id, org_id, node_id, created_at, next_at)
+			SELECT id, org_id, node_id, CAST(? AS BIGINT), CAST(? AS BIGINT) FROM sandboxes
 			WHERE org_id = ? AND id = ? AND node_id IN (SELECT id FROM nodes)
-			ON CONFLICT (sandbox_id) DO NOTHING`, ts(time.Now()), t.org, id)
+			ON CONFLICT (sandbox_id) DO NOTHING`, ts(at), ts(retryAt), t.org, id)
 		return err
 	})
 }
@@ -1219,6 +1224,20 @@ func (s *systemStore) SandboxRemovalsByNode(ctx context.Context, nodeID string) 
 	if err != nil {
 		return nil, err
 	}
+	return scanRemovals(rows)
+}
+
+func (s *systemStore) ClaimSandboxRemovals(ctx context.Context, now, next time.Time, limit int) ([]core.SandboxRef, error) {
+	rows, err := s.d.q.QueryContext(ctx, `UPDATE sandbox_removals SET next_at = ?
+		WHERE sandbox_id IN (SELECT sandbox_id FROM sandbox_removals WHERE next_at <= ? ORDER BY next_at, sandbox_id LIMIT ?)
+		RETURNING sandbox_id, org_id, node_id`, ts(next), ts(now), limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRemovals(rows)
+}
+
+func scanRemovals(rows *sql.Rows) ([]core.SandboxRef, error) {
 	defer rows.Close()
 	var out []core.SandboxRef
 	for rows.Next() {

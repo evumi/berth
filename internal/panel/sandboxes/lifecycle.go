@@ -32,6 +32,13 @@ func (m *Manager) RunReaper(ctx context.Context) {
 			return
 		case <-tick.C:
 			m.ReapOnce(ctx)
+			// A node that does not answer must not hold up the next sweep.
+			if m.retryingRemovals.CompareAndSwap(false, true) {
+				go func() {
+					defer m.retryingRemovals.Store(false)
+					m.RetryRemovals(ctx)
+				}()
+			}
 		case <-m.pendingWake:
 			m.reconcilePendingTransitions(ctx)
 		}
@@ -169,9 +176,11 @@ func (m *Manager) reapOne(ctx context.Context, ref core.SandboxRef, now time.Tim
 			}
 		}
 	}
+	// Waiting for the node can outlast the panel's own shutdown grace, and no later sweep finishes it.
+	ctx = context.WithoutCancel(ctx)
 	m.settleBeforeTransition(ctx, sbx)
 	m.forgetMeteringState(ref.ID)
-	if err := m.releaseVolume(ctx, os, sbx); err != nil {
+	if err := m.releaseVolume(ctx, os, sbx, core.SandboxExpired, "expired"); err != nil {
 		m.log.Warn("reaper: release sandbox volume", "sandbox", ref.ID, "err", err)
 		return false
 	}
@@ -212,7 +221,17 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 	for _, ref := range pausedRefs {
 		pausedByID[ref.ID] = ref
 	}
-	replayed := m.replayRemovals(ctx, node.ID)
+	removals, err := m.store.System().SandboxRemovalsByNode(ctx, node.ID)
+	if err != nil {
+		// Unconfirmed removals stay recorded; the loop below only ever keeps their volumes.
+		m.log.Warn("reconcile sandboxes: load removals", "node", node.ID, "err", err)
+	}
+	// Last, because a removal can wait for a process to exit while the lists above grow stale.
+	defer m.replayRemovals(removals)
+	removing := make(map[string]bool, len(removals))
+	for _, ref := range removals {
+		removing[ref.ID] = true
+	}
 	reportedByID := make(map[string]*agentpb.RunningSandbox, len(hello.GetSandboxesRunning()))
 	refreshNeeded := false
 	now := m.now()
@@ -220,7 +239,7 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 	for _, rs := range hello.GetSandboxesRunning() {
 		sbxID := rs.GetSandboxId()
 		reportedByID[sbxID] = rs
-		if replayed[sbxID] {
+		if removing[sbxID] {
 			continue
 		}
 		if m.isCreating(sbxID) {
@@ -266,12 +285,14 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 			}
 			// Sandboxes never auto-restart after container exit or node reboot.
 			// Preserve persistent named volumes instead of destroying them.
-			if ref.StorageMode == core.SandboxStorageVolume {
-				m.bestEffortStop(node.ID, ref.OrgID, ref.ID, true)
-			} else {
-				m.bestEffortDestroy(node.ID, ref.OrgID, ref.ID)
+			cleanup := func() {
+				if ref.StorageMode == core.SandboxStorageVolume {
+					m.bestEffortStop(node.ID, ref.OrgID, ref.ID, true)
+				} else {
+					m.bestEffortDestroy(node.ID, ref.OrgID, ref.ID)
+				}
 			}
-			if m.stopReconciledSandbox(ctx, ref, "sandbox container exited on node", now) {
+			if m.stopReconciledSandbox(ctx, ref, cleanup, "sandbox container exited on node", now) {
 				refreshNeeded = true
 			}
 			continue
@@ -318,7 +339,7 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 			if ref.Status == core.SandboxStarting {
 				reason = "sandbox start did not complete before node reconnect"
 			}
-			if m.stopReconciledSandbox(ctx, ref, reason, now) {
+			if m.stopReconciledSandbox(ctx, ref, nil, reason, now) {
 				refreshNeeded = true
 			}
 		case core.SandboxResuming:
@@ -467,9 +488,20 @@ func (m *Manager) bestEffortStop(nodeID, orgID, sandboxID string, keepVolume boo
 	}
 }
 
-func (m *Manager) stopReconciledSandbox(ctx context.Context, ref core.SandboxRef, reason string, now time.Time) bool {
+// stopReconciledSandbox runs cleanup and marks the sandbox stopped, unless it was started or
+// changed in another way after ref was listed.
+func (m *Manager) stopReconciledSandbox(ctx context.Context, ref core.SandboxRef, cleanup func(), reason string, now time.Time) bool {
 	unlock := m.lockSandbox(ref.ID)
 	defer unlock()
+	if m.isCreating(ref.ID) {
+		return false
+	}
+	if cur, err := m.store.Org(ref.OrgID).Sandbox(ctx, ref.ID); err == nil && (cur.Status != ref.Status || cur.ContainerID != ref.ContainerID) {
+		return false
+	}
+	if cleanup != nil {
+		cleanup()
+	}
 	return m.stopReconciledSandboxLocked(ctx, ref, reason, now)
 }
 

@@ -678,7 +678,8 @@ func (m *sandboxManager) Destroy(ctx context.Context, req *agentpb.DestroySandbo
 	}
 	// H4: verify org ownership AND force-remove container FIRST before touching execs,
 	// previews, proxy, firewall blocked IPs, or deadlines!
-	if err := m.rt.DestroySandbox(ctx, sbxID, orgID); err != nil {
+	err := m.rt.DestroySandbox(ctx, sbxID, orgID)
+	if err != nil && !errors.Is(err, docker.ErrSandboxVolumeLeft) {
 		return err
 	}
 	m.cancelSandboxExecs(sbxID)
@@ -688,7 +689,7 @@ func (m *sandboxManager) Destroy(ctx context.Context, req *agentpb.DestroySandbo
 		_ = m.fw.ClearSandboxBlockedFwdIP(ctx, sbxID)
 	}
 	m.untrackDeadline(sbxID)
-	return nil
+	return err
 }
 
 func (m *sandboxManager) StartExec(sessCtx context.Context, streamID string, req *agentpb.SandboxExecStart) {
