@@ -80,6 +80,7 @@ before="$(date +%s)"
 starts 98.4.0
 [ "$(($(date +%s) - before))" -lt 35 ] || fail "a hanging lookup held up bosund"
 unset SLOW
+sleep 2 # until the background install runs under its own name
 pkill -KILL -f install-program || true # a shell handles TERM only once its curl has ended
 bosun_is 98.4.0
 
