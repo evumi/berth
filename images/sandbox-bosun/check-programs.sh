@@ -72,6 +72,29 @@ bosun_is 98.2.0
 bosun_release 98.4.0
 starts 98.4.0
 
+# Giving one up does not wait for a lookup that hangs, nor does the start.
+bosun_release 98.5.0 1
+for i in 1 2 3 4 5; do starts 98.5.0; done
+export SLOW=60
+before="$(date +%s)"
+starts 98.4.0
+[ "$(($(date +%s) - before))" -lt 35 ] || fail "a hanging lookup held up bosund"
+unset SLOW
+pkill -f install-program || true
+bosun_is 98.4.0
+
+# An empty file, as after a crash of the host, is installed again.
+bosun_release 98.6.0
+starts 98.6.0
+: > "$share/bosun/98.6.0/bosun"
+starts 98.6.0
+
+# A volume that became read-only keeps its newest copy in use.
+chmod a-w "$share/bosun" "$share/bosun/lock"
+starts 98.6.0
+bosun_is 98.6.0
+chmod u+w "$share/bosun" "$share/bosun/lock"
+
 # An image with a newer Bosun than the volume wins; so does one on a volume that cannot be written.
 rm -rf "$share/bosun"
 mkdir -p "$share/bosun/0.0.1"

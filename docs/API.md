@@ -5616,7 +5616,7 @@ bosund starts, which delays the start by at most about 20 seconds; the agent is 
 background, and sessions started after that use it. Upgrades are kept on the volume
 (`~/.local/share/berth`) with the version before them, which running sessions may still use. When a
 release cannot be downloaded or checked, the newest copy on the volume or in the image stays in use.
-A Bosun release that stops 5 times within 2 minutes is replaced by the version before it until there
+A Bosun release that stops 5 times within 10 minutes is replaced by the version before it until there
 is a newer one. To upgrade the agent without a restart, run `install-codex` or `install-claude-code`.
 
 Claude Code is not open source and not in its image, so `claude` waits for the very first download.

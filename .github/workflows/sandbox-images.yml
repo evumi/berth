@@ -22,8 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: sandbox-images-${{ github.ref }}
-  # A scheduled run must not cancel the build of a push.
+  # A scheduled run must neither cancel the build of a push nor take its place in the queue.
+  group: sandbox-images-${{ github.ref }}-${{ github.event_name == 'schedule' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

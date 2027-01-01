@@ -24,14 +24,16 @@ root="$HOME/.local/share/berth/$dir"
 current="$root/current" # link to the version in use
 
 say() { echo "$*" >&2 || true; }
+# A crash of the host can leave an empty file behind.
+runs() { [ -x "$1/$exe" ] && [ -s "$1/$exe" ]; }
 newest() { printf '%s\n' "$@" | sort -V | tail -n 1; }
 
 # installed succeeds when the volume has a version that can run. v0.5.26-rc.1 left no link to it.
 installed() {
-  [ ! -x "$current/$exe" ] || return 0
+  ! runs "$current" || return 0
   found=
   for d in "$root"/[0-9]*/; do
-    [ ! -x "$d/$exe" ] || found="$(newest "$found" "$(basename "$d")")"
+    ! runs "$d" || found="$(newest "$found" "$(basename "$d")")"
   done
   [ -n "$found" ] || return 1
   ln -sfn "$found" "$current"
@@ -58,7 +60,11 @@ give_up() {
   exit 1
 }
 
-mkdir -p "$root" || { [ -n "$builtin" ] && echo "$builtin" && exit 0; exit 1; }
+# A volume that cannot be written still has, or the image has, something to run.
+if ! { mkdir -p "$root" && (: >> "$root/lock"); } 2> /dev/null; then
+  best || { say "$root cannot be written."; exit 1; }
+  exit 0
+fi
 exec 9> "$root/lock"
 if [ "$mode" = --if-missing ] && best; then
   # What a killed install left. Whoever holds the lock may be using it, so do not wait for it.
@@ -69,8 +75,8 @@ fi
 flock 9
 if [ "$mode" = --if-missing ] && best; then exit 0; fi # installed while we waited
 if [ "$mode" = --reject ]; then
-  echo "$3" > "$root/rejected"
   rm -rf "${root:?}/$3"
+  echo "$3" >> "$root/rejected" || true
   best
   exit 0
 fi
@@ -100,11 +106,11 @@ printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || give_up "No usa
 
 if [ -n "$builtin" ] && [ "$(newest "$version" "$(cat "$builtin_version")")" != "$version" ]; then best; exit 0; fi
 if [ -n "$builtin" ] && [ "$version" = "$(cat "$builtin_version")" ]; then best; exit 0; fi
-if [ "$version" = "$(cat "$root/rejected" 2> /dev/null || true)" ]; then give_up "$name $version kept stopping on this machine."; fi
+if grep -Fqx "$version" "$root/rejected" 2> /dev/null; then give_up "$name $version kept stopping on this machine."; fi
 
 installed || true # links the version of v0.5.26-rc.1, which a session may be starting right now
 previous="$(readlink "$current" || true)"
-if [ ! -x "$root/$version/$exe" ]; then
+if ! runs "$root/$version"; then
   say "Downloading $name $version..."
   case "$program" in
     bosun)
@@ -138,10 +144,13 @@ if [ ! -x "$root/$version/$exe" ]; then
   rm "$tmp/package"
   chmod 0755 "$tmp/new/$exe"
   # Nobody watches this upgrade, so a version that does not run here must not replace one that does.
-  case " $(timeout 60 "$tmp/new/$exe" --version 2> /dev/null 9>&- || true) " in
+  limit=60
+  [ "$program" != bosun ] || limit=10 # bosund is waiting
+  case " $(timeout -k 2 "$limit" "$tmp/new/$exe" --version 2> /dev/null 9>&- || true) " in
     *" $version "*) ;;
     *) give_up "$name $version does not run on this machine." ;;
   esac
+  sync "$tmp/new/$exe" || true
   rm -rf "${root:?}/$version"
   mv "$tmp/new" "$root/$version"
 fi
