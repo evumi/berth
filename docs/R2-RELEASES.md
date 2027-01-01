@@ -57,6 +57,13 @@ metadata, not download URLs. They can be edited or backfilled by rerunning the m
 immutable versioned manifests and signed binaries retain their original bytes. Panels
 read notes from R2 without contacting GitHub. Older panels ignore these optional fields.
 
+R2 keeps the newest 3 versions, pre-releases included, and whatever `latest.json` and
+`next.json` point to. After each release the workflow deletes older version directories with
+`scripts/ci/prune-r2.py`; a version without a published GitHub Release is never deleted, and
+GitHub Releases keep every version. A panel whose own version is gone from R2 can still
+upgrade, but until then it cannot download agents or the WAF, JavaScript and OpenTelemetry
+plugins for that version. Mirroring that tag brings it back until the next release.
+
 Older releases may omit the entire six-platform CLI set; a partial CLI set or missing panel/agent/installer files is rejected.
 
 Before releasing the first R2-enabled panel, mirror at least the current stable release
