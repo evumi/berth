@@ -34,7 +34,8 @@ type imageSelection struct {
 }
 
 // selectImage resolves a built-in template, a custom template or an image reference.
-func (m *Manager) selectImage(ctx context.Context, os store.OrgStore, tplKey, tplID, image, regCredID string) (imageSelection, error) {
+// current is the image the sandbox has, empty for a new one.
+func (m *Manager) selectImage(ctx context.Context, os store.OrgStore, tplKey, tplID, image, regCredID, current string) (imageSelection, error) {
 	sources := 0
 	for _, s := range []string{tplKey, tplID, image} {
 		if s != "" {
@@ -66,7 +67,7 @@ func (m *Manager) selectImage(ctx context.Context, os store.OrgStore, tplKey, tp
 		if sel.registryCredentialID != "" {
 			return imageSelection{}, invalid("registry_credential_id", "registry_credential_id cannot be used with a built-in template")
 		}
-		sel.builtin, sel.template, sel.image = &tpl, tpl.Key, tpl.Image
+		sel.builtin, sel.template, sel.image = &tpl, tpl.Key, m.pinTemplateImage(ctx, tpl, current)
 		return sel, nil
 	}
 	if !validSandboxImage(sel.image, m.currentRegistryAddr()) {
@@ -153,7 +154,7 @@ func (m *Manager) UpdateImage(ctx context.Context, orgID, actorUserID, sandboxID
 	credID := field(in.RegistryCredentialID)
 	sel := imageSelection{template: sbx.Template, image: sbx.Image, registryCredentialID: credID}
 	if tplKey != "" || tplID != "" || image != "" {
-		if sel, err = m.selectImage(ctx, os, tplKey, tplID, image, credID); err != nil {
+		if sel, err = m.selectImage(ctx, os, tplKey, tplID, image, credID, sbx.Image); err != nil {
 			return nil, err
 		}
 		if in.RegistryCredentialID == nil && sel.registryCredentialID == "" && sel.builtin == nil &&
@@ -164,7 +165,7 @@ func (m *Manager) UpdateImage(ctx context.Context, orgID, actorUserID, sandboxID
 	} else if in.RegistryCredentialID == nil {
 		return nil, invalid("image", "one of image, template, template_id, or registry_credential_id is required")
 	} else if credID != "" {
-		if tpl, ok := LookupTemplate(sbx.Template); ok && tpl.Image == sbx.Image {
+		if tpl, ok := LookupTemplate(sbx.Template); ok && isTemplateImage(tpl, sbx.Image) {
 			return nil, invalid("registry_credential_id", "registry_credential_id cannot be used with a built-in template")
 		}
 	}

@@ -159,20 +159,22 @@ func projectScopeFromContext(ctx context.Context) (string, bool) {
 
 // Config configures a sandboxes Manager.
 type Config struct {
-	Store          store.Store
-	Secrets        Secrets
-	Agents         AgentClient
-	Nodes          NodePicker
-	Quota          QuotaChecker
-	Routes         RouteRefresher
-	Certs          core.CertRequester
-	Snapshots      SnapshotS3Resolver
-	Audit          AuditRecorder
-	BaseDomain     string
-	DataDomain     string
-	PublicIP       string
-	KeyRing        *sandboxtoken.KeyRing
-	RegistryAddr   func() string
+	Store        store.Store
+	Secrets      Secrets
+	Agents       AgentClient
+	Nodes        NodePicker
+	Quota        QuotaChecker
+	Routes       RouteRefresher
+	Certs        core.CertRequester
+	Snapshots    SnapshotS3Resolver
+	Audit        AuditRecorder
+	BaseDomain   string
+	DataDomain   string
+	PublicIP     string
+	KeyRing      *sandboxtoken.KeyRing
+	RegistryAddr func() string
+	// ImageDigest resolves a tag of a public image to its digest. Nil leaves template images as tags.
+	ImageDigest    func(ctx context.Context, image string) (string, error)
 	CreateTimeout  time.Duration
 	ReaperInterval time.Duration
 	Now            func() time.Time
@@ -253,6 +255,7 @@ type Manager struct {
 	revHydrateMu   sync.Mutex
 	revHydrated    bool
 	registryAddr   func() string
+	imageDigest    func(ctx context.Context, image string) (string, error)
 	createTimeout  time.Duration
 	reaperInterval time.Duration
 	now            func() time.Time
@@ -315,6 +318,7 @@ func New(cfg Config) *Manager {
 		keyRing:        kr,
 		revocations:    sandboxtoken.NewRevocationList(),
 		registryAddr:   cfg.RegistryAddr,
+		imageDigest:    cfg.ImageDigest,
 		createTimeout:  cfg.CreateTimeout,
 		reaperInterval: cfg.ReaperInterval,
 		now:            func() time.Time { return cfg.Now().UTC() },
@@ -526,7 +530,7 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		if snap.Template != "" {
 			// Only inherit a built-in template when the snapshot's image actually matches it,
 			// so custom-template/custom-image snapshots never silently boot a built-in image or egress policy.
-			if tpl, ok := LookupTemplate(snap.Template); ok && tpl.Image == snap.Image {
+			if tpl, ok := LookupTemplate(snap.Template); ok && isTemplateImage(tpl, snap.Image) {
 				tplKey = tpl.Key
 			} else {
 				image = snap.Image
@@ -535,7 +539,7 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 			image = snap.Image
 		}
 	}
-	sel, err := m.selectImage(ctx, os, tplKey, tplID, image, in.RegistryCredentialID)
+	sel, err := m.selectImage(ctx, os, tplKey, tplID, image, in.RegistryCredentialID, "")
 	if err != nil {
 		return nil, err
 	}

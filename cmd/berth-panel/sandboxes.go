@@ -68,6 +68,7 @@ func newSandboxManager(
 		PublicIP:     publicIP,
 		KeyRing:      keyRing,
 		RegistryAddr: registryAddr,
+		ImageDigest:  sandboxes.GHCRImageDigest(&http.Client{Timeout: 10 * time.Second}),
 		Log:          log,
 	})
 }
