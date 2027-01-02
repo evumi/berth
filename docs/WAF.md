@@ -746,6 +746,10 @@ Each step can be undone on its own. Do not go on while a step looks wrong.
 | 5 | Watch a representative period, including peaks | `timeouts` close to none and `total_ms` p95/p99 well under the budget; if not, see the outcome that dominates | Raise the plugin's CPU or lower the body limit; nothing was blocked |
 | 6 | Only then, on the owner's decision, set **Block** for one environment at a time, previews first | No normal request among the blocked events | Set the mode back to log; it takes effect with the next route update |
 
+Turn on bans only after step 6 has been quiet. A request the rules refuse counts against its address,
+so text that merely looks like SQL or HTML, sent from an address many people share, can ban all of
+them. Exclusions and API routes prevent it.
+
 Keeping `fail_mode: open` through step 6 means a slow or failed engine lets requests through
 uninspected. Choosing `closed` is a separate decision: it turns every outcome above into a 503.
 
