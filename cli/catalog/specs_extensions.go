@@ -58,6 +58,10 @@ var extensionSpecs = []*spec{
 		query: []qparam{q("env-id", "env", "Only this environment"), q("level", "level", "observe, limit or ban"), q("active", "active", "1: only bans in force"),
 			q("before", "before", "The previous page's next_before"), q("limit", "limit", "1-200 (default 50)")}},
 	{name: "waf release", use: "Lift a temporary ban that is in force", method: "POST", path: projP + "/waf/detections/{detection}/release", scope: "projects:write"},
+	{name: "waf event-keys", use: "Keys applications sign their security events with (never the values)", method: "GET", path: projP + "/waf/event-keys", scope: "projects:read"},
+	{name: "waf event-key-create", use: "Make a security event key for an environment; the value is shown this once and given to containers deployed after it", method: "POST", path: projP + "/waf/event-keys", scope: "projects:write",
+		body: []field{req("env-id", "environment_id", "Environment ID")}},
+	{name: "waf event-key-remove", use: "Delete a security event key; events signed with it are refused", method: "DELETE", path: projP + "/waf/event-keys/{key}", scope: "projects:write"},
 	{name: "waf stats", use: "Retained matching-event totals", method: "GET", path: projP + "/waf/stats", scope: "projects:read"},
 
 	// ---- JavaScript extensions ----

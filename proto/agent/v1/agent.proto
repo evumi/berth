@@ -1148,6 +1148,9 @@ message PanelMessage {
     PanelHeadscale panel_headscale = 103;
     // Temporary IP bans; only sent to agents with Hello.attack_detection.
     SetWAFBans waf_bans = 104;
+    // []core.WAFAppEventReport: security events an application reported to another ingress node.
+    // Only sent to agents with Hello.attack_detection. Applying one twice changes nothing.
+    bytes waf_app_events_json = 105;
   }
 }
 // HelloAck: this stream is now the node's control stream.

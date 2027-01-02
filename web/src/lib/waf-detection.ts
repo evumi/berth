@@ -4,8 +4,10 @@
 export type WAFDetectionMode = 'off' | 'observe' | 'enforce'
 export type WAFBanScope = 'environment' | 'project' | 'organization'
 export type WAFDetectionLevel = 'observe' | 'limit' | 'ban'
-export const WAF_SIGNALS = ['crs', 'probe', 'method', 'rate_limited', 'auth', 'notfound', 'routes'] as const
+export const WAF_SIGNALS = ['crs', 'probe', 'method', 'rate_limited', 'auth', 'notfound', 'app', 'routes'] as const
 export type WAFSignalKind = (typeof WAF_SIGNALS)[number]
+/** What an application can report about a client (core.WAFAppEventTypes). */
+export const WAF_APP_EVENTS = ['captcha_abuse', 'login_failure', 'signup_abuse', 'invite_limit', 'account_anomaly', 'plan_violation'] as const
 
 export type WAFDetectionPolicy = {
   mode: WAFDetectionMode
@@ -22,7 +24,13 @@ export type WAFDetectionPolicy = {
   weights: Record<string, number>
   allow_ips: string[]
   exempt_paths: string[]
+  app_events_off: string[]
 }
+
+/** A key an environment's application signs its events with. key is only in the answer that created it. */
+export type WAFEventKey = { id: string; environment_id: string; created_by?: string; created_at: string; key?: string }
+/** An environment holds two, for a rotation. */
+export const WAF_MAX_EVENT_KEYS = 2
 
 export type WAFDetection = {
   id: string
@@ -38,7 +46,7 @@ export type WAFDetection = {
   score: number
   window_minutes: number
   requests: number
-  signals: { kind: string; count: number; points: number }[]
+  signals: { kind: string; count: number; points: number; types?: string[] }[]
   strike?: number
   blocked: number
   started_at: string
@@ -120,6 +128,7 @@ export type DetectionForm = {
   weights: Record<WAFSignalKind, string>
   allow_ips: string
   exempt_paths: string
+  app_events_off: string[]
 }
 
 const lines = (s: string) => s.split(/[\n,]/).map((v) => v.trim()).filter(Boolean)
@@ -132,6 +141,7 @@ export function detectionForm(p: WAFDetectionPolicy): DetectionForm {
     weights: Object.fromEntries(WAF_SIGNALS.map((k) => [k, String(p.weights[k] ?? 0)])) as DetectionForm['weights'],
     allow_ips: p.allow_ips.join('\n'),
     exempt_paths: p.exempt_paths.join('\n'),
+    app_events_off: [...p.app_events_off],
   }
 }
 
@@ -154,6 +164,7 @@ export function detectionPatch(p: WAFDetectionPolicy, f: DetectionForm): Partial
     const next = lines(f[key])
     if (next.join('\n') !== p[key].join('\n')) out[key] = next
   }
+  if ([...f.app_events_off].sort().join() !== [...p.app_events_off].sort().join()) out.app_events_off = f.app_events_off
   return out
 }
 

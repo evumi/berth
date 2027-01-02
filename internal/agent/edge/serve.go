@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
 )
@@ -578,6 +579,8 @@ func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e 
 		s.servePoWWasm(w, r)
 	case powVerifyPath:
 		s.servePoWVerify(w, r, t, e, host, secure)
+	case core.WAFEventsPath:
+		s.serveSecurityEvents(w, r, e)
 	case flagsPath:
 		s.serveFlags(w, r, t, e, host, secure, rid)
 	case "/_berth/toolbar.js", "/_berth/toolbar.css":

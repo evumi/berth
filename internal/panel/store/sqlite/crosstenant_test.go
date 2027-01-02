@@ -266,6 +266,23 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatalf("listed A's bans: %+v", l)
 			}
 		},
+		"CreateWAFEventKey": func(t *testing.T) {
+			notFound(t, sb.CreateWAFEventKey(ctx, &store.WAFEventKey{ID: "wek_bravo", EnvironmentID: a.prod.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+		},
+		"WAFEventKeys": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).CreateWAFEventKey(ctx, &store.WAFEventKey{ID: "wek_list", EnvironmentID: a.prod.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+			_, e := sb.WAFEventKeys(ctx, a.project.ID)
+			notFound(t, e)
+		},
+		"DeleteWAFEventKey": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).CreateWAFEventKey(ctx, &store.WAFEventKey{ID: "wek_del", EnvironmentID: a.preview.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+			for _, project := range []string{a.project.ID, b.project.ID} {
+				_, e := sb.DeleteWAFEventKey(ctx, project, "wek_del")
+				notFound(t, e)
+			}
+			_, e := db.Org(a.org.ID).DeleteWAFEventKey(ctx, a.project.ID, "wek_del")
+			must(t, e)
+		},
 		"AddWAFDetectionHits": func(t *testing.T) {
 			d := putWAFBan(t, db, a, "wfd_hits")
 			notFound(t, sb.AddWAFDetectionHits(ctx, d.ID, 5))

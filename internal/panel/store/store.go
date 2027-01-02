@@ -473,6 +473,7 @@ type OrgStore interface {
 	ReleaseWAFDetection(ctx context.Context, id, by string, at time.Time) (*core.WAFDetection, error)
 	// PruneWAFDetections deletes detections last updated before the cutoff, except bans in force.
 	PruneWAFDetections(ctx context.Context, before time.Time) error
+	WAFEventKeyStore
 
 	HTTPSStore
 	RuntimeLogStore

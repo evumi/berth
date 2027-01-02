@@ -141,6 +141,22 @@ const pending = await trialEnd.get();     // { key, scheduledTime, data } 或 nu
 await trialEnd.deleteAlarm();             // 没有也不报错
 ```
 
+## 上报可疑来源
+
+注册滥用、邀请超限这类请求返回 200，防火墙看不出来，但应用知道。在服务端上报后，会作为攻击检测的一种信号计分；只靠应用上报不会封禁任何人。
+
+```ts
+import { reportSecurityEvents } from '@evumi/berth';
+
+await reportSecurityEvents({ type: 'signup_abuse', clientIp: ip, severity: 'high' });
+```
+
+- `type`：`captcha_abuse`、`login_failure`、`signup_abuse`、`invite_limit`、`account_anomaly`、`plan_violation`。一次最多 50 个事件（传数组）。
+- `clientIp`：域名直接指向 Berth 时，取 `X-Forwarded-For` 的最后一个地址（前面的可以伪造）；经过 Cloudflare 时取 `CF-Connecting-IP`。误报成 Cloudflare 或内网地址会被忽略。
+- 密钥在项目防火墙的「攻击检测」设置里创建，之后部署的容器会有 `BERTH_SECURITY_EVENTS_KEY`。地址默认取 `BERTH_PUBLIC_URL`，也可以传 `url`。
+- 同一个 `id` 只计一次，没收到回应时可以用原来的 `id` 重发。不要放账号、邮箱等信息，接口会拒绝未知字段。
+- 上报失败会抛 `BerthError`。通常不该让它影响正常请求：`.catch(log)` 即可。
+
 ## 错误
 
 请求失败抛 `BerthError`，带 `status`、`code`、`message`（429 时还有 `retryAfterMs`）。`code` 取服务器返回的值：`unauthorized`、`capability_disabled`、`not_found`、`bad_request`、`conflict`、`too_large`、`rate_limited`、`quota_exceeded`、`unavailable`、`queue_full`。客户端自己的 `code`：`timeout`、`network`、`invalid_response`、`missing_env`。错误信息里不含令牌。

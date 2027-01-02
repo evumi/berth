@@ -1,6 +1,6 @@
 import { request } from './api'
 import type { WAFTrendResponse } from './types'
-import { detectionsQuery, type WAFDetection, type WAFDetectionFilters, type WAFDetectionPage, type WAFDetectionPolicy } from './waf-detection'
+import { detectionsQuery, type WAFDetection, type WAFDetectionFilters, type WAFDetectionPage, type WAFDetectionPolicy, type WAFEventKey } from './waf-detection'
 import { wafLogsQuery, type PlatformWAFEvents, type WAFLogFilters } from './waf-logs'
 
 export type WAFFailure = 'inherit' | 'open' | 'closed'
@@ -44,6 +44,9 @@ export const wafAPI = {
  putDetection: (org: string, project: string, kind: 'production' | 'previews', detection: Partial<WAFDetectionPolicy>) => request<WAFProjectView>(root(org, project), { method: 'PUT', body: { [kind]: { detection } } }),
  detections: (org: string, project: string, filters: WAFDetectionFilters, before: string, limit: number) => request<WAFDetectionPage>(`${root(org, project)}/detections${detectionsQuery(filters, before, limit)}`),
  releaseBan: (org: string, project: string, id: string) => request<WAFDetection>(`${root(org, project)}/detections/${encodeURIComponent(id)}/release`, { method: 'POST' }),
+ eventKeys: (org: string, project: string) => request<{ items: WAFEventKey[] }>(`${root(org, project)}/event-keys`),
+ createEventKey: (org: string, project: string, environment_id: string) => request<WAFEventKey>(`${root(org, project)}/event-keys`, { method: 'POST', body: { environment_id } }),
+ deleteEventKey: (org: string, project: string, key: string) => request<void>(`${root(org, project)}/event-keys/${encodeURIComponent(key)}`, { method: 'DELETE' }),
  stats: (org:string,project:string) => request<{total:number;blocked:number;logged:number;blocked_requests?:number;logged_requests?:number}>(`${root(org,project)}/stats`),
  trend: (org: string, project: string, range: '7d' | '30d' | '90d' | '180d' | '1y' | '3y' = '30d') =>
   request<WAFTrendResponse>(`${root(org, project)}/trend`, { query: { range } }),

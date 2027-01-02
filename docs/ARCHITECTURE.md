@@ -7160,10 +7160,17 @@ route update keeps it.
 (`internal/agent/edge/detect.go`, `detect_bans.go`) and observes, limits or bans them for a while;
 observing is the default. Decisions never wait for the panel. Nodes report detections as
 `AgentMessage.waf_detections_json`; `internal/panel/waf/detections.go` validates them against
-the organization's data, stores them (`waf_detections`, migration 0132) and keeps every ingress node's
+the organization's data, stores them (`waf_detections`, migration 0133) and keeps every ingress node's
 bans equal to the stored ones with `SetWAFBans`: differences numbered per connection, the full set
 when a node is out of step, remaining seconds instead of an end time. `Hello.attack_detection` gates
 it per agent.
+
+Applications add one signal of their own: signed events to `/_berth/security-events`, taken by the
+edge before the preview gate and the WAF (`internal/agent/edge/appevents.go`). The keys
+(`waf_event_keys`, migration 0134, sealed with the org DEK) reach containers through
+`internal/panel/envsecrets` and nodes in `EdgeHost.waf_detection_json`. Accepted events travel in the
+detection report and back down to the other ingress nodes as `PanelMessage.waf_app_events_json`;
+every node counts an event ID once.
 
 
 ## Optional JavaScript extensions

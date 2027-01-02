@@ -677,7 +677,7 @@ func TestFloodOfAddressesStaysBounded(t *testing.T) {
 	}
 	h := f.srv.tab.Load().hosts[hostA.host].detect
 	for i := range 300_000 {
-		d.score(h, ip(fmt.Sprintf("%d.%d.%d.%d", 11+i>>24, i>>16&255, i>>8&255, i&255)), detNotFound, 1)
+		d.score(h, ip(fmt.Sprintf("%d.%d.%d.%d", 11+i>>24, i>>16&255, i>>8&255, i&255)), detSignal{kind: detNotFound, route: 1})
 	}
 	if n := h.scope.records.Load(); n > detMaxPerEnv {
 		t.Fatalf("one environment holds %d records, bound %d", n, detMaxPerEnv)

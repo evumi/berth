@@ -5084,7 +5084,7 @@ Contract and levels: [WAF.md](WAF.md) "Attack detection".
 `settings.production.detection` and `settings.previews.detection` are always filled in answers:
 `{mode: "off|observe|enforce", ban_scope: "environment|project|organization", observe_score,
 limit_score, ban_score, limit_rpm, ban_minutes, repeat_ban_minutes, max_ban_minutes, min_signals,
-min_error_percent, weights: {signal: 0–50}, allow_ips, exempt_paths}`. `PUT .../waf` merges them like
+min_error_percent, weights: {signal: 0–50}, allow_ips, exempt_paths, app_events_off}`. `PUT .../waf` merges them like
 every setting (`{"production":{"detection":{"mode":"enforce"}}}`); a field that is absent or 0 (a
 weight aside) takes its stored value or default. `422` names the field as `detection.<field>`. Only an
 owner may change `ban_scope` to `organization` (`403`). Detection can be changed while the platform
@@ -5094,20 +5094,28 @@ WAF is off. `detection_warning` is present when a connected ingress node's agent
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/waf/detections` | `{items: [detection], next_before?, nodes: [{node, state}]}`, newest first. Filters `env`, `level` (`observe\|limit\|ban`), `active=1` (bans in force), `before`, `limit` 1–200 (50). `projects:read` |
 | POST | `/orgs/{org}/projects/{project}/waf/detections/{detection}/release` | `200` detection, with `pending_nodes` when ingress nodes have not confirmed. `409` not in force, `403` a ban of the whole organization and not an owner. `projects:write` plus member/owner |
+| GET | `/orgs/{org}/projects/{project}/waf/event-keys` | `{items: [{id, environment_id, created_by?, created_at}]}`, newest first, never the value. `projects:read` |
+| POST | `/orgs/{org}/projects/{project}/waf/event-keys` | `{environment_id}` → `201` key with `key`, the value, this once. `409` when the environment has two. `projects:write` plus member/owner |
+| DELETE | `/orgs/{org}/projects/{project}/waf/event-keys/{key}` | `204`; events signed with it are refused from the next route update. `projects:write` plus member/owner |
+
+Applications send events to `POST /_berth/security-events` on their own hostname, not to the panel
+([WAF.md](WAF.md) "Events from the application").
 
 Detection: `{id, org_id, project_id, environment_id, service_id, host, nodes, client, level, shadow,
-scope, scope_id, score, window_minutes, requests, signals: [{kind, count, points}], strike?, blocked,
-started_at, updated_at, expires_at?, released_at?, released_by?}`. `client` is an IPv4 address or an
-IPv6 /64; `shadow` means the environment only observed; `blocked` counts the requests the ban
+scope, scope_id, score, window_minutes, requests, signals: [{kind, count, points, types?}], strike?, blocked,
+started_at, updated_at, expires_at?, released_at?, released_by?}`. `types` are the event types behind an `app`
+signal. `client` is an IPv4 address or an IPv6 /64; `shadow` means the environment only observed; `blocked` counts the requests the ban
 refused. A ban of the whole organization is listed in every project; where it started in another one
 the item has `foreign: true` and no project, environment, service, host, nodes or signals. Node
 `state`: `ok`, `syncing` (has not confirmed the current bans), `offline`, `unsupported`.
 
 Audit: `project.waf.detection_release` (`detection`, `client`, `scope`, `strike`, `pending_nodes`);
+`project.waf.event_key_create` and `project.waf.event_key_delete` (`key`, `environment`);
 `project.waf.update` gains each environment's `detection` mode and `detection` in `changed`.
 
 Agent stream: `Hello.attack_detection`, `EdgeHost.waf_detection_json`, `AgentMessage.waf_detections_json`
-(up) and `PanelMessage.waf_bans` (down, `SetWAFBans`).
+(up), `PanelMessage.waf_bans` (down, `SetWAFBans`) and `PanelMessage.waf_app_events_json` (down: events
+other nodes accepted).
 
 ## Optional JavaScript extensions
 

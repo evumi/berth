@@ -20,6 +20,9 @@ var extensionCases = []specCase{
 	{spec: "waf events", args: []string{"waf", "events", "--org", "org_1", "--project", "prj_1", "--service-id", "svc_1", "--env-id", "env_1"}, method: "GET", uri: prj + "/waf/events?env=env_1&service=svc_1"},
 	{spec: "waf set", args: []string{"waf", "set", "--org", "org_1", "--project", "prj_1", "--production-detection", "enforce", "--previews-ban-scope", "project"}, method: "PUT", uri: prj + "/waf", body: `{"previews":{"detection":{"ban_scope":"project"}},"production":{"detection":{"mode":"enforce"}}}`},
 	{spec: "waf detections", args: []string{"waf", "detections", "--org", "org_1", "--project", "prj_1", "--active", "1", "--level", "ban"}, method: "GET", uri: prj + "/waf/detections?active=1&level=ban"},
+	{spec: "waf event-keys", args: []string{"waf", "event-keys", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/waf/event-keys"},
+	{spec: "waf event-key-create", args: []string{"waf", "event-key-create", "--org", "org_1", "--project", "prj_1", "--env-id", "env_1"}, method: "POST", uri: prj + "/waf/event-keys", body: `{"environment_id":"env_1"}`},
+	{spec: "waf event-key-remove", args: []string{"waf", "event-key-remove", "--org", "org_1", "--project", "prj_1", "--key", "wek_1"}, method: "DELETE", uri: prj + "/waf/event-keys/wek_1"},
 	{spec: "waf release", args: []string{"waf", "release", "--org", "org_1", "--project", "prj_1", "--detection", "1-wfd_1"}, method: "POST", uri: prj + "/waf/detections/1-wfd_1/release"},
 	{spec: "waf stats", args: []string{"waf", "stats", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/waf/stats"},
 

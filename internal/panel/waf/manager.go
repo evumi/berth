@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
@@ -45,8 +46,10 @@ type Config struct {
 	// version (<BundledDir>/<version>/berth-waf-linux-<arch>). Empty: <DataDir>/plugins/bundled.
 	BundledDir string
 	PanelURL   func() string
-	HTTP       *http.Client
-	PublicKey  string
+	// Box opens the keys of security events; without it applications cannot report any.
+	Box       envsecrets.Sealer
+	HTTP      *http.Client
+	PublicKey string
 }
 
 // StateRulesOnly is the node state of an ingress node that enforces custom rules but has no CRS
@@ -637,6 +640,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	settings := map[[2]string]*core.WAFSettings{}
 	envs := map[[2]string]*core.Environment{}
 	repos := map[[3]string]*core.WAFRepo{}
+	keys := eventKeys{m: m, projects: map[[2]string]map[string][]core.WAFEventKey{}}
 	for _, d := range domains {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
@@ -694,6 +698,11 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		h, served := out.Hosts[d.ID]
 		if profile == nil && attackMode == nil && (detection == nil || !served) {
 			continue // detection alone never puts a domain behind the edge
+		}
+		if detection != nil {
+			if detection.EventKeys, err = keys.of(ctx, os, env); err != nil {
+				return nil, err
+			}
 		}
 		h.Detection = detection
 		if profile != nil {

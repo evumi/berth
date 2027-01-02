@@ -34,6 +34,13 @@ export {
   createHandler,
   toNodeHandler,
 } from './handler.js';
+export {
+  type SecurityEvent,
+  type SecurityEventOptions,
+  type SecurityEventResult,
+  type SecurityEventType,
+  reportSecurityEvents,
+} from './security.js';
 export { type RawBody, type SignatureError, type VerifyOptions, checkSignature, verifySignature } from './signature.js';
 export {
   type Sandbox,

@@ -47,6 +47,7 @@ const (
 	detRateLimited
 	detAuth
 	detNotFound
+	detApp
 	detRoutes
 	detKinds
 	detNone = -1
@@ -66,6 +67,8 @@ type detBucket struct {
 	requests uint32
 	refused  uint32
 	counts   [detRoutes]uint16
+	appUnits uint16 // what the application's events weigh; counts has their number
+	appTypes uint8
 	routes   uint64 // one bit per hashed route: undercounts when full, never overcounts
 }
 
@@ -115,6 +118,7 @@ type detector struct {
 
 	bans    banTable
 	reports detReports
+	events  appEvents
 
 	overflow atomic.Uint64
 	signals  [detKinds]atomic.Uint64
@@ -130,6 +134,7 @@ func newDetector(now func() time.Time) *detector {
 	}
 	d.bans.init()
 	d.reports.init()
+	d.events.init(now())
 	return d
 }
 
@@ -142,6 +147,9 @@ type hostDetect struct {
 	enforce  bool
 	weights  [detKinds]int
 	allow    []netip.Prefix
+	// Keys of the application's events by ID, and the types that are turned off.
+	eventKeys map[string][]byte
+	eventsOff uint8
 }
 
 // decodeDetection compiles a host's profile. Nil without an error: nothing to detect.
@@ -186,6 +194,19 @@ func (d *detector) decodeDetection(raw []byte, org, env, scope string) (*hostDet
 			return nil, err
 		}
 		h.allow = append(h.allow, p)
+	}
+	for _, k := range h.EventKeys {
+		if k.ID == "" || len(k.Secret) < 32 {
+			return nil, errors.New("detection profile with a malformed event key")
+		}
+		if h.eventKeys == nil {
+			h.eventKeys = map[string][]byte{}
+		}
+		h.eventKeys[k.ID] = []byte(k.Secret)
+	}
+	h.EventKeys = nil // one copy is enough
+	for _, t := range h.AppEventsOff {
+		h.eventsOff |= core.WAFAppEvent{Type: t}.TypeBit()
 	}
 	h.scope = d.scopeFor(scope, env)
 	return h, nil
@@ -275,6 +296,22 @@ func (h *hostDetect) exempt(r *http.Request) bool {
 	return false
 }
 
+// judgeable returns the client an address stands for, or false for one that is never held
+// responsible: private and shared addresses, proxies, and the allow list.
+func judgeable(h *hostDetect, e *hostEntry, addr netip.Addr) (netip.Addr, bool) {
+	addr = addr.Unmap()
+	// A proxy's own address stands for everyone behind it (its visitor header was missing).
+	if !core.WAFBannable(addr) || cloudflarePolicy.trusts(addr) || e.clientPolicy().trusts(addr) {
+		return netip.Addr{}, false
+	}
+	for i := range h.allow {
+		if h.allow[i].Contains(addr) {
+			return netip.Addr{}, false
+		}
+	}
+	return core.WAFBanPrefix(addr).Addr(), true
+}
+
 // detectAdmit refuses a banned or limited client and reports whether the request goes on. It
 // fills det for detectFinish; det.h stays nil when the request is not judged.
 func (s *Server) detectAdmit(w http.ResponseWriter, r *http.Request, e *hostEntry, det *detRequest, rid string) bool {
@@ -283,20 +320,13 @@ func (s *Server) detectAdmit(w http.ResponseWriter, r *http.Request, e *hostEntr
 		return true
 	}
 	addr, _, ok := s.clientIP(r, e)
-	if !ok || !core.WAFBannable(addr) {
-		return true // unknown, private or shared: no one client to hold responsible
-	}
-	addr = addr.Unmap()
-	// A proxy's own address stands for everyone behind it (its visitor header was missing).
-	if cloudflarePolicy.trusts(addr) || e.clientPolicy().trusts(addr) {
+	if !ok {
 		return true
 	}
-	for i := range h.allow {
-		if h.allow[i].Contains(addr) {
-			return true
-		}
+	client, ok := judgeable(h, e, addr)
+	if !ok {
+		return true
 	}
-	client := core.WAFBanPrefix(addr).Addr()
 	d := s.detect
 	if h.enforce && d.bans.any() {
 		if left := d.bans.check(h, client, d.now()); left > 0 {
@@ -459,15 +489,23 @@ func (s *Server) detectFinish(r *http.Request, e *hostEntry, det *detRequest, st
 	if route {
 		bit = d.routeBit(r.URL.Path)
 	}
-	if rep := d.score(det.h, det.client, kind, bit); rep != nil {
+	if rep := d.score(det.h, det.client, detSignal{kind: kind, route: bit}); rep != nil {
 		rep.ServiceID, rep.Host = e.cfg.GetServiceId(), e.cfg.GetHost()
 		d.report(det.h, rep, det.client)
 	}
 }
 
+// detSignal is one observation: of a refused request, or an event of the application (units).
+type detSignal struct {
+	kind  int
+	route uint64
+	units uint16
+	types uint8
+}
+
 // score adds one signal to a client's record and returns the detection when the client reached a
 // new level.
-func (d *detector) score(h *hostDetect, client netip.Addr, kind int, route uint64) *core.WAFDetection {
+func (d *detector) score(h *hostDetect, client netip.Addr, sig detSignal) *core.WAFDetection {
 	now := d.now()
 	m := minuteOf(now)
 	k := detKey{h.scope, client}
@@ -481,8 +519,10 @@ func (d *detector) score(h *hostDetect, client netip.Addr, kind int, route uint6
 			return nil
 		}
 		rec = &detRecord{seen: m}
-		rec.fineAt(m).requests++
-		rec.wideAt(m).requests++
+		if sig.kind != detApp { // an event is no request
+			rec.fineAt(m).requests++
+			rec.wideAt(m).requests++
+		}
 		sh.records[k] = rec
 		sh.n.Add(1)
 		h.scope.records.Add(1)
@@ -491,10 +531,15 @@ func (d *detector) score(h *hostDetect, client netip.Addr, kind int, route uint6
 		return nil
 	}
 	for _, b := range []*detBucket{rec.fineAt(m), rec.wideAt(m)} {
-		b.refused++
-		b.routes |= route
-		if b.counts[kind] < 1<<16-1 {
-			b.counts[kind]++
+		if sig.kind == detApp {
+			b.appUnits = uint16(min(int(b.appUnits)+int(sig.units), 1<<16-1))
+			b.appTypes |= sig.types
+		} else {
+			b.refused++
+			b.routes |= sig.route
+		}
+		if b.counts[sig.kind] < 1<<16-1 {
+			b.counts[sig.kind]++
 		}
 	}
 	v := h.judge(rec, m)
@@ -540,11 +585,14 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 			bs, slot = rec.wide[:], m/5
 		}
 		var counts [detKinds]int
+		units := 0
 		for i := range bs {
 			if b := &bs[i]; b.slot <= slot && slot-b.slot < uint32(w.slots) {
 				sum.requests += b.requests
 				sum.refused += b.refused
 				sum.routes |= b.routes
+				sum.appTypes |= b.appTypes
+				units += int(b.appUnits)
 				for j, c := range b.counts {
 					counts[j] += int(c)
 				}
@@ -559,6 +607,9 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 			if j == detRoutes {
 				n = max(n-core.WAFFreeRoutes, 0)
 			}
+			if j == detApp {
+				n = units
+			}
 			if spec.Weak && !weak {
 				n = 0
 			}
@@ -570,7 +621,8 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 		at := func(score int) bool { return total*100 >= score*w.percent }
 		level := 0
 		switch {
-		case at(h.BanScore) && kinds >= h.MinSignals:
+		case at(h.BanScore) && kinds >= h.MinSignals && total > points[detApp]:
+			// Something the edge saw itself: an application's word alone bans nobody.
 			level = 3
 		case at(h.LimitScore):
 			level = 2
@@ -583,7 +635,11 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 			if level > 0 {
 				for j, spec := range detSpecs {
 					if points[j] > 0 {
-						best.signals = append(best.signals, core.WAFDetectionSignal{Kind: spec.Kind, Count: counts[j], Points: points[j]})
+						sig := core.WAFDetectionSignal{Kind: spec.Kind, Count: counts[j], Points: points[j]}
+						if j == detApp {
+							sig.Types = core.WAFAppEventNames(sum.appTypes)
+						}
+						best.signals = append(best.signals, sig)
 					}
 				}
 			}
@@ -714,6 +770,7 @@ func (d *detector) sweep() {
 		sh.mu.Unlock()
 	}
 	d.bans.expire(d.now())
+	d.events.sweep(d.now())
 }
 
 // tracked is the number of records held.

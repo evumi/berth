@@ -65,6 +65,7 @@ type detections struct {
 	ingest chan batch
 	wake   chan struct{}
 	now    func() time.Time
+	events eventRelay
 }
 
 func newDetections() detections {
@@ -313,6 +314,11 @@ func cleanDetection(d *core.WAFDetection, now time.Time, skew time.Duration) boo
 		if !slices.ContainsFunc(core.WAFSignals(), func(s core.WAFSignalSpec) bool { return s.Kind == sig.Kind }) {
 			return false
 		}
+		if sig.Kind != core.WAFSignalApp {
+			sig.Types = nil
+		} else if slices.ContainsFunc(sig.Types, func(t string) bool { return !slices.Contains(core.WAFAppEventTypes(), t) }) || len(sig.Types) > len(core.WAFAppEventTypes()) {
+			return false
+		}
 		sig.Count, sig.Points = min(max(sig.Count, 0), maxEventCount), min(max(sig.Points, 0), 1000)
 	}
 	d.Score, d.Requests = min(max(d.Score, 0), 1000), min(max(d.Requests, 0), maxEventCount)
@@ -351,13 +357,14 @@ func banLength(p core.WAFDetectionPolicy, strike int) time.Duration {
 
 func (m *Manager) ingestDetections(ctx context.Context, b batch) {
 	var rep core.WAFDetectionReport
-	if json.Unmarshal(b.data, &rep) != nil || len(rep.Detections) > core.WAFMaxReportDetections || len(rep.Hits) > core.WAFMaxReportHits {
+	if json.Unmarshal(b.data, &rep) != nil || len(rep.Detections) > core.WAFMaxReportDetections || len(rep.Hits) > core.WAFMaxReportHits || len(rep.Events) > core.WAFMaxReportEvents {
 		return
 	}
 	n, err := m.c.Store.System().Node(ctx, b.node)
 	if err != nil || !n.Ingress {
 		return
 	}
+	m.relayEvents(ctx, b.node, rep.Events)
 	trusted, err := m.trustedProxies(ctx)
 	if err != nil {
 		return

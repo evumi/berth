@@ -95,6 +95,24 @@ type banEdge struct {
 
 func (b *banEdge) SetBans(m *agentpb.SetWAFBans) error { b.got = m; return b.err }
 
+type appEventEdge struct {
+	EdgeApplier
+	got []byte
+}
+
+func (e *appEventEdge) ApplyAppEvents(b []byte) error { e.got = b; return nil }
+
+func TestAppEventsCommand(t *testing.T) {
+	msg := &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_WafAppEventsJson{WafAppEventsJson: []byte("[]")}}
+	e := &appEventEdge{}
+	if res := (&dispatcher{edge: e}).run(context.Background(), "r1", msg); !res.GetOk() || string(e.got) != "[]" {
+		t.Errorf("%+v %q", res, e.got)
+	}
+	if res := (&dispatcher{}).run(context.Background(), "r1", msg); res.GetOk() {
+		t.Error("answered ok without an edge")
+	}
+}
+
 func TestBanCommand(t *testing.T) {
 	msg := &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_WafBans{WafBans: &agentpb.SetWAFBans{Epoch: "e", Seq: 1, Full: true}}}
 	for name, c := range map[string]struct {

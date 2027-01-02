@@ -646,6 +646,27 @@ func (o scopedOrg) AddWAFDetectionHits(ctx context.Context, id string, n int64) 
 	return o.OrgStore.AddWAFDetectionHits(ctx, id, n)
 }
 
+func (o scopedOrg) WAFEventKeys(ctx context.Context, projectID string) ([]store.WAFEventKey, error) {
+	if !o.allow(projectID) {
+		return nil, o.projectNotFound(projectID)
+	}
+	return o.OrgStore.WAFEventKeys(ctx, projectID)
+}
+
+func (o scopedOrg) CreateWAFEventKey(ctx context.Context, k *store.WAFEventKey) error {
+	if _, err := o.Environment(ctx, k.EnvironmentID); err != nil {
+		return err
+	}
+	return o.OrgStore.CreateWAFEventKey(ctx, k)
+}
+
+func (o scopedOrg) DeleteWAFEventKey(ctx context.Context, projectID, id string) (*store.WAFEventKey, error) {
+	if !o.allow(projectID) {
+		return nil, o.projectNotFound(projectID)
+	}
+	return o.OrgStore.DeleteWAFEventKey(ctx, projectID, id)
+}
+
 func (o scopedOrg) ReleaseWAFDetection(ctx context.Context, id, by string, at time.Time) (*core.WAFDetection, error) {
 	if _, err := o.WAFDetection(ctx, id); err != nil {
 		return nil, err

@@ -299,7 +299,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			// Minutes of pruning (or measuring) must not hold a command slot deploys need;
 			// cleanupMu serializes cleanups and the report cache measurements instead.
 			sem = nil
-		case *agentpb.PanelMessage_WafBans:
+		case *agentpb.PanelMessage_WafBans, *agentpb.PanelMessage_WafAppEventsJson:
 			// Lifting a ban must not wait for the deploys that hold the command slots.
 			sem = nil
 		case *agentpb.PanelMessage_VolumeUsage:
@@ -1115,6 +1115,17 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return &agentpb.CommandResult{Error: "the edge proxy is not running on this node"}
 		}
 		if err := e.SetBans(c.WafBans); err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return ok()
+	case *agentpb.PanelMessage_WafAppEventsJson:
+		d.routeMu.Lock()
+		e, running := d.edge.(appEventApplier)
+		d.routeMu.Unlock()
+		if !running {
+			return &agentpb.CommandResult{Error: "the edge proxy is not running on this node"}
+		}
+		if err := e.ApplyAppEvents(c.WafAppEventsJson); err != nil {
 			return &agentpb.CommandResult{Error: err.Error()}
 		}
 		return ok()

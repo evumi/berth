@@ -1,6 +1,7 @@
 # Security events from applications
 
-Status: **design only, nothing here is built.**
+Status: **built** (items 1–3 below); how it works now is in [WAF.md](../WAF.md) "Events from the
+application". Item 4, the Cloudflare IP list, is not built.
 
 Attack detection ([WAF.md](../WAF.md) "Attack detection") sees statuses, methods and paths. It cannot
 know that a request answered with 200 was the third throwaway account from one address. The
@@ -45,7 +46,7 @@ infer identities.
 A signal `app` with a cap of 80, below the ban score: an application's report alone never bans, at
 least one observation of the edge must agree. Addresses that attack detection never bans (private,
 Cloudflare, trusted proxies, `allow_ips`) are ignored. A wrong or stolen key can therefore at worst
-push a client of one environment to the limit level.
+push a client of one environment to the limit level, unless the edge itself sees refused requests from it.
 
 Every type can be turned off per environment. Detections show `app` with its count and type.
 

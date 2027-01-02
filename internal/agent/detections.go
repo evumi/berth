@@ -63,7 +63,13 @@ type banApplier interface {
 	SetBans(*agentpb.SetWAFBans) error
 }
 
+// appEventApplier is the edge's side of waf_app_events_json.
+type appEventApplier interface {
+	ApplyAppEvents([]byte) error
+}
+
 var (
+	_ appEventApplier = (*edge.Server)(nil)
 	_ detectionSource = (*edge.Server)(nil)
 	_ banApplier      = (*edge.Server)(nil)
 )

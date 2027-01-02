@@ -57,6 +57,7 @@ const (
 	WAFSignalRateLimited = "rate_limited" // over a custom rate rule
 	WAFSignalAuth        = "auth"         // 401 or 403 from the application
 	WAFSignalNotFound    = "notfound"     // 404 from the application, static assets aside
+	WAFSignalApp         = "app"          // reported by the application itself (waf_app_events.go)
 	WAFSignalRoutes      = "routes"       // many distinct refused routes
 )
 
@@ -78,6 +79,8 @@ var wafSignalSpecs = []WAFSignalSpec{
 	{Kind: WAFSignalRateLimited, Weight: 2, Cap: 30},
 	{Kind: WAFSignalAuth, Weight: 2, Cap: 40, Weak: true},
 	{Kind: WAFSignalNotFound, Weight: 1, Cap: 30, Weak: true},
+	// Never enough for a ban: one needs a signal the edge saw itself, whatever the scores are.
+	{Kind: WAFSignalApp, Weight: 2, Cap: 80},
 	{Kind: WAFSignalRoutes, Weight: 2, Cap: 45, Weak: true},
 }
 
@@ -127,13 +130,15 @@ type WAFDetectionPolicy struct {
 	// paths, or a prefix when the entry ends with "/".
 	AllowIPs    []string `json:"allow_ips"`
 	ExemptPaths []string `json:"exempt_paths"`
+	// AppEventsOff are the types of application events that count for nothing here.
+	AppEventsOff []string `json:"app_events_off"`
 }
 
 // DefaultWAFDetection is the policy of an environment nobody configured.
 func DefaultWAFDetection() WAFDetectionPolicy {
 	p := WAFDetectionPolicy{Mode: WAFDetectObserve, BanScope: WAFBanEnvironment, ObserveScore: 30, LimitScore: 60, BanScore: 100,
 		LimitRPM: 30, BanMinutes: 15, RepeatBanMinutes: 60, MaxBanMinutes: 60, MinSignals: 2, MinErrorPercent: 30,
-		Weights: map[string]int{}, AllowIPs: []string{}, ExemptPaths: []string{}}
+		Weights: map[string]int{}, AllowIPs: []string{}, ExemptPaths: []string{}, AppEventsOff: []string{}}
 	for _, s := range wafSignalSpecs {
 		p.Weights[s.Kind] = s.Weight
 	}
@@ -167,6 +172,7 @@ func (p *WAFDetectionPolicy) Normalized() WAFDetectionPolicy {
 	out.Weights = d.Weights
 	out.AllowIPs = append([]string{}, p.AllowIPs...)
 	out.ExemptPaths = append([]string{}, p.ExemptPaths...)
+	out.AppEventsOff = append([]string{}, p.AppEventsOff...)
 	return out
 }
 
@@ -217,6 +223,11 @@ func (p WAFDetectionPolicy) Validate() error {
 			return bad("exempt_paths", fmt.Sprintf("%q must be a literal path other than /", s))
 		}
 	}
+	for i, t := range p.AppEventsOff {
+		if wafAppEventIndex(t) < 0 || slices.Contains(p.AppEventsOff[:i], t) {
+			return bad("app_events_off", fmt.Sprintf("%q must be a known event type, once", t))
+		}
+	}
 	return nil
 }
 
@@ -253,6 +264,8 @@ func (e *WAFEnvironment) NormalizeWAFDetection() error {
 // WAFDetectionProfile is what an edge host carries (EdgeHost.waf_detection_json).
 type WAFDetectionProfile struct {
 	ProjectID string `json:"project_id"`
+	// EventKeys verify the application's security events; without one the endpoint is not there.
+	EventKeys []WAFEventKey `json:"event_keys,omitempty"`
 	WAFDetectionPolicy
 }
 
@@ -327,6 +340,8 @@ type WAFDetectionSignal struct {
 	Kind   string `json:"kind"`
 	Count  int    `json:"count"`
 	Points int    `json:"points"`
+	// Types are the event types behind an app signal.
+	Types []string `json:"types,omitempty"`
 }
 
 // WAFDetection is one episode of one client in one environment: it starts at the first level the
@@ -386,6 +401,8 @@ type WAFDetectionReport struct {
 	SentAt     time.Time      `json:"sent_at"`
 	Detections []WAFDetection `json:"detections,omitempty"`
 	Hits       []WAFBanHits   `json:"hits,omitempty"`
+	// Events are for the other ingress nodes: the client may come in through any of them.
+	Events []WAFAppEventReport `json:"events,omitempty"`
 }
 
 // WAFBanHits is how many more requests a node refused for a ban since it last said so.
@@ -399,6 +416,7 @@ type WAFBanHits struct {
 const (
 	WAFMaxReportDetections = 200
 	WAFMaxReportHits       = 500
+	WAFMaxReportEvents     = 500
 )
 
 // WAFMaxBans bounds the bans in force for one organization and on one node: an attacker with more

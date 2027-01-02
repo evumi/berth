@@ -202,7 +202,7 @@ func BenchmarkDetectionFlood(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			i := n.Add(1)
-			s.detect.score(h, ip(fmt.Sprintf("%d.%d.%d.%d", 11+i>>24&63, i>>16&255, i>>8&255, i&255)), detNotFound, uint64(i))
+			s.detect.score(h, ip(fmt.Sprintf("%d.%d.%d.%d", 11+i>>24&63, i>>16&255, i>>8&255, i&255)), detSignal{kind: detNotFound, route: uint64(i)})
 		}
 	})
 }
@@ -241,7 +241,7 @@ func TestDetectionMemoryAtItsBound(t *testing.T) {
 		for i, h := range hosts {
 			hd := f.srv.tab.Load().hosts[h.host].detect
 			for c := range 5000 {
-				d.score(hd, ip(fmt.Sprintf("11.%d.%d.%d", i, c>>8, c&255)), detNotFound, uint64(c))
+				d.score(hd, ip(fmt.Sprintf("11.%d.%d.%d", i, c>>8, c&255)), detSignal{kind: detNotFound, route: uint64(c)})
 			}
 		}
 		f.clk.Advance(5 * time.Minute)

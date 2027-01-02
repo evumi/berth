@@ -31,6 +31,7 @@ type testNode struct {
 	// loseAnswer applies a push and loses the answer; twice delivers it a second time.
 	loseAnswer, twice bool
 	pushes            []*agentpb.SetWAFBans
+	events            int // deliveries of security events
 }
 
 type world struct {
@@ -60,6 +61,15 @@ func (w *world) Send(_ context.Context, id string, m *agentpb.PanelMessage) (*ag
 	n := w.nodes[id]
 	if !n.up {
 		return nil, errors.New("offline")
+	}
+	if evs := m.GetWafAppEventsJson(); evs != nil {
+		w.mu.Lock()
+		n.events++
+		w.mu.Unlock()
+		if err := n.srv.ApplyAppEvents(evs); err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}, nil
+		}
+		return &agentpb.CommandResult{Ok: true}, nil
 	}
 	b := m.GetWafBans()
 	if b == nil {
@@ -169,7 +179,12 @@ func (w *world) routes() {
 		w.check(err)
 		ds, err := os.ProjectDomains(w.ctx, "prj_"+x[1])
 		w.check(err)
-		b, _ := json.Marshal(core.EffectiveWAFDetection(*s, core.EnvProduction, "prj_"+x[1]))
+		p := core.EffectiveWAFDetection(*s, core.EnvProduction, "prj_"+x[1])
+		if p != nil {
+			p.EventKeys, err = eventKeys{m: w.m, projects: map[[2]string]map[string][]core.WAFEventKey{}}.of(w.ctx, os, &core.Environment{ID: ds[0].EnvironmentID, ProjectID: "prj_" + x[1]})
+			w.check(err)
+		}
+		b, _ := json.Marshal(p)
 		ae.Hosts = append(ae.Hosts, &agentpb.EdgeHost{Host: x[1] + ".example", OrgId: x[0], EnvId: ds[0].EnvironmentID, ServiceId: "svc_" + x[1],
 			WafDetectionJson: b, Backends: []*agentpb.EdgeBackend{{Url: "http://192.0.2.10:80"}}})
 	}

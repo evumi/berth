@@ -7252,6 +7252,7 @@ type PanelMessage struct {
 	//	*PanelMessage_EdgeIngestConfig
 	//	*PanelMessage_PanelHeadscale
 	//	*PanelMessage_WafBans
+	//	*PanelMessage_WafAppEventsJson
 	Cmd           isPanelMessage_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -8111,6 +8112,15 @@ func (x *PanelMessage) GetWafBans() *SetWAFBans {
 	return nil
 }
 
+func (x *PanelMessage) GetWafAppEventsJson() []byte {
+	if x != nil {
+		if x, ok := x.Cmd.(*PanelMessage_WafAppEventsJson); ok {
+			return x.WafAppEventsJson
+		}
+	}
+	return nil
+}
+
 type isPanelMessage_Cmd interface {
 	isPanelMessage_Cmd()
 }
@@ -8508,6 +8518,12 @@ type PanelMessage_WafBans struct {
 	WafBans *SetWAFBans `protobuf:"bytes,104,opt,name=waf_bans,json=wafBans,proto3,oneof"`
 }
 
+type PanelMessage_WafAppEventsJson struct {
+	// []core.WAFAppEventReport: security events an application reported to another ingress node.
+	// Only sent to agents with Hello.attack_detection. Applying one twice changes nothing.
+	WafAppEventsJson []byte `protobuf:"bytes,105,opt,name=waf_app_events_json,json=wafAppEventsJson,proto3,oneof"`
+}
+
 func (*PanelMessage_Run) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_Stop) isPanelMessage_Cmd() {}
@@ -8687,6 +8703,8 @@ func (*PanelMessage_EdgeIngestConfig) isPanelMessage_Cmd() {}
 func (*PanelMessage_PanelHeadscale) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_WafBans) isPanelMessage_Cmd() {}
+
+func (*PanelMessage_WafAppEventsJson) isPanelMessage_Cmd() {}
 
 // HelloAck: this stream is now the node's control stream.
 type HelloAck struct {
@@ -26301,7 +26319,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05error\x18\x05 \x01(\tR\x05error\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x06 \x01(\tR\terrorCode\x12\x14\n" +
-	"\x05shell\x18\a \x01(\tR\x05shell\"\x851\n" +
+	"\x05shell\x18\a \x01(\tR\x05shell\"\xb61\n" +
 	"\fPanelMessage\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x120\n" +
@@ -26412,7 +26430,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x15stop_ephemeral_runner\x18e \x01(\v2#.berth.agent.v1.StopEphemeralRunnerH\x00R\x13stopEphemeralRunner\x12S\n" +
 	"\x12edge_ingest_config\x18f \x01(\v2#.berth.agent.v1.SetEdgeIngestConfigH\x00R\x10edgeIngestConfig\x12I\n" +
 	"\x0fpanel_headscale\x18g \x01(\v2\x1e.berth.agent.v1.PanelHeadscaleH\x00R\x0epanelHeadscale\x127\n" +
-	"\bwaf_bans\x18h \x01(\v2\x1a.berth.agent.v1.SetWAFBansH\x00R\awafBansB\x05\n" +
+	"\bwaf_bans\x18h \x01(\v2\x1a.berth.agent.v1.SetWAFBansH\x00R\awafBans\x12/\n" +
+	"\x13waf_app_events_json\x18i \x01(\fH\x00R\x10wafAppEventsJsonB\x05\n" +
 	"\x03cmd\"|\n" +
 	"\bHelloAck\x12\x1f\n" +
 	"\vremote_addr\x18\x01 \x01(\tR\n" +
@@ -28978,6 +28997,7 @@ func file_agent_v1_agent_proto_init() {
 		(*PanelMessage_EdgeIngestConfig)(nil),
 		(*PanelMessage_PanelHeadscale)(nil),
 		(*PanelMessage_WafBans)(nil),
+		(*PanelMessage_WafAppEventsJson)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

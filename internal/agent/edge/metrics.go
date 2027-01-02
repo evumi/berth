@@ -652,5 +652,9 @@ func (d *detector) writeMetrics(w io.Writer) {
 	metric("edge_detection_bans", "gauge", "Temporary bans this node holds.")
 	fmt.Fprintf(w, "edge_detection_bans %d\n", d.bans.n.Load())
 	metric("edge_detection_dropped_total", "counter", "What did not fit: client records, bans and reports.")
-	fmt.Fprintf(w, "edge_detection_dropped_total{what=\"client\"} %d\nedge_detection_dropped_total{what=\"ban\"} %d\nedge_detection_dropped_total{what=\"report\"} %d\n", d.overflow.Load(), d.bans.full.Load(), d.reports.dropped.Load())
+	fmt.Fprintf(w, "edge_detection_dropped_total{what=\"client\"} %d\nedge_detection_dropped_total{what=\"ban\"} %d\nedge_detection_dropped_total{what=\"report\"} %d\nedge_detection_dropped_total{what=\"event\"} %d\n", d.overflow.Load(), d.bans.full.Load(), d.reports.dropped.Load(), d.events.dropped.Load())
+	metric("edge_detection_app_events_total", "counter", "Security events applications reported, by what became of them; refused counts requests.")
+	for i, result := range appEventResults {
+		fmt.Fprintf(w, "edge_detection_app_events_total{result=%q} %d\n", result, d.events.results[i].Load())
+	}
 }

@@ -523,6 +523,7 @@ the org store before collaborator availability checks, preserving cross-tenant 4
 | GET | `.../waf/stats` | `{total,blocked,logged}` retained events, and `{blocked_requests,logged_requests}`: the requests they stand for |
 | GET | `.../waf/detections` | Attack detection: `{items,next_before,nodes}` |
 | POST | `.../waf/detections/{id}/release` | Lift a ban in force |
+| GET/POST/DELETE | `.../waf/event-keys`, `.../waf/event-keys/{key}` | Keys of the application's security events; the value is only in the answer that creates one |
 
 SQLite migration 0053 adds `project_waf` and `waf_events`. Custom rules are part of the `project_waf.settings` JSON (SQLite BLOB, Postgres BYTEA), so they need no migration: settings stored before them load with no rules and the first rule code. Rules are read and written only through `OrgStore.WAFSettings`, `PutWAFSettings` and `UpdateWAFSettings` (one transaction, so two writers cannot hand out the same code). Platform policy and Cloudflare
 ranges use system_settings. All tenant methods are org-scoped with cross-tenant tests.
@@ -567,6 +568,7 @@ its challenge, so solving it is no way around a ban.
 | `rate_limited` | 2 | 30 | over a custom rate rule |
 | `auth` | 2 | 40 | 401 or 403 from the application (weak) |
 | `notfound` | 1 | 30 | 404 from the application, static assets aside (weak) |
+| `app` | 2 | 80 | what the application reports itself ("Events from the application" below) |
 | `routes` | 2 | 45 | each distinct refused route after the first five (weak) |
 
 One request gives one signal, the strongest, plus its route. The score is taken over 1, 5, 15 and
@@ -574,6 +576,7 @@ One request gives one signal, the strongest, plus its route. The score is taken 
 less (90 %). Weak signals count only when the window holds at least 20 requests and at least
 `min_error_percent` (30) of them were refused, so a busy API client with a few errors scores
 nothing. No weak signal reaches the ban score alone, and a ban needs `min_signals` (2) kinds.
+**`app` alone never bans**, whatever the settings: at least one signal must be the edge's own.
 
 Total request rate, the user agent and a single 4xx are never a reason. 5xx answers, CORS preflights,
 a sleeping environment's wake page and refusals by custom rules give no points. Open SSE streams and
@@ -598,12 +601,68 @@ fields keep their value):
 | `min_signals`, `min_error_percent` | 2, 30 | see above |
 | `weights` | the table above | 0–50 points by signal; 0 turns one off |
 | `allow_ips` | empty | up to 100 addresses or CIDRs that are never judged, limited or banned |
+| `app_events_off` | empty | event types of the application that do not count |
 | `exempt_paths` | empty | up to 32 literal paths (a prefix when it ends with `/`) that are neither judged nor refused: health checks, webhooks |
 
 An office, a school or a mobile carrier can share one address. Requests that succeed do not protect
 it from strong signals: one person scanning from it can get it banned. Put such addresses in
 `allow_ips`, or stay in `observe`. An integration that keeps running over many routes with a dead key
 and also gets 404s looks like a scan; raise `min_signals` to 4 or `ban_score` to avoid that.
+
+### Events from the application
+
+An application knows what the edge cannot see: the third throwaway account from one address, an
+invitation limit reached, a model called without the plan for it. Its server can say so:
+
+`POST /_berth/security-events` on the application's own hostname, one event or a list of up to 50:
+
+```json
+{"id":"01J…","at":"2027-01-02T10:00:00Z","type":"signup_abuse","client_ip":"203.0.113.66","severity":"high","count":1}
+```
+
+| Field | |
+|---|---|
+| `id` | unique for the event, 1–64 of letters, digits and `._:-`; the same one counts once |
+| `at` | at most 5 minutes off, or the event is ignored |
+| `type` | `captcha_abuse`, `login_failure`, `signup_abuse`, `invite_limit`, `account_anomaly`, `plan_violation` |
+| `client_ip` | the visitor: `CF-Connecting-IP` behind Cloudflare, otherwise the last address in `X-Forwarded-For` |
+| `severity` | `low`, `medium`, `high`: 1, 3 or 6 times the weight of `app`, so 2, 6 or 12 points |
+| `count` | 1–100, default 1 |
+
+There is no field for an account, a mail address or text, and an unknown field is refused (`400`).
+
+**Key.** Made per environment in the detection settings (**App events**) or with `berth waf
+event-key-create`; shown once, sealed with the organization's key. Every container the environment
+starts after that gets the newest one as `BERTH_SECURITY_EVENTS_KEY` (`<key id>.<secret>`), redacted
+in its logs. Two can be valid at a time. To rotate: create the second, redeploy, delete the first.
+A preview has its own keys and never gets production's. The nodes get the keys with the routes, over
+mTLS.
+
+**Signature.** `Berth-Signature: t=<unix>,k=<key id>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`.
+`reportSecurityEvents` of `@evumi/berth` does all of this.
+
+| Answer | |
+|---|---|
+| `202 {accepted, ignored}` | ignored: too old, a type that is off, or an address that is never judged |
+| `400 invalid`, `413 too_large` | not an event; over 16 KiB |
+| `401 bad_signature`, `401 stale_signature` | wrong key, changed body or another environment's key; `t` more than 5 minutes off or before this node's agent started |
+| `404` | detection is off or the environment has no key |
+| `429 rate_limited` | over 20 events a second per key (100 at once); send again with the same IDs |
+
+- **Scope.** The host names the environment and the key must be that environment's. A body cannot
+  name an organization, project or environment. The event scores there and nowhere else.
+- **Replay.** A node remembers the IDs of an environment (10,000) for as long as their signature is
+  valid, and refuses events when it has no room, rather than count one twice. Signatures from before
+  the agent started are refused, since it no longer knows their IDs.
+- **All nodes.** The node that takes an event passes it through the panel to the other ingress
+  nodes; each counts it once, also when it is replayed there. Without the panel, or on an older
+  agent, it counts only where it arrived.
+- **A stolen key** can raise the score of any address in one environment, up to 80 points. In
+  `enforce` that alone limits the address to `limit_rpm`; it turns into a ban only when the edge also
+  sees refused requests from that address. Delete the key to end it.
+
+A detection names the types of the events that counted, never their IDs. The call leaves the server
+and comes back through the public hostname, so a CDN's bot challenge in front of it can stop it.
 
 ### Bans on several nodes
 
@@ -645,8 +704,7 @@ Deleting the environment, service or project a ban started in deletes the ban to
 ### What it cannot see
 
 - **Requests that succeed.** Two sign-ups with throwaway mail and 200 answers on a chat endpoint look
-  like a customer. Only the application knows better; the design for its reports is in
-  [proposals/waf-app-security-events.md](proposals/waf-app-security-events.md) and is not built.
+  like a customer. Only the application knows better, and it has to say so (above).
 - One refused request repeated: a client that only calls a paid model it has no plan for reaches
   observe, no more.
 - Applications that answer 200 for everything, such as an SPA fallback: no status, no signal.

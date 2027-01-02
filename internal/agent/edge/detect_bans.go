@@ -206,6 +206,10 @@ func (q *detReports) put(d core.WAFDetection, now time.Time) {
 		q.orgs[d.OrgID]++
 	}
 	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *detReports) signal() {
 	select {
 	case q.ready <- struct{}{}:
 	default:
@@ -278,8 +282,9 @@ func (s *Server) DetectionsReady() <-chan struct{} { return s.detect.reports.rea
 // DetectionReport collects what to tell the panel; nil when there is nothing. If it cannot be
 // sent, ReturnDetectionReport takes it back.
 func (s *Server) DetectionReport() *core.WAFDetectionReport {
-	r := &core.WAFDetectionReport{SentAt: s.cfg.Now().UTC(), Detections: s.detect.reports.due(s.cfg.Now(), core.WAFMaxReportDetections), Hits: s.detect.bans.takeHits(core.WAFMaxReportHits)}
-	if len(r.Detections) == 0 && len(r.Hits) == 0 {
+	r := &core.WAFDetectionReport{SentAt: s.cfg.Now().UTC(), Detections: s.detect.reports.due(s.cfg.Now(), core.WAFMaxReportDetections), Hits: s.detect.bans.takeHits(core.WAFMaxReportHits),
+		Events: s.detect.events.take(s.cfg.Now(), core.WAFMaxReportEvents)}
+	if len(r.Detections) == 0 && len(r.Hits) == 0 && len(r.Events) == 0 {
 		return nil
 	}
 	return r
@@ -290,6 +295,7 @@ func (s *Server) ReturnDetectionReport(r *core.WAFDetectionReport) {
 		return
 	}
 	s.detect.bans.returnHits(r.Hits)
+	s.detect.events.giveBack(r.Events)
 	q := &s.detect.reports
 	q.mu.Lock()
 	defer q.mu.Unlock()
