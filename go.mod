@@ -229,3 +229,6 @@ require (
 )
 
 replace github.com/evumi/berth/cli => ./cli
+
+// Each field of a request is collected once in a phase, not once for every rule: see its README.
+replace github.com/corazawaf/coraza/v3 => ./third_party/coraza

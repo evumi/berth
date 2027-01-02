@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -462,7 +463,8 @@ func (e *Engine) inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 	tx.ProcessURI(r.URI, r.Method, r.Protocol)
 	tx.SetServerName(r.Host)
 	tx.AddRequestHeader("Host", r.Host)
-	for k, vs := range r.Headers {
+	for _, k := range slices.Sorted(maps.Keys(r.Headers)) { // the same request, the same verdict
+		vs := r.Headers[k]
 		if strings.EqualFold(k, "Host") || strings.EqualFold(k, truncatedHeader) {
 			continue
 		}

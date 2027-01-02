@@ -55,7 +55,7 @@ on):
   that name from a client is dropped.
 
 The inspection timeout is the budget of a request without a body; each KiB of inspected body
-(rounded up) adds 20 ms to it (an inspection takes ~5 ms per KiB of JSON on a slow shared 2 vCPU node at
+(rounded up) adds 20 ms to it (an inspection takes ~3 ms per KiB of JSON on a slow shared 2 vCPU node at
 paranoia level 1). With one fixed value a body padded to a few KiB timed out, which fail-open
 passes uninspected and fail-closed refuses. Receiving the body prefix does not hold an inspection
 slot: up to 256 requests may be buffering at once, 192 of them one organization's (past either
@@ -546,8 +546,12 @@ decides whether the pattern matches at all, and runs Go's regexp engine only whe
 automaton decides the same language: `TestRxAgreesWithRegexp` compares both over every pattern of
 CRS, and `FuzzRx` over arbitrary ones. It is not Coraza's `SecRxPreFilter`, which skips some
 patterns that match. Its states are kept, at most 128 KiB a pattern; a text that needs more is read
-by Go's engine. An inspection of 1 KB of JSON costs about a ninth of what it did
-(`BenchmarkInspectBody`: 11.1 to 1.25 ms on an Apple M4).
+by Go's engine.
+
+**Fields once in a phase.** Coraza collected and looked up every field again for each rule. The copy
+in `third_party/coraza` does it once in a phase; its README has this and the other changes (two
+detection gaps of upstream, and verdicts that changed from run to run) and how to update. With both, an inspection of 1 KB of JSON takes 0.6 ms
+instead of 11.1 (`BenchmarkInspectBody`, Apple M4).
 
 **Under load, only what can still finish.** A request that has waited for its place starts only if
 the rest of its budget covers what bodies of its size have been taking (a moving average) and a

@@ -145,7 +145,7 @@ const (
 	// inspected instead of immediately failing closed (503) or silently bypassing (fail-open).
 	wafQueueMax = 256
 	// wafPerKiB is the inspection time allowed per KiB of body on top of the configured
-	// timeout: an inspection takes ~5 ms per KiB of JSON on a slow shared 2 vCPU node at paranoia
+	// timeout: an inspection takes ~3 ms per KiB of JSON on a slow shared 2 vCPU node at paranoia
 	// level 1, and shares the CPU with the others.
 	wafPerKiB = 20 * time.Millisecond
 )
@@ -201,7 +201,7 @@ func (s *Server) setWAFCapacity(c int64) {
 	s.wafLarge.wake()
 }
 
-// wafLargeBody is the inspected size from which a body counts as large. It takes some twenty
+// wafLargeBody is the inspected size from which a body counts as large. It takes some ten
 // milliseconds of CPU on a slow node.
 const wafLargeBody = 4 << 10
 
