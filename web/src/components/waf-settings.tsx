@@ -292,7 +292,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   }
 
   return <Card>
-      <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={t.description} />
+      <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={tab === 'detection' ? undefined : t.description} />
       <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
         {!view.platform_enabled && tab !== 'detection' && <Callout>{t.platformOff}</Callout>}
         {view.rules_warning && <Callout tone="warn">{view.rules_warning}</Callout>}

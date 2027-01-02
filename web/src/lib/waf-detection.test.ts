@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, detectionsQuery, signalSummary, timeLeft, type WAFDetectionPolicy } from './waf-detection'
+import { banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, detectionsQuery, signalSummary, timeLeft, topSignals, type WAFDetectionPolicy } from './waf-detection'
 
 const NOW = Date.parse('2027-01-02T00:00:00Z')
 const ban = { level: 'ban' as const, shadow: false, released_at: undefined, expires_at: '2027-01-02T00:15:00Z' }
@@ -56,4 +56,10 @@ describe('advanced form', () => {
     expect(detectionsQuery({ env: 'env_1', level: 'ban', active: true }, 'wdt_9')).toBe('?env=env_1&level=ban&active=1&before=wdt_9&limit=20')
     expect(detectionsQuery({ level: '' })).toBe('?limit=20')
   })
+})
+
+it('keeps the heaviest signals and counts the rest', () => {
+  const s = [{ kind: 'auth', count: 9, points: 18 }, { kind: 'probe', count: 12, points: 80 }, { kind: 'routes', count: 10, points: 20 }]
+  expect(topSignals(s)).toEqual({ top: [s[1], s[2]], rest: 1 })
+  expect(topSignals([])).toEqual({ top: [], rest: 0 })
 })

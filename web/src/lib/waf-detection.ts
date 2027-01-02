@@ -84,6 +84,12 @@ export function timeLeft(expiresAt: string | undefined, now: number): { h: numbe
   return { h: Math.floor(total / 3600), m: Math.floor((total % 3600) / 60), s: total % 60 }
 }
 
+/** The heaviest signals for a table cell, and how many more there are. */
+export function topSignals(signals: WAFDetection['signals'], n = 2): { top: WAFDetection['signals']; rest: number } {
+  const sorted = [...signals].sort((a, b) => b.points - a.points)
+  return { top: sorted.slice(0, n), rest: Math.max(0, sorted.length - n) }
+}
+
 /** "Scanner paths ×12, 401/403 ×9", the heaviest signal first. */
 export function signalSummary(signals: WAFDetection['signals'], names: Record<string, string>, join = ', '): string {
   return [...signals]

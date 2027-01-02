@@ -42,7 +42,7 @@ export const wafAPI = {
  project: (org: string, project: string) => request<WAFProjectView>(root(org, project)),
  putProject: (org: string, project: string, body: Partial<WAFSettings>) => request<WAFProjectView>(root(org, project), { method: 'PUT', body }),
  putDetection: (org: string, project: string, kind: 'production' | 'previews', detection: Partial<WAFDetectionPolicy>) => request<WAFProjectView>(root(org, project), { method: 'PUT', body: { [kind]: { detection } } }),
- detections: (org: string, project: string, filters: WAFDetectionFilters, before: string) => request<WAFDetectionPage>(`${root(org, project)}/detections${detectionsQuery(filters, before)}`),
+ detections: (org: string, project: string, filters: WAFDetectionFilters, before: string, limit: number) => request<WAFDetectionPage>(`${root(org, project)}/detections${detectionsQuery(filters, before, limit)}`),
  releaseBan: (org: string, project: string, id: string) => request<WAFDetection>(`${root(org, project)}/detections/${encodeURIComponent(id)}/release`, { method: 'POST' }),
  stats: (org:string,project:string) => request<{total:number;blocked:number;logged:number;blocked_requests?:number;logged_requests?:number}>(`${root(org,project)}/stats`),
  trend: (org: string, project: string, range: '7d' | '30d' | '90d' | '180d' | '1y' | '3y' = '30d') =>

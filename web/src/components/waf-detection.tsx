@@ -1,12 +1,12 @@
 import * as React from 'react'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronRight } from 'lucide-react'
+import { SlidersHorizontal } from 'lucide-react'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { ApiError } from '@/lib/api'
 import { q as queries } from '@/lib/queries'
 import { wafAPI, type WAFProjectView } from '@/lib/waf'
 import {
-  DETECTION_NUMBERS, WAF_MAX_WEIGHT, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, timeLeft,
+  DETECTION_NUMBERS, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, timeLeft, topSignals,
   type DetectionForm, type DetectionNumber, type WAFDetection, type WAFDetectionFilters, type WAFDetectionLevel, type WAFDetectionMode, type WAFDetectionNode, type WAFDetectionPolicy,
 } from '@/lib/waf-detection'
 import { ErrorState, Segmented } from './common'
@@ -15,31 +15,35 @@ import { can, useOrgRole } from './shell'
 import { toastError } from './toast-error'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
-import { Field, Input, NativeSelect, Textarea } from './ui/input'
+import { DataTable, columnHelper } from './ui/data-table'
+import { Dialog, DialogContent } from './ui/dialog'
+import { Tooltip } from './ui/menu'
 import { Callout, Skeleton, toast } from './ui/feedback'
+import { Field, Input, NativeSelect, Textarea } from './ui/input'
+import { Pagination, useCursorPagination } from './ui/pagination'
+import { TabCount } from './ui/tabs'
 
 type Kind = 'production' | 'previews'
 const MODES: WAFDetectionMode[] = ['off', 'observe', 'enforce']
 const LEVELS: WAFDetectionLevel[] = ['observe', 'limit', 'ban']
+// Few enough that the modes, the list and its pager share one laptop screen.
+const PAGE = 5
+const MAX_BANS = 200
 
-/** The Attack detection tab: each environment kind's mode and tuning, the bans in force, and what was seen. */
+/** The Attack detection tab: each environment kind's mode, and one list of bans in force or of what was seen. */
 export function WAFDetectionPanel({ org, project, view, writable }: { org: string; project: string; view: WAFProjectView; writable: boolean }) {
-  const T = useT(), t = T.extensions.waf.detection
   const owner = can(useOrgRole(org), 'owner')
-  const active = useDetections(org, project, { active: true })
+  const active = useDetections(org, project, { active: true }, MAX_BANS)
   const policies = (['production', 'previews'] as const).map((kind) => [kind, view.settings[kind].detection] as const)
   const guarding = policies.some(([, p]) => p && p.mode !== 'off')
 
-  return <div className="flex flex-col gap-6">
-    <div className="flex flex-col gap-3">
-      <p className="max-w-[70ch] font-desc text-sm text-description">{t.intro}</p>
-      {/* The node notes say the same by name. */}
-      {active.isError && view.detection_warning && <Callout tone="warn">{view.detection_warning}</Callout>}
-      {guarding && <NodeNotes nodes={active.data?.pages[0]?.nodes ?? []} />}
-    </div>
-    <div className="divide-y divide-border-light border-y border-border-light">
+  return <div className="flex flex-col gap-4">
+    <div className="grid gap-x-8 gap-y-4 lg:grid-cols-2">
       {policies.map(([kind, policy]) => policy && <EnvPolicy key={kind} org={org} project={project} kind={kind} policy={policy} writable={writable} owner={owner} />)}
     </div>
+    {/* The node notes say the same by name. */}
+    {active.isError && view.detection_warning && <Callout tone="warn">{view.detection_warning}</Callout>}
+    {guarding && <NodeNotes nodes={active.data?.pages[0]?.nodes ?? []} />}
     <Detections org={org} project={project} writable={writable} owner={owner} active={active} />
   </div>
 }
@@ -53,7 +57,7 @@ function NodeNotes({ nodes }: { nodes: WAFDetectionNode[] }) {
     { state: 'offline', tone: 'warn', title: t.offlineTitle, body: t.offline },
     { state: 'syncing', tone: 'info', title: t.syncingTitle, body: t.syncing },
   ] as const
-  return <>{notes.map((n) => { const names = named(n.state); return names && <Callout key={n.state} tone={n.tone} title={n.title(names)}>{n.body}</Callout> })}</>
+  return <>{notes.map((n) => { const names = named(n.state); return names && <Callout key={n.state} tone={n.tone}><span className="font-medium">{n.title(names)}</span>{t.sep}{n.body}</Callout> })}</>
 }
 
 function useNodeName() {
@@ -76,33 +80,36 @@ function useSaveDetection(org: string, project: string, kind: Kind) {
 function EnvPolicy({ org, project, kind, policy, writable, owner }: { org: string; project: string; kind: Kind; policy: WAFDetectionPolicy; writable: boolean; owner: boolean }) {
   const T = useT(), t = T.extensions.waf.detection
   const [confirming, setConfirming] = React.useState(false)
+  const [editing, setEditing] = React.useState(false)
   const save = useSaveDetection(org, project, kind)
   const setMode = (mode: WAFDetectionMode) => save.mutate({ mode }, { onSuccess: () => setConfirming(false), onError: (e) => toastError(T, e) })
   const name = t[kind]
-  return <section className="flex flex-col gap-2 py-4" aria-labelledby={`waf-detection-${kind}`}>
-    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-      <h4 id={`waf-detection-${kind}`} className="text-base font-medium text-title">{name}</h4>
-      <fieldset disabled={!writable || save.isPending} className="min-w-0 disabled:opacity-60">
+  return <section className="flex flex-col gap-1.5" aria-labelledby={`waf-detection-${kind}`}>
+    <div className="flex flex-wrap items-center gap-2">
+      <h4 id={`waf-detection-${kind}`} className="mr-auto text-base font-medium text-title">{name}</h4>
+      <fieldset disabled={!writable || save.isPending} className="min-w-0 disabled:opacity-60 max-sm:order-last max-sm:w-full">
         <Segmented size="sm" aria-label={t.modeLabel(name)} value={policy.mode} options={MODES.map((m) => ({ value: m, label: t.modes[m] }))}
           onChange={(mode) => { if (mode === policy.mode) return; if (mode === 'enforce') setConfirming(true); else setMode(mode) }} />
       </fieldset>
+      <Tooltip content={t.advanced}><Button type="button" size="icon-sm" aria-label={t.settingsTitle(name)} onClick={() => setEditing(true)}><SlidersHorizontal /></Button></Tooltip>
     </div>
-    <p className="font-desc text-sm text-description">{t.modeHint[policy.mode]}</p>
-    <details className="group">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-xs py-1 text-sm font-medium text-subtitle hover:text-title [&::-webkit-details-marker]:hidden">
-        <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />{t.advanced}
-      </summary>
-      {/* A saved or externally changed policy starts the form over; the mode is not part of it. */}
-      <Advanced key={JSON.stringify({ ...policy, mode: undefined })} org={org} project={project} kind={kind} policy={policy} writable={writable} owner={owner} />
-    </details>
+    <p className="font-desc text-xs text-description">{t.modeHint[policy.mode]}</p>
     <ConfirmDialog open={confirming} onOpenChange={setConfirming} title={t.enforceTitle(name)} body={t.enforceBody(policy.ban_minutes, policy.max_ban_minutes)}
       confirmLabel={t.enforceConfirm} loading={save.isPending} onConfirm={() => setMode('enforce')} />
+    <Dialog open={editing} onOpenChange={setEditing}>
+      {editing && <PolicyDialog org={org} project={project} kind={kind} policy={policy} writable={writable} owner={owner} onSaved={() => setEditing(false)} />}
+    </Dialog>
   </section>
 }
 
-function Advanced({ org, project, kind, policy, writable, owner }: { org: string; project: string; kind: Kind; policy: WAFDetectionPolicy; writable: boolean; owner: boolean }) {
+type Group = 'limits' | 'weights' | 'exceptions'
+const groupOf = (field: string): Group => field.startsWith('weights') ? 'weights' : field === 'allow_ips' || field === 'exempt_paths' ? 'exceptions' : 'limits'
+
+/** The tuning of one environment kind, in three short groups instead of one long form. */
+function PolicyDialog({ org, project, kind, policy, writable, owner, onSaved }: { org: string; project: string; kind: Kind; policy: WAFDetectionPolicy; writable: boolean; owner: boolean; onSaved: () => void }) {
   const T = useT(), t = T.extensions.waf.detection
   const [form, setForm] = React.useState(() => detectionForm(policy))
+  const [group, setGroup] = React.useState<Group>('limits')
   const [apiError, setApiError] = React.useState<{ field: string; message: string } | null>(null)
   const save = useSaveDetection(org, project, kind)
   const errors = detectionFormErrors(form)
@@ -111,75 +118,88 @@ function Advanced({ org, project, kind, policy, writable, owner }: { org: string
   const update = (p: Partial<DetectionForm>) => { setForm((f) => ({ ...f, ...p })); setApiError(null) }
   const id = (field: string) => `waf-detection-${kind}-${field.replace('.', '-')}`
   const errorOf = (field: string) => errors[field] ? t.range(...errors[field]) : apiError?.field === field ? apiError.message : undefined
+  // The field can be in a group that is not shown.
+  const reveal = (field: string) => { setGroup(groupOf(field)); window.setTimeout(() => document.getElementById(id(field))?.focus(), 0) }
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
     const first = Object.keys(errors)[0]
-    if (first) { document.getElementById(id(first))?.focus(); return }
+    if (first) { reveal(first); return }
     if (!dirty) return
     setApiError(null)
     save.mutate(patch, {
+      onSuccess: onSaved,
       onError: (err) => {
         const found = err instanceof ApiError && err.status === 422 ? detectionError(err.message, err.field) : null
-        if (found) setApiError(found)
-        else toastError(T, err)
+        if (!found) { toastError(T, err); return }
+        setApiError(found)
+        reveal(found.field)
       },
     })
   }
   const number = (key: DetectionNumber) => <Field key={key} label={t[key]} htmlFor={id(key)} error={errorOf(key)} className="justify-between">
-    <Input id={id(key)} type="number" inputMode="numeric" className="font-mono" min={DETECTION_NUMBERS[key][0]} max={DETECTION_NUMBERS[key][1]} disabled={!writable}
+    <Input id={id(key)} inputMode="numeric" className="font-mono" disabled={!writable}
       aria-invalid={!!errorOf(key) || undefined} value={form.numbers[key]} onChange={(e) => update({ numbers: { ...form.numbers, [key]: e.target.value } })} />
   </Field>
   const list = (key: 'allow_ips' | 'exempt_paths', label: string, hint: string, placeholder: string) => <Field label={label} htmlFor={id(key)} hint={hint} error={errorOf(key)}>
-    <Textarea id={id(key)} className="font-mono" rows={3} spellCheck={false} placeholder={placeholder} disabled={!writable} aria-invalid={!!errorOf(key) || undefined}
+    <Textarea id={id(key)} className="font-mono" rows={4} spellCheck={false} placeholder={placeholder} disabled={!writable} aria-invalid={!!errorOf(key) || undefined}
       value={form[key]} onChange={(e) => update({ [key]: e.target.value })} />
   </Field>
-  const group = (label: string, children: React.ReactNode, hint?: string, error?: string) => <fieldset className="flex min-w-0 flex-col gap-2">
-    <legend className="mb-2 text-sm font-medium text-title">{label}</legend>
-    {hint && <p className="font-desc text-sm text-description">{hint}</p>}
-    {children}
-    {error && <p className="font-desc text-sm text-danger-fg" role="alert">{error}</p>}
-  </fieldset>
+  const row = (label: string, children: React.ReactNode) => <fieldset className="min-w-0"><legend className="mb-2 text-sm font-medium text-title">{label}</legend><div className="grid grid-cols-3 gap-3">{children}</div></fieldset>
   const known = apiError && (apiError.field in DETECTION_NUMBERS || ['ban_scope', 'weights', 'allow_ips', 'exempt_paths'].includes(apiError.field))
+  const formId = `waf-detection-${kind}-form`
 
-  return <form noValidate onSubmit={submit} className="flex flex-col gap-5 pb-1 pt-3">
-    <Field label={t.banScope} htmlFor={id('ban_scope')} hint={owner ? undefined : t.ownerOnly} error={errorOf('ban_scope')} className="sm:max-w-xs">
-      <NativeSelect id={id('ban_scope')} value={form.ban_scope} disabled={!writable || (!owner && policy.ban_scope === 'organization')} onChange={(e) => update({ ban_scope: e.target.value as DetectionForm['ban_scope'] })}>
-        <option value="environment">{t.scopes.environment}</option>
-        <option value="project">{t.scopes.project}</option>
-        <option value="organization" disabled={!owner}>{t.scopes.organization}</option>
-      </NativeSelect>
-    </Field>
-    {group(t.scores, <div className="grid grid-cols-3 gap-3">{number('observe_score')}{number('limit_score')}{number('ban_score')}</div>)}
-    <div className="flex flex-col gap-2">
-      <div className="grid gap-3 sm:grid-cols-3">{number('limit_rpm')}{number('min_signals')}{number('min_error_percent')}</div>
-      <p className="font-desc text-sm text-description">{t.minErrorHint}</p>
-    </div>
-    {group(t.durations, <div className="grid grid-cols-3 gap-3">{number('ban_minutes')}{number('repeat_ban_minutes')}{number('max_ban_minutes')}</div>)}
-    {group(t.weights, <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">{WAF_SIGNALS.map((signal) => {
-      const key = `weights.${signal}`
-      return <Field key={signal} label={t.signals[signal]} htmlFor={id(key)} error={errorOf(key)} className="justify-between">
-        <Input id={id(key)} type="number" inputMode="numeric" className="font-mono" min={0} max={WAF_MAX_WEIGHT} disabled={!writable} aria-invalid={!!errorOf(key) || undefined}
-          value={form.weights[signal]} onChange={(e) => update({ weights: { ...form.weights, [signal]: e.target.value } })} />
-      </Field>
-    })}</div>, t.weightsHint, apiError?.field === 'weights' ? apiError.message : undefined)}
-    <div className="grid gap-3 sm:grid-cols-2">
-      {list('allow_ips', t.allow_ips, t.allowHint, '203.0.113.0/24')}
-      {list('exempt_paths', t.exempt_paths, t.exemptHint, '/healthz')}
-    </div>
-    {apiError && !known && <Callout tone="danger">{apiError.message}</Callout>}
-    {writable && <div className="flex justify-end"><Button type="submit" variant="primary" disabled={!dirty} loading={save.isPending}>{t.save}</Button></div>}
-  </form>
+  return <DialogContent title={t.settingsTitle(t[kind])} className="sm:max-w-[600px]"
+    footer={writable && <Button type="submit" form={formId} variant="primary" disabled={!dirty} loading={save.isPending}>{t.save}</Button>}>
+    <form id={formId} noValidate onSubmit={submit} className="flex flex-col gap-5 pt-1">
+      <Segmented size="sm" aria-label={t.settingsTitle(t[kind])} className="self-start" value={group} onChange={setGroup}
+        options={(['limits', 'weights', 'exceptions'] as const).map((g) => ({ value: g, label: t.settingsGroups[g] }))} />
+      {group === 'limits' && <>
+        <Field label={t.banScope} htmlFor={id('ban_scope')} hint={owner ? undefined : t.ownerOnly} error={errorOf('ban_scope')}>
+          <NativeSelect id={id('ban_scope')} value={form.ban_scope} disabled={!writable || (!owner && policy.ban_scope === 'organization')} onChange={(e) => update({ ban_scope: e.target.value as DetectionForm['ban_scope'] })}>
+            <option value="environment">{t.scopes.environment}</option>
+            <option value="project">{t.scopes.project}</option>
+            <option value="organization" disabled={!owner}>{t.scopes.organization}</option>
+          </NativeSelect>
+        </Field>
+        {row(t.scores, <>{number('observe_score')}{number('limit_score')}{number('ban_score')}</>)}
+        {row(t.durations, <>{number('ban_minutes')}{number('repeat_ban_minutes')}{number('max_ban_minutes')}</>)}
+        <div className="flex flex-col gap-2">
+          <div className="grid gap-3 sm:grid-cols-3">{number('limit_rpm')}{number('min_signals')}{number('min_error_percent')}</div>
+          <p className="font-desc text-sm text-description">{t.minErrorHint}</p>
+        </div>
+      </>}
+      {group === 'weights' && <div className="flex flex-col gap-3">
+        <p className="font-desc text-sm text-description">{t.weightsHint}</p>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">{WAF_SIGNALS.map((signal) => {
+          const key = `weights.${signal}`
+          return <Field key={signal} label={t.signals[signal]} htmlFor={id(key)} error={errorOf(key)} className="justify-between">
+            <Input id={id(key)} inputMode="numeric" className="font-mono" disabled={!writable} aria-invalid={!!errorOf(key) || undefined}
+              value={form.weights[signal]} onChange={(e) => update({ weights: { ...form.weights, [signal]: e.target.value } })} />
+          </Field>
+        })}</div>
+        {apiError?.field === 'weights' && <p className="font-desc text-sm text-danger-fg" role="alert">{apiError.message}</p>}
+      </div>}
+      {group === 'exceptions' && <>
+        {list('allow_ips', t.allow_ips, t.allowHint, '203.0.113.0/24')}
+        {list('exempt_paths', t.exempt_paths, t.exemptHint, '/healthz')}
+      </>}
+      {apiError && !known && <Callout tone="danger">{apiError.message}</Callout>}
+    </form>
+  </DialogContent>
 }
 
 // ---------- bans and detections ----------
 
-function useDetections(org: string, project: string, filters: WAFDetectionFilters) {
+function useDetections(org: string, project: string, filters: WAFDetectionFilters, limit: number) {
   return useInfiniteQuery({
-    queryKey: ['waf-detections', org, project, filters],
-    queryFn: ({ pageParam }) => wafAPI.detections(org, project, filters, pageParam),
+    queryKey: ['waf-detections', org, project, filters, limit],
+    queryFn: async ({ pageParam }) => {
+      const page = await wafAPI.detections(org, project, filters, pageParam, limit)
+      return { ...page, next: page.next_before ?? '' }
+    },
     initialPageParam: '',
-    getNextPageParam: (last) => last.next_before || undefined,
+    getNextPageParam: (last) => last.next || undefined,
     refetchInterval: 10000,
   })
 }
@@ -195,18 +215,33 @@ function useNow(ticking: boolean) {
   return now
 }
 
+const col = columnHelper<WAFDetection>()
+const signalCol = columnHelper<WAFDetection['signals'][number]>()
+
 function Detections({ org, project, writable, owner, active }: { org: string; project: string; writable: boolean; owner: boolean; active: ReturnType<typeof useDetections> }) {
-  const T = useT(), t = T.extensions.waf.detection, qc = useQueryClient()
+  const T = useT(), t = T.extensions.waf.detection, lang = useLang(), qc = useQueryClient()
   const [env, setEnv] = React.useState(''), [level, setLevel] = React.useState<WAFDetectionLevel | ''>('')
-  const recent = useDetections(org, project, { env, level })
+  const recent = useDetections(org, project, { env, level }, PAGE)
+  // A poll in the background must not swallow a click on Next: only loading a page counts.
+  const history = useCursorPagination({ ...recent, isFetching: recent.isFetchingNextPage }, `${org} ${project} ${env} ${level}`)
   const envs = useQuery(queries.environments(org, project))
   const services = useQuery(queries.services(org, project))
   const nodeName = useNodeName()
-  const loaded = active.data?.pages.flatMap((p) => p.items) ?? []
+  const loaded = active.data?.pages[0]?.items ?? []
   const now = useNow(loaded.length > 0)
   // A ban that ran out between two polls leaves the list at once.
   const bans = loaded.filter((d) => banActive(d, now))
-  const items = recent.data?.pages.flatMap((p) => p.items) ?? []
+  // Opens on the bans when there are any; an environment that only observes never has one.
+  const [chosen, setChosen] = React.useState<'bans' | 'recent' | null>(null)
+  const settled = !active.isPending
+  const hadBans = bans.length > 0
+  React.useEffect(() => { if (settled) setChosen((c) => c ?? (hadBans ? 'bans' : 'recent')) }, [settled, hadBans])
+  const view = chosen ?? 'bans'
+  const [banPage, setBanPage] = React.useState(0)
+  const lastBanPage = Math.max(0, Math.ceil(bans.length / PAGE) - 1)
+  const page = Math.min(banPage, lastBanPage)
+
+  const [openId, setOpenId] = React.useState<string | null>(null)
   const [releasing, setReleasing] = React.useState<WAFDetection | null>(null)
   const release = useMutation({
     mutationFn: (d: WAFDetection) => wafAPI.releaseBan(org, project, d.id),
@@ -216,75 +251,112 @@ function Detections({ org, project, writable, owner, active }: { org: string; pr
   })
   const envName = (id: string) => envs.data?.items.find((e) => e.id === id)?.name ?? (envs.data ? t.unknown : id)
   const serviceName = (id: string) => services.data?.items.find((s) => s.id === id)?.name ?? (services.data ? t.unknown : id)
-  const names = { env: envName, service: serviceName, node: nodeName }
+  const left = (d: WAFDetection) => { const l = timeLeft(d.expires_at, now); return t.left(l.h, l.m, l.s) }
+  const canRelease = (d: WAFDetection) => writable && banActive(d, now) && (d.scope !== 'organization' || owner)
+  const opened = openId ? [...bans, ...history.items].find((d) => d.id === openId) : undefined
 
-  return <>
-    <section className="flex flex-col gap-3" aria-labelledby="waf-bans-title">
-      <h4 id="waf-bans-title" className="flex items-baseline gap-2 text-md font-medium text-title">{t.bans}{bans.length > 0 && <span className="text-sm font-normal tabular-nums text-description">{bans.length}{active.hasNextPage ? '+' : ''}</span>}</h4>
-      {active.isPending ? <Skeleton className="h-16 w-full rounded" />
-        : active.isError && !active.data ? <ErrorState error={active.error} onRetry={() => active.refetch()} />
-          : bans.length === 0 ? <p className="rounded-lg border border-border-light px-4 py-6 text-center font-desc text-sm text-description">{t.bansEmpty}</p>
-            : <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="waf-bans">{bans.map((d) => <Row key={d.id} d={d} now={now} names={names} ban
-              action={writable && <Button type="button" size="sm" disabled={d.scope === 'organization' && !owner} title={d.scope === 'organization' && !owner ? t.ownerOnly : undefined} aria-label={t.releaseFor(d.client)} onClick={() => setReleasing(d)}>{t.release}</Button>} />)}</ul>}
-      {active.hasNextPage && <Button type="button" className="self-start" loading={active.isFetchingNextPage} onClick={() => void active.fetchNextPage()}>{t.more}</Button>}
-    </section>
+  const client = col.accessor('client', {
+    header: t.columns.client,
+    // The button makes the row's detail reachable by keyboard; the whole row opens it by pointer.
+    cell: (c) => <Button type="button" variant="link" className="font-mono text-sm no-underline hover:underline">{c.getValue()}</Button>,
+  })
+  const reason = col.accessor('signals', {
+    header: t.columns.reason,
+    cell: (c) => {
+      const d = c.row.original, { top, rest } = topSignals(d.signals)
+      return <span className="whitespace-nowrap text-sm text-body">{d.foreign ? t.foreign : <>{signalSummary(top, t.signals, t.signalJoin)}{rest > 0 && <span className="text-description"> {t.more(rest)}</span>}</>}</span>
+    },
+  })
+  const where = col.accessor('environment_id', {
+    header: t.columns.where,
+    cell: (c) => <span className="block max-w-[220px] truncate font-desc text-sm text-description">{c.row.original.foreign ? t.wide.organization : `${envName(c.getValue())} · ${c.row.original.host}`}</span>,
+  })
+  const banColumns = [client, reason, where,
+    col.accessor('expires_at', { header: t.columns.left, cell: (c) => <span className="whitespace-nowrap font-desc text-sm tabular-nums text-subtitle">{left(c.row.original)}</span> }),
+    ...(writable ? [col.display({ id: 'action', header: () => <span className="sr-only">{t.release}</span>, cell: (c) => {
+      const d = c.row.original
+      const button = <Button type="button" size="sm" disabled={!canRelease(d)} aria-label={t.releaseFor(d.client)} onClick={(e) => { e.stopPropagation(); setReleasing(d) }}>{t.release}</Button>
+      // A disabled button gets no pointer events; the span carries the reason.
+      return <div className="flex justify-end">{canRelease(d) ? button : <Tooltip content={t.ownerOnly}><span tabIndex={0}>{button}</span></Tooltip>}</div>
+    } })] : []),
+  ]
+  const recentColumns = [client,
+    col.accessor('level', { header: t.columns.level, cell: (c) => <LevelBadge d={c.row.original} /> }),
+    reason, where,
+    col.accessor('updated_at', { header: t.columns.at, cell: (c) => <Tooltip content={fmtDateTime(lang, c.getValue())}><time dateTime={c.getValue()} className="whitespace-nowrap font-desc text-sm text-description">{relTime(lang, c.getValue(), now)}</time></Tooltip> }),
+  ]
+  const meta = { signals: { hideOnMobile: true }, environment_id: { className: 'max-lg:hidden' }, action: { className: 'w-0', hideOnMobile: true } }
+  const empty = (text: string) => <p className="rounded-lg border border-border-light px-4 py-8 text-center font-desc text-sm text-description">{text}</p>
 
-    <section className="flex flex-col gap-3" aria-labelledby="waf-recent-title">
-      <h4 id="waf-recent-title" className="text-md font-medium text-title">{t.recent}</h4>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label={t.level} htmlFor="waf-detections-level"><NativeSelect id="waf-detections-level" value={level} onChange={(e) => setLevel(e.target.value as WAFDetectionLevel | '')}>
+  return <section className="flex flex-col gap-2" aria-label={t.list}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <Segmented size="sm" aria-label={t.list} value={view} onChange={setChosen} options={[
+        { value: 'bans', label: <>{t.bans} <TabCount>{active.data ? `${bans.length}${active.hasNextPage ? '+' : ''}` : '—'}</TabCount></> },
+        { value: 'recent', label: t.recent },
+      ]} />
+      {view === 'recent' && <div className="flex gap-2 max-sm:w-full">
+        <NativeSelect aria-label={t.level} inputSize="sm" className="min-w-0 sm:w-36" value={level} onChange={(e) => setLevel(e.target.value as WAFDetectionLevel | '')}>
           <option value="">{t.allLevels}</option>{LEVELS.map((l) => <option key={l} value={l}>{t.levels[l]}</option>)}
-        </NativeSelect></Field>
-        <Field label={t.environment} htmlFor="waf-detections-env"><NativeSelect id="waf-detections-env" value={env} onChange={(e) => setEnv(e.target.value)}>
+        </NativeSelect>
+        <NativeSelect aria-label={t.environment} inputSize="sm" className="min-w-0 sm:w-44" value={env} onChange={(e) => setEnv(e.target.value)}>
           <option value="">{t.allEnvironments}</option>{envs.data?.items.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
-        </NativeSelect></Field>
-      </div>
-      {recent.isPending ? <Skeleton className="h-16 w-full rounded" />
+        </NativeSelect>
+      </div>}
+    </div>
+    {view === 'bans'
+      ? active.isPending ? <Skeleton className="h-40 w-full rounded" />
+        : active.isError && !active.data ? <ErrorState error={active.error} onRetry={() => active.refetch()} />
+          : bans.length === 0 ? empty(t.bansEmpty)
+            : <div data-testid="waf-bans"><DataTable columns={banColumns} data={bans.slice(page * PAGE, (page + 1) * PAGE)} getRowId={(d) => d.id} onRowClick={(d) => setOpenId(d.id)} meta={meta} />
+              {lastBanPage > 0 && <Pagination page={page + 1} hasPrevious={page > 0} hasNext={page < lastBanPage} loading={false} onPrevious={() => setBanPage(page - 1)} onNext={() => setBanPage(page + 1)} />}</div>
+      : recent.isPending ? <Skeleton className="h-40 w-full rounded" />
         : recent.isError && !recent.data ? <ErrorState error={recent.error} onRetry={() => recent.refetch()} />
-          : items.length === 0 ? <p className="font-desc text-sm text-description">{env || level ? t.recentFiltered : t.recentEmpty}</p>
-            : <ul className="divide-y divide-border-light border-t border-border-light" data-testid="waf-detections">{items.map((d) => <Row key={d.id} d={d} now={now} names={names} />)}</ul>}
-      {recent.hasNextPage && <Button type="button" className="self-start" loading={recent.isFetchingNextPage} onClick={() => void recent.fetchNextPage()}>{t.more}</Button>}
-    </section>
+          : history.items.length === 0 && !history.hasPrevious ? empty(env || level ? t.recentFiltered : t.recentEmpty)
+            : <div data-testid="waf-detections"><DataTable columns={recentColumns} data={history.items} getRowId={(d) => d.id} onRowClick={(d) => setOpenId(d.id)} meta={meta} />
+              {(history.hasNext || history.hasPrevious) && <Pagination {...history} loading={recent.isFetchingNextPage} onPrevious={history.previous} onNext={history.next} />}</div>}
 
+    <Dialog open={!!opened} onOpenChange={(v) => { if (!v) setOpenId(null) }}>
+      {opened && <DialogContent title={<span className="font-mono">{opened.client}</span>}
+        footer={canRelease(opened) && <Button type="button" onClick={() => { setOpenId(null); setReleasing(opened) }}>{t.release}</Button>}>
+        <Detail d={opened} state={banState(opened, now)} left={left(opened)} env={envName(opened.environment_id)} service={serviceName(opened.service_id)} nodes={opened.nodes.map(nodeName).join(', ')} />
+      </DialogContent>}
+    </Dialog>
     <ConfirmDialog open={!!releasing} onOpenChange={(v) => { if (!v) setReleasing(null) }} title={t.releaseTitle}
       body={releasing ? `${t.releaseBody(releasing.client)}${releasing.scope === 'organization' ? ` ${t.releaseOrg}` : ''}` : null}
       confirmLabel={t.release} loading={release.isPending} onConfirm={() => releasing && release.mutate(releasing)} />
-  </>
+  </section>
 }
 
-type Names = { env: (id: string) => string; service: (id: string) => string; node: (id: string) => string }
+function LevelBadge({ d }: { d: WAFDetection }) {
+  const t = useT().extensions.waf.detection
+  return <span className="flex items-center gap-1.5 whitespace-nowrap">
+    <Badge tone={d.shadow || d.level === 'observe' ? 'outline' : d.level === 'ban' ? 'danger' : 'warn'}>{t.levels[d.level]}</Badge>
+    {d.shadow && <Chip>{t.shadow}</Chip>}
+  </span>
+}
 
-/** One detection: who, what it did, and where. A ban row adds its time left and the release button. */
-function Row({ d, now, names, ban, action }: { d: WAFDetection; now: number; names: Names; ban?: boolean; action?: React.ReactNode }) {
+/** Everything one row leaves out: each signal with its points, and when, where and how far the ban reaches. */
+function Detail({ d, state, left, env, service, nodes }: { d: WAFDetection; state: ReturnType<typeof banState>; left: string; env: string; service: string; nodes: string }) {
   const t = useT().extensions.waf.detection, lang = useLang()
-  const state = banState(d, now)
-  const left = timeLeft(d.expires_at, now)
-  const remaining = t.left(left.h, left.m, left.s)
-  // A foreign ban tells nothing about the project it began in.
-  const where = d.foreign ? [] : [names.env(d.environment_id), names.service(d.service_id), d.host, d.nodes.map(names.node).join(', ')]
-  const facts = [
-    ...where,
-    d.scope !== 'environment' && d.level === 'ban' ? t.wide[d.scope] : '',
-    d.level === 'ban' && !d.shadow ? t.blocked(d.blocked) : '',
-    ban || d.foreign ? '' : t.score(d.score, d.requests, d.window_minutes),
-  ].filter(Boolean)
-  return <li className={ban ? 'flex flex-col gap-2 px-3.5 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4' : 'flex flex-col gap-1.5 py-3 last:pb-0'}>
-    <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        {!ban && <Badge tone={d.shadow || d.level === 'observe' ? 'outline' : d.level === 'ban' ? 'danger' : 'warn'}>{t.levels[d.level]}</Badge>}
-        {!ban && d.shadow && <Chip>{t.shadow}</Chip>}
-        <span className="break-all font-mono text-sm font-medium text-title">{d.client}</span>
-        {!ban && <time dateTime={d.updated_at} title={fmtDateTime(lang, d.updated_at)} className="ml-auto font-desc text-xs text-description">{relTime(lang, d.updated_at, now)}</time>}
-      </div>
-      <p className="break-words text-sm text-body">{d.foreign ? t.foreign : signalSummary(d.signals, t.signals, t.signalJoin)}</p>
-      <p className="break-words font-desc text-xs text-description">
-        {facts.join(' · ')}
-        {!ban && state && <>{facts.length > 0 && ' · '}<span className="text-subtitle">{state === 'released' ? t.released(relTime(lang, d.released_at, now)) : state === 'expired' ? t.expired : remaining}</span></>}
-      </p>
-    </div>
-    {ban && <div className="flex shrink-0 items-center justify-between gap-3">
-      <span className="font-desc text-sm tabular-nums text-subtitle">{remaining}</span>
-      {action}
-    </div>}
-  </li>
+  const ban = d.level === 'ban'
+  const signalColumns = [
+    signalCol.accessor('kind', { header: t.columns.reason, cell: (c) => <span className="text-sm text-body">{t.signals[c.getValue()] ?? c.getValue()}</span> }),
+    signalCol.accessor('count', { header: t.detail.requests, cell: (c) => <span className="text-sm tabular-nums text-body">{c.getValue().toLocaleString()}</span> }),
+    signalCol.accessor('points', { header: t.detail.points, cell: (c) => <span className="text-sm tabular-nums text-title">{c.getValue()}</span> }),
+  ]
+  const facts: [string, React.ReactNode][] = [
+    ...(d.foreign ? [] : [[t.detail.score, d.score], [t.detail.requests, t.inMinutes(d.requests, d.window_minutes)]] as [string, React.ReactNode][]),
+    ...(ban && !d.shadow ? [[t.detail.blocked, d.blocked.toLocaleString()], [t.detail.scope, t.scopes[d.scope]]] as [string, React.ReactNode][] : []),
+    [t.detail.started, fmtDateTime(lang, d.started_at)],
+    ...(ban && !d.shadow && d.expires_at ? [[t.detail.expires, state === 'released' ? t.released(relTime(lang, d.released_at)) : state === 'expired' ? t.expired : left]] as [string, React.ReactNode][] : []),
+    ...(d.foreign ? [] : [[t.environment, env], [t.detail.service, service], [t.detail.host, d.host], [t.detail.nodes, nodes]] as [string, React.ReactNode][]),
+  ]
+  return <div className="flex flex-col gap-4">
+    <LevelBadge d={d} />
+    {d.foreign ? <p className="text-sm text-body">{t.foreign}</p> : <DataTable columns={signalColumns} data={topSignals(d.signals, d.signals.length).top} getRowId={(x) => x.kind} className="[&_td]:h-9 [&_td]:py-1"
+      meta={{ count: { className: 'text-right' }, points: { className: 'text-right' } }} />}
+    <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 border-t border-border-light pt-3 text-sm">
+      {facts.map(([k, v]) => <React.Fragment key={k}><dt className="text-description">{k}</dt><dd className="break-words text-right tabular-nums text-body">{v}</dd></React.Fragment>)}
+    </dl>
+  </div>
 }
