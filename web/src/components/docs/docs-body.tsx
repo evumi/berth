@@ -6,6 +6,7 @@ import { fencedLanguage } from '@/lib/highlight/types'
 import { parseDocsHref, withHost, type Segment } from '@/lib/docs'
 import { useDocsLocation } from './docs-context'
 import { DocDiagram } from './docs-diagrams'
+import { FlowDiagram } from './docs-flow'
 import { SequenceDiagram } from './docs-sequence'
 import './docs.css'
 
@@ -51,6 +52,7 @@ export function DocSegments({ segments }: { segments: Segment[] }) {
       {segments.map((seg, i) => {
         if (seg.kind === 'code') {
           if (seg.lang === 'diagram:sequence') return <SequenceDiagram key={i} source={seg.code ?? ''} />
+          if (seg.lang === 'diagram:flow') return <FlowDiagram key={i} source={seg.code ?? ''} />
           if (seg.lang?.startsWith('diagram:')) {
             return <DocDiagram key={i} kind={seg.lang} />
           }

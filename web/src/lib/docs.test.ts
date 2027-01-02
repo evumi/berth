@@ -34,6 +34,7 @@ describe('docsTarget', () => {
     expect(docsTarget('apps/sandboxes')).toEqual({ kind: 'guide', path: 'apps/sandboxes' })
     expect(docsTarget('platform/architecture')).toEqual({ kind: 'guide', path: 'platform/architecture' })
     expect(docsTarget('platform/plugins')).toEqual({ kind: 'guide', path: 'platform/plugins' })
+    for (const path of ['platform/waf', 'platform/extensions', 'platform/geo-routing']) expect(docsTarget(path)).toEqual({ kind: 'guide', path })
     expect(docsTarget('platform/otel')).toEqual({ kind: 'guide', path: 'platform/otel' })
     expect(docsTarget('platform/notifications')).toEqual({ kind: 'guide', path: 'platform/notifications' })
     expect(docsTarget('platform/podman')).toEqual({ kind: 'guide', path: 'platform/podman' })

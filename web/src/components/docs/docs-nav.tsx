@@ -11,6 +11,8 @@ import { useDocsText } from '@/i18n/docs'
 
 const linkCls =
   'flex min-h-9 min-w-0 items-center justify-between gap-3 rounded-lg px-3 py-2 text-base text-description transition-colors duration-100 hover:bg-fill-weak hover:text-title focus-visible:outline-none focus-visible:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)] aria-[current=page]:bg-fill aria-[current=page]:font-medium aria-[current=page]:text-title max-lg:min-h-11'
+// Sub pages of the plugins guide, indented under it.
+const PLUGIN_GUIDES = new Set(['platform/waf', 'platform/extensions', 'platform/geo-routing', 'platform/otel'])
 const headingCls = 'px-3 pb-1.5 pt-5 font-desc text-sm text-description first:pt-0'
 
 export function DocsNav({
@@ -38,7 +40,7 @@ export function DocsNav({
   // Groups the reader opened or closed by hand; the others follow the page they are on.
   const [toggled, setToggled] = React.useState<Record<string, boolean>>({})
   const guideLink = (path: string, label: string) => (
-    <Link key={path} to="/docs/$" params={{ _splat: path }} aria-current={pathname === `/docs/${path}` ? 'page' : undefined} className={linkCls} onClick={onNavigate}>
+    <Link key={path} to="/docs/$" params={{ _splat: path }} aria-current={pathname === `/docs/${path}` ? 'page' : undefined} className={cn(linkCls, PLUGIN_GUIDES.has(path) && 'pl-6')} onClick={onNavigate}>
       {label}
     </Link>
   )
