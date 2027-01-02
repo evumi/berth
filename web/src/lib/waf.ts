@@ -6,7 +6,7 @@ import { wafLogsQuery, type PlatformWAFEvents, type WAFLogFilters } from './waf-
 export type WAFFailure = 'inherit' | 'open' | 'closed'
 export type WAFAttackMode = { enabled: boolean; difficulty?: number; ttl_minutes?: number; auto_trigger_rps?: number; bypass_paths?: string[] }
 export type EdgePoWStats = { issued: number; passed: number; failed: number; blocked_non_browser: number; auto_triggered: number }
-export type WAFEnvironment = { enabled: boolean; response_headers: boolean; mode: 'log' | 'block'; paranoia: number; fail_mode: WAFFailure; attack_mode?: WAFAttackMode | null; detection?: WAFDetectionPolicy }
+export type WAFEnvironment = { enabled: boolean; response_headers: boolean; mode: 'log' | 'block'; paranoia: number; fail_mode: WAFFailure; attack_mode?: WAFAttackMode | null; ssrf?: '' | 'log' | 'block' | 'off'; detection?: WAFDetectionPolicy }
 export type WAFExclusion = { id?: string; rule_id: number; path_prefix?: string; target?: string; note?: string }
 export type WAFConditionField = 'path' | 'method' | 'user_agent' | 'client_ip' | 'country'
 export type WAFConditionOp = 'equals' | 'under' | 'prefix' | 'suffix' | 'contains' | 'in' | 'empty'

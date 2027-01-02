@@ -1,5 +1,10 @@
 // Copy for the WAF page's Attack detection tab.
 
+const spanZh = (m: number) => m >= 60 && m % 60 === 0 ? `${m / 60} 小时` : `${m} 分钟`
+const spanEn = (m: number) => m >= 60 && m % 60 === 0 ? `${m / 60} ${m === 60 ? 'hour' : 'hours'}` : `${m} minutes`
+const spanJa = (m: number) => m >= 60 && m % 60 === 0 ? `${m / 60} 時間` : `${m} 分間`
+const spanEs = (m: number) => m >= 60 && m % 60 === 0 ? `${m / 60} ${m === 60 ? 'hora' : 'horas'}` : `${m} minutos`
+
 export const wafDetectionZh = {
   tab: '攻击检测',
   production: '生产环境',
@@ -12,7 +17,7 @@ export const wafDetectionZh = {
     enforce: '超过限速分数的来源收到 429；判定为攻击的来源收到 403，直到封禁到期。',
   },
   enforceTitle: (env: string) => `在${env}开启拦截？`,
-  enforceBody: (first: number, max: number) => `超过分数线的来源会收到 429，高置信度的攻击来源会收到 403，持续 ${first} 分钟${max > first ? `，再犯最长 ${max} 分钟` : ''}。`,
+  enforceBody: (first: number, repeat: number, max: number) => `超过分数线的来源会收到 429，高置信度的攻击来源会收到 403：首次 ${spanZh(first)}${max > first ? `，24 小时内第二次 ${spanZh(repeat)}，第三次起 ${spanZh(max)}` : ''}。`,
   enforceConfirm: '开启拦截',
   saved: '攻击检测设置已保存',
   advanced: '设置',
@@ -31,10 +36,11 @@ export const wafDetectionZh = {
   minErrorHint: '低于这个比例时，401/403、404 和被拒路由不计分。',
   durations: '封禁时长（分钟）',
   ban_minutes: '首次',
-  repeat_ban_minutes: '再犯',
-  max_ban_minutes: '最长',
+  repeat_ban_minutes: '第二次',
+  max_ban_minutes: '第三次起',
+  group_clients: '同类探测地址数',
   weights: '信号权重',
-  weightsHint: '每个请求加的分数，0 表示不计。',
+  weightsHint: '每个请求加的分数，0 表示不计。多地址同类探测只加一次。',
   allow_ips: '白名单 IP',
   allowHint: '每行一个 IP 或网段，永不限速或封禁。适合健康检查和 Webhook 来源。',
   exempt_paths: '免检路径',
@@ -57,7 +63,7 @@ export const wafDetectionZh = {
   },
   range: (min: number, max: number) => `请填 ${min} 到 ${max} 的整数。`,
   save: '保存',
-  signals: { crs: '攻击特征', probe: '扫描路径', method: '禁用的请求方法', rate_limited: '超过速率规则', auth: '401/403', notfound: '404', routes: '被拒路由', app: '应用上报' } as Record<string, string>,
+  signals: { crs: '攻击特征', probe: '扫描路径', method: '禁用的请求方法', rate_limited: '超过速率规则', auth: '401/403', notfound: '404', routes: '被拒路由', app: '应用上报', ssrf: '可疑内网 URL', group: '多地址同类探测' } as Record<string, string>,
   signalJoin: '，',
   nodes: {
     sep: '。',
@@ -72,7 +78,7 @@ export const wafDetectionZh = {
   columns: { client: '来源', level: '级别', reason: '原因', where: '位置', left: '剩余时间', at: '时间' },
   more: (n: number) => `+${n}`,
   detail: { points: '得分', score: '总分', requests: '请求', blocked: '已拦截', started: '开始', expires: '到期', service: '服务', host: '域名', nodes: '入口节点', scope: '封禁范围' },
-  inMinutes: (n: number, m: number) => `${m} 分钟内 ${n.toLocaleString()} 个`,
+  inMinutes: (n: number, m: number) => `${m >= 1440 ? '24 小时' : `${m} 分钟`}内 ${n.toLocaleString()} 个`,
   bans: '生效中的封禁',
   bansEmpty: '当前没有被封禁的来源。',
   recent: '最近的检测',
@@ -161,6 +167,19 @@ export const wafDetectionZh = {
     platformEmpty: '当前没有平台级封禁。',
     platformScope: '平台',
   },
+  groups: {
+    lead: '24 小时内多个地址在试同样的东西：',
+    classes: { files: (n: string) => `${n} 个在探测敏感文件`, panels: (n: string) => `${n} 个在找管理页面`, injection: (n: string) => `${n} 个在尝试注入`, ssrf: (n: string) => `${n} 个在提交内网 URL` } as Record<string, (n: string) => string>,
+    note: '仅作提示，没有因此封禁它们。',
+  },
+  groupHint: '24 小时内达到这个数量的地址做同样的探测时，它们各自的分数多加一些。',
+  ssrf: {
+    label: '可疑内网 URL（SSRF）',
+    modes: { log: '记录', block: '拦截', off: '关闭' },
+    hint: '识别到 URL 不等于防住了 SSRF，应用仍须自己校验。',
+    needsBlock: '上面的模式为“拦截”时才会拦截。',
+  },
+  ssrfRules: { 999911: '云元数据地址', 999912: '内网地址', 999913: '伪装的内网地址', 999914: '危险的 URL 协议', 999915: '回连探测服务' } as Record<number, string>,
 }
 
 export const wafDetectionEn: typeof wafDetectionZh = {
@@ -175,7 +194,7 @@ export const wafDetectionEn: typeof wafDetectionZh = {
     enforce: 'Clients over the limit score get 429; attackers get 403 until the ban expires.',
   },
   enforceTitle: (env: string) => `Enforce in ${env}?`,
-  enforceBody: (first: number, max: number) => `Clients over the limit get 429, and high-confidence attackers get 403 for ${first} minutes${max > first ? `, up to ${max} for repeats` : ''}.`,
+  enforceBody: (first: number, repeat: number, max: number) => `Clients over the limit get 429, and high-confidence attackers get 403 for ${spanEn(first)}${max > first ? ` the first time, ${spanEn(repeat)} for a second within 24 hours, then ${spanEn(max)}` : ''}.`,
   enforceConfirm: 'Enforce',
   saved: 'Attack detection saved',
   advanced: 'Settings',
@@ -195,9 +214,10 @@ export const wafDetectionEn: typeof wafDetectionZh = {
   durations: 'Ban length (minutes)',
   ban_minutes: 'First',
   repeat_ban_minutes: 'Second',
-  max_ban_minutes: 'Longest',
+  max_ban_minutes: 'Third on',
+  group_clients: 'Addresses that make a group',
   weights: 'Signal weights',
-  weightsHint: 'Points a request adds. 0 turns a signal off.',
+  weightsHint: 'Points a request adds. 0 turns a signal off. Many addresses, one scan is added once.',
   allow_ips: 'Allowed IPs',
   allowHint: 'One IP or range per line, never limited or banned. Suits health checkers and webhook senders.',
   exempt_paths: 'Exempt paths',
@@ -220,7 +240,7 @@ export const wafDetectionEn: typeof wafDetectionZh = {
   },
   range: (min: number, max: number) => `Enter a whole number from ${min} to ${max}.`,
   save: 'Save',
-  signals: { crs: 'Attack patterns', probe: 'Scanner paths', method: 'Disallowed methods', rate_limited: 'Over rate rules', auth: '401/403', notfound: '404', routes: 'Refused routes', app: 'Reported by the app' },
+  signals: { crs: 'Attack patterns', probe: 'Scanner paths', method: 'Disallowed methods', rate_limited: 'Over rate rules', auth: '401/403', notfound: '404', routes: 'Refused routes', app: 'Reported by the app', ssrf: 'Internal URL', group: 'Many addresses, one scan' },
   signalJoin: ', ',
   nodes: {
     sep: '. ',
@@ -235,7 +255,7 @@ export const wafDetectionEn: typeof wafDetectionZh = {
   columns: { client: 'Client', level: 'Level', reason: 'Reason', where: 'Where', left: 'Time left', at: 'When' },
   more: (n: number) => `+${n}`,
   detail: { points: 'Points', score: 'Score', requests: 'Requests', blocked: 'Blocked', started: 'Started', expires: 'Expires', service: 'Service', host: 'Host', nodes: 'Ingress nodes', scope: 'Ban covers' },
-  inMinutes: (n: number, m: number) => `${n.toLocaleString()} in ${m} min`,
+  inMinutes: (n: number, m: number) => `${n.toLocaleString()} in ${m >= 1440 ? '24 hours' : `${m} min`}`,
   bans: 'Active bans',
   bansEmpty: 'No client is banned.',
   recent: 'Recent detections',
@@ -324,6 +344,19 @@ export const wafDetectionEn: typeof wafDetectionZh = {
     platformEmpty: 'No platform block is in force.',
     platformScope: 'Platform',
   },
+  groups: {
+    lead: 'In 24 hours, several addresses went for the same things: ',
+    classes: { files: (n: string) => `${n} probing secret files`, panels: (n: string) => `${n} looking for admin pages`, injection: (n: string) => `${n} trying injection`, ssrf: (n: string) => `${n} sending internal URLs` } as Record<string, (n: string) => string>,
+    note: 'For information: nobody was blocked for this.',
+  },
+  groupHint: 'When this many addresses probe for the same thing within 24 hours, each of them scores a little more.',
+  ssrf: {
+    label: 'Internal URLs (SSRF)',
+    modes: { log: 'Record', block: 'Block', off: 'Off' },
+    hint: 'Recognizing a URL does not prevent SSRF: your application must still check it.',
+    needsBlock: 'Blocks only while the mode above is Block.',
+  },
+  ssrfRules: { 999911: 'Cloud metadata address', 999912: 'Internal address', 999913: 'Disguised internal address', 999914: 'Dangerous URL scheme', 999915: 'Callback probe service' } as Record<number, string>,
 }
 
 export const wafDetectionJa: typeof wafDetectionZh = {
@@ -338,7 +371,7 @@ export const wafDetectionJa: typeof wafDetectionZh = {
     enforce: '制限スコアを超えた送信元には 429、攻撃と判定した送信元には遮断が切れるまで 403 を返します。',
   },
   enforceTitle: (env: string) => `${env}で適用しますか？`,
-  enforceBody: (first: number, max: number) => `制限を超えた送信元には 429、確度の高い攻撃元には ${first} 分間${max > first ? `（再犯は最長 ${max} 分）` : ''} 403 を返すようになります。`,
+  enforceBody: (first: number, repeat: number, max: number) => `制限を超えた送信元には 429、確度の高い攻撃元には 403 を返します。初回 ${spanJa(first)}${max > first ? `、24 時間以内の 2 回目 ${spanJa(repeat)}、3 回目以降 ${spanJa(max)}` : ''}。`,
   enforceConfirm: '適用する',
   saved: '攻撃検知の設定を保存しました',
   advanced: '設定',
@@ -358,9 +391,10 @@ export const wafDetectionJa: typeof wafDetectionZh = {
   durations: '遮断時間（分）',
   ban_minutes: '初回',
   repeat_ban_minutes: '2 回目',
-  max_ban_minutes: '最長',
+  max_ban_minutes: '3 回目以降',
+  group_clients: '同種探索のアドレス数',
   weights: 'シグナルの重み',
-  weightsHint: '1 リクエストの加点。0 で無効になります。',
+  weightsHint: '1 リクエストの加点。0 で無効になります。複数アドレスの同種探索は 1 回だけ加算します。',
   allow_ips: '許可する IP',
   allowHint: '1 行に IP か範囲を 1 つ。制限も遮断もしません。ヘルスチェックや Webhook の送信元向けです。',
   exempt_paths: '対象外のパス',
@@ -383,7 +417,7 @@ export const wafDetectionJa: typeof wafDetectionZh = {
   },
   range: (min: number, max: number) => `${min}～${max} の整数を入力してください。`,
   save: '保存',
-  signals: { crs: '攻撃パターン', probe: 'スキャン対象パス', method: '許可されないメソッド', rate_limited: 'レートルール超過', auth: '401/403', notfound: '404', routes: '拒否されたルート', app: 'アプリからの報告' },
+  signals: { crs: '攻撃パターン', probe: 'スキャン対象パス', method: '許可されないメソッド', rate_limited: 'レートルール超過', auth: '401/403', notfound: '404', routes: '拒否されたルート', app: 'アプリからの報告', ssrf: '内部向け URL', group: '複数アドレスの同種探索' },
   signalJoin: '、',
   nodes: {
     sep: '。',
@@ -398,7 +432,7 @@ export const wafDetectionJa: typeof wafDetectionZh = {
   columns: { client: '接続元', level: 'レベル', reason: '理由', where: '場所', left: '残り時間', at: '日時' },
   more: (n: number) => `+${n}`,
   detail: { points: '点数', score: '合計点', requests: 'リクエスト', blocked: '遮断数', started: '開始', expires: '期限', service: 'サービス', host: 'ホスト', nodes: '入口ノード', scope: '遮断範囲' },
-  inMinutes: (n: number, m: number) => `${m} 分で ${n.toLocaleString()} 件`,
+  inMinutes: (n: number, m: number) => `${m >= 1440 ? '24 時間' : `${m} 分`}で ${n.toLocaleString()} 件`,
   bans: '有効な遮断',
   bansEmpty: '遮断中の送信元はありません。',
   recent: '最近の検知',
@@ -487,6 +521,19 @@ export const wafDetectionJa: typeof wafDetectionZh = {
     platformEmpty: '有効なプラットフォーム遮断はありません。',
     platformScope: 'プラットフォーム',
   },
+  groups: {
+    lead: '24 時間以内に複数のアドレスが同じものを探っています：',
+    classes: { files: (n: string) => `秘密ファイル ${n} 件`, panels: (n: string) => `管理画面 ${n} 件`, injection: (n: string) => `インジェクション ${n} 件`, ssrf: (n: string) => `内部向け URL ${n} 件` } as Record<string, (n: string) => string>,
+    note: '参考情報です。これを理由に遮断はしていません。',
+  },
+  groupHint: '24 時間以内にこの数のアドレスが同じ探索をすると、それぞれの点数が少し増えます。',
+  ssrf: {
+    label: '内部向け URL（SSRF）',
+    modes: { log: '記録', block: '遮断', off: 'オフ' },
+    hint: 'URL を見分けても SSRF は防げません。アプリ側の検証が必要です。',
+    needsBlock: '上のモードが「遮断」のときだけ遮断します。',
+  },
+  ssrfRules: { 999911: 'クラウドメタデータのアドレス', 999912: '内部アドレス', 999913: '偽装した内部アドレス', 999914: '危険な URL スキーム', 999915: 'コールバック調査サービス' } as Record<number, string>,
 }
 
 export const wafDetectionEs: typeof wafDetectionZh = {
@@ -501,7 +548,7 @@ export const wafDetectionEs: typeof wafDetectionZh = {
     enforce: 'Los clientes que superan el límite reciben 429; los atacantes, 403 hasta que vence el bloqueo.',
   },
   enforceTitle: (env: string) => `¿Aplicar en ${env}?`,
-  enforceBody: (first: number, max: number) => `Los clientes que superen el límite recibirán 429 y los atacantes seguros, 403 durante ${first} minutos${max > first ? `, hasta ${max} si reinciden` : ''}.`,
+  enforceBody: (first: number, repeat: number, max: number) => `Los clientes que superen el límite recibirán 429 y los atacantes seguros, 403 durante ${spanEs(first)}${max > first ? ` la primera vez, ${spanEs(repeat)} si reinciden en 24 horas y ${spanEs(max)} después` : ''}.`,
   enforceConfirm: 'Aplicar',
   saved: 'Detección de ataques guardada',
   advanced: 'Ajustes',
@@ -521,9 +568,10 @@ export const wafDetectionEs: typeof wafDetectionZh = {
   durations: 'Duración del bloqueo (minutos)',
   ban_minutes: 'Primero',
   repeat_ban_minutes: 'Segundo',
-  max_ban_minutes: 'Máximo',
+  max_ban_minutes: 'Del tercero',
+  group_clients: 'Direcciones para un grupo',
   weights: 'Peso de las señales',
-  weightsHint: 'Puntos que suma cada petición. Con 0 la señal no cuenta.',
+  weightsHint: 'Puntos que suma cada petición. Con 0 la señal no cuenta. El sondeo desde varias direcciones se suma una sola vez.',
   allow_ips: 'IP permitidas',
   allowHint: 'Una IP o rango por línea; nunca se limitan ni bloquean. Útil para comprobaciones de estado y webhooks.',
   exempt_paths: 'Rutas exentas',
@@ -546,7 +594,7 @@ export const wafDetectionEs: typeof wafDetectionZh = {
   },
   range: (min: number, max: number) => `Introduce un número entero de ${min} a ${max}.`,
   save: 'Guardar',
-  signals: { crs: 'Patrones de ataque', probe: 'Rutas de escáner', method: 'Métodos no permitidos', rate_limited: 'Reglas de frecuencia superadas', auth: '401/403', notfound: '404', routes: 'Rutas rechazadas', app: 'Informado por la app' },
+  signals: { crs: 'Patrones de ataque', probe: 'Rutas de escáner', method: 'Métodos no permitidos', rate_limited: 'Reglas de frecuencia superadas', auth: '401/403', notfound: '404', routes: 'Rutas rechazadas', app: 'Informado por la app', ssrf: 'URL interna', group: 'Varias direcciones, mismo sondeo' },
   signalJoin: ', ',
   nodes: {
     sep: '. ',
@@ -561,7 +609,7 @@ export const wafDetectionEs: typeof wafDetectionZh = {
   columns: { client: 'Cliente', level: 'Nivel', reason: 'Motivo', where: 'Dónde', left: 'Tiempo restante', at: 'Cuándo' },
   more: (n: number) => `+${n}`,
   detail: { points: 'Puntos', score: 'Puntuación', requests: 'Peticiones', blocked: 'Bloqueadas', started: 'Inicio', expires: 'Vence', service: 'Servicio', host: 'Host', nodes: 'Nodos de entrada', scope: 'El bloqueo cubre' },
-  inMinutes: (n: number, m: number) => `${n.toLocaleString()} en ${m} min`,
+  inMinutes: (n: number, m: number) => `${n.toLocaleString()} en ${m >= 1440 ? '24 horas' : `${m} min`}`,
   bans: 'Bloqueos activos',
   bansEmpty: 'No hay ningún cliente bloqueado.',
   recent: 'Detecciones recientes',
@@ -650,4 +698,17 @@ export const wafDetectionEs: typeof wafDetectionZh = {
     platformEmpty: 'No hay bloqueos de plataforma activos.',
     platformScope: 'Plataforma',
   },
+  groups: {
+    lead: 'En 24 horas, varias direcciones buscaron lo mismo: ',
+    classes: { files: (n: string) => `${n} sondean archivos secretos`, panels: (n: string) => `${n} buscan paneles`, injection: (n: string) => `${n} prueban inyecciones`, ssrf: (n: string) => `${n} envían URL internas` } as Record<string, (n: string) => string>,
+    note: 'Es informativo: no se ha bloqueado a nadie por esto.',
+  },
+  groupHint: 'Cuando este número de direcciones sondea lo mismo en 24 horas, cada una puntúa un poco más.',
+  ssrf: {
+    label: 'URL internas (SSRF)',
+    modes: { log: 'Registrar', block: 'Bloquear', off: 'Desactivado' },
+    hint: 'Reconocer una URL no impide el SSRF: la aplicación debe comprobarla.',
+    needsBlock: 'Solo bloquea si el modo de arriba es Bloquear.',
+  },
+  ssrfRules: { 999911: 'Dirección de metadatos de la nube', 999912: 'Dirección interna', 999913: 'Dirección interna disfrazada', 999914: 'Esquema de URL peligroso', 999915: 'Servicio de sondeo de callbacks' } as Record<number, string>,
 }

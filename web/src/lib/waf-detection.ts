@@ -4,7 +4,7 @@
 export type WAFDetectionMode = 'off' | 'observe' | 'enforce'
 export type WAFBanScope = 'environment' | 'project' | 'organization'
 export type WAFDetectionLevel = 'observe' | 'limit' | 'ban'
-export const WAF_SIGNALS = ['crs', 'probe', 'method', 'rate_limited', 'auth', 'notfound', 'app', 'routes'] as const
+export const WAF_SIGNALS = ['crs', 'ssrf', 'probe', 'method', 'rate_limited', 'auth', 'notfound', 'app', 'routes', 'group'] as const
 export type WAFSignalKind = (typeof WAF_SIGNALS)[number]
 /** What an application can report about a client (core.WAFAppEventTypes). */
 export const WAF_APP_EVENTS = ['captcha_abuse', 'login_failure', 'signup_abuse', 'invite_limit', 'account_anomaly', 'plan_violation'] as const
@@ -21,6 +21,8 @@ export type WAFDetectionPolicy = {
   max_ban_minutes: number
   min_signals: number
   min_error_percent: number
+  /** How many addresses must probe for the same thing within 24 hours for the `group` signal. */
+  group_clients: number
   weights: Record<string, number>
   allow_ips: string[]
   exempt_paths: string[]
@@ -61,7 +63,11 @@ export type WAFDetection = {
 }
 
 export type WAFDetectionNode = { node: string; state: 'ok' | 'syncing' | 'offline' | 'unsupported' }
-export type WAFDetectionPage = { items: WAFDetection[]; next_before?: string; nodes: WAFDetectionNode[] }
+/** Several addresses that went for the same kind of thing within a day: numbers only, nobody is blocked for it. */
+export type WAFScanGroup = { class: 'files' | 'panels' | 'injection' | 'ssrf'; clients: number; nodes: number; first_at: string; last_at: string }
+/** The most clients the panel remembers of one group. */
+export const WAF_MAX_GROUP_CLIENTS = 64
+export type WAFDetectionPage = { items: WAFDetection[]; next_before?: string; nodes: WAFDetectionNode[]; groups?: WAFScanGroup[] }
 export type WAFDetectionFilters = { env?: string; level?: WAFDetectionLevel | ''; active?: boolean }
 
 export function detectionsQuery(f: WAFDetectionFilters, before = '', limit = 20): string {
@@ -115,6 +121,7 @@ export const DETECTION_NUMBERS = {
   limit_rpm: [1, 10000],
   min_signals: [1, WAF_SIGNALS.length],
   min_error_percent: [1, 100],
+  group_clients: [2, 64],
   ban_minutes: [1, 1440],
   repeat_ban_minutes: [1, 1440],
   max_ban_minutes: [1, 1440],

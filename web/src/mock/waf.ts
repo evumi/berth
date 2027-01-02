@@ -98,6 +98,7 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
   {environment_id:'env_shop_prod',service_id:'svc_web',id:'wev_1',at:ago(3),request_id:'req_8f2c1a90',host:'shop.harbor.example',method:'GET',client_ip:'198.51.100.23',action:'block',matches:[{rule_id:970001}]},
   {environment_id:'env_shop_prod',service_id:'svc_api',id:'wev_2',at:ago(41),request_id:'req_3b7d0e44',host:'api.harbor.example',method:'POST',client_ip:'192.0.2.77',action:'block',matches:[{rule_id:942100},{rule_id:949110}]},
   {environment_id:'env_shop_prod',service_id:'svc_web',id:'wev_3',at:ago(95),request_id:'req_91ac5d02',host:'shop.harbor.example',method:'GET',client_ip:'203.0.113.9',action:'log',matches:[{rule_id:970003}]},
+  {environment_id:'env_shop_prod',service_id:'svc_api',id:'wev_0',at:ago(120),request_id:'req_5e19aa73',host:'api.harbor.example',method:'POST',client_ip:'198.51.100.61',action:'log',matches:[{rule_id:999911}]},
  ]
  // Platform logs: events of two organizations, newest first, one every few minutes, so the
  // default page (50) has an older page. IDs sort like the server's: time first.
@@ -108,10 +109,10 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
    {org_id:'org_side',org_name:'Side Projects',project_id:'prj_notes',project_name:'Notes',service_id:'svc_notes',service_name:'notes-app',environment_id:'env_notes_prod',environment_name:'production',host:'notes.side.example'},
   ]
   const ips = ['198.51.100.23','192.0.2.77','203.0.113.9','2001:db8::7a']
-  const rules = [[970001],[942100,949110],[970003],[913100],[920350,949110]]
+  const rules = [[970001],[942100,949110],[970003],[913100],[920350,949110],[999915]]
   return Array.from({length:70},(_,i)=>{
    const at=ago(3+i*7+(i%3)), place=places[[0,1,0,2,1,0,2][i%7]!]!
-   return {...place,id:`${String(Date.parse(at)*1_000_000).padStart(20,'0')}-wev_${i}`,at,request_id:`req_${(0x8f2c1a90+i*7919).toString(16)}`,method:['GET','POST','GET','PUT'][i%4]!,client_ip:ips[i%4]!,action:i%3===1?'log':'block',matches:(rules[i%5]!).map(rule_id=>({rule_id})),...(i%6===0?{count:2+i%9}:{})}
+   return {...place,id:`${String(Date.parse(at)*1_000_000).padStart(20,'0')}-wev_${i}`,at,request_id:`req_${(0x8f2c1a90+i*7919).toString(16)}`,method:['GET','POST','GET','PUT'][i%4]!,client_ip:ips[i%4]!,action:i%3===1?'log':'block',matches:(rules[i%6]!).map(rule_id=>({rule_id})),...(i%6===0?{count:2+i%9}:{})}
   })
  }
  on('GET','/platform/waf/events',(_m,_b,url)=>{

@@ -130,7 +130,9 @@ const GUIDE_PATHS = new Set([
   'cli/install', 'cli/login', 'cli/first-deploy', 'cli/ci', 'cli/action',
   'mcp/connect', 'mcp/authorization', 'mcp/secrets',
   'apps/headers', 'apps/services', 'apps/templates', 'apps/static-sites', 'apps/sandboxes',
-  'platform/architecture', 'platform/plugins', 'platform/waf', 'platform/extensions', 'platform/geo-routing', 'platform/otel', 'platform/notifications', 'platform/podman', 'platform/mesh', 'platform/cloud-compute', 'platform/github-runners', 'platform/benchmark',
+  'platform/architecture', 'platform/plugins', 'platform/waf',
+  'platform/waf-block-ip', 'platform/waf-detection', 'platform/waf-rules', 'platform/waf-attack-mode', 'platform/waf-ssrf', 'platform/waf-app-events', 'platform/waf-reference',
+  'platform/extensions', 'platform/geo-routing', 'platform/otel', 'platform/notifications', 'platform/podman', 'platform/mesh', 'platform/cloud-compute', 'platform/github-runners', 'platform/benchmark',
 ])
 
 /** What /docs/<splat> shows. */

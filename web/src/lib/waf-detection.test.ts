@@ -5,7 +5,7 @@ const NOW = Date.parse('2027-01-02T00:00:00Z')
 const ban = { level: 'ban' as const, shadow: false, released_at: undefined, expires_at: '2027-01-02T00:15:00Z' }
 const policy: WAFDetectionPolicy = {
   mode: 'observe', ban_scope: 'environment', observe_score: 30, limit_score: 60, ban_score: 100, limit_rpm: 30,
-  ban_minutes: 15, repeat_ban_minutes: 60, max_ban_minutes: 60, min_signals: 2, min_error_percent: 30,
+  ban_minutes: 15, repeat_ban_minutes: 60, max_ban_minutes: 1440, group_clients: 5, min_signals: 2, min_error_percent: 30,
   weights: { crs: 12, probe: 8, method: 6, rate_limited: 2, auth: 2, notfound: 1, app: 2, routes: 2 }, allow_ips: [], exempt_paths: [], app_events_off: [],
 }
 
@@ -46,7 +46,7 @@ describe('advanced form', () => {
   it('flags values outside the server bounds, including blanks that would mean the default', () => {
     const f = detectionForm(policy)
     expect(detectionFormErrors(f)).toEqual({})
-    expect(Object.keys(detectionFormErrors({ ...f, numbers: { ...f.numbers, limit_rpm: '', min_signals: '9' }, weights: { ...f.weights, crs: '51' } }))).toEqual(['limit_rpm', 'min_signals', 'weights.crs'])
+    expect(Object.keys(detectionFormErrors({ ...f, numbers: { ...f.numbers, limit_rpm: '', min_signals: '11' }, weights: { ...f.weights, crs: '51' } }))).toEqual(['limit_rpm', 'min_signals', 'weights.crs'])
   })
   it('finds the field in an API message', () => {
     expect(detectionError('detection.allow_ips "x" is not an IP address or CIDR range: invalid argument', 'settings')).toEqual({ field: 'allow_ips', message: '"x" is not an IP address or CIDR range' })

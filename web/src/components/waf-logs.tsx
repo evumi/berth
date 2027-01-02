@@ -14,7 +14,7 @@ import { Field, Input, NativeSelect } from './ui/input'
 
 /** The platform firewall page's Logs tab: matching events of every organization, newest first. */
 export function PlatformWAFLogs() {
-  const T = useT(), t = T.extensions.waf.platform.logs
+  const T = useT(), t = T.extensions.waf.platform.logs, ssrfRules = T.extensions.waf.detection.ssrfRules
   const [state, setState] = React.useState({ filters: NO_WAF_LOG_FILTERS, before: '' })
   const { filters, before } = state
   // The request ID is typed; it queries once typing pauses, not on every key.
@@ -54,7 +54,7 @@ export function PlatformWAFLogs() {
           <span className="font-mono">{e.client_ip}</span>
           <button type="button" className="break-all font-mono underline decoration-border hover:text-title" onClick={() => showRequest(e.request_id)}>{e.request_id}</button>
         </p>
-        {e.matches.length > 0 && <div className="flex flex-wrap gap-2">{e.matches.map(m => <Badge key={m.rule_id} tone="outline" className="font-mono tabular-nums">{m.rule_id}</Badge>)}</div>}
+        {e.matches.length > 0 && <div className="flex flex-wrap gap-2">{e.matches.map(m => <Badge key={m.rule_id} tone="outline" className="tabular-nums"><span className="font-mono">{m.rule_id}</span>{ssrfRules[m.rule_id]}</Badge>)}</div>}
       </li>)}</ul>
       {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setState(s => ({ ...s, before: '' }))}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setState(s => ({ ...s, before: events.data!.next }))}>{t.older}</Button>}</div>}
     </CardBody>

@@ -3,7 +3,7 @@
 import type { WAFSettings } from '@/lib/waf'
 import type { BlockProblem } from '@/lib/api'
 import type { WAFIPBlock } from '@/lib/waf-ip-blocks'
-import { WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_SIGNALS, banActive, type WAFDetection, type WAFEventKey, type WAFDetectionNode, type WAFDetectionPolicy } from '@/lib/waf-detection'
+import { WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_SIGNALS, banActive, type WAFDetection, type WAFEventKey, type WAFDetectionNode, type WAFDetectionPolicy, type WAFScanGroup } from '@/lib/waf-detection'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
 type Err = (status: number, code: string, message: string, field?: string) => Response
@@ -11,8 +11,8 @@ type Kind = 'production' | 'previews'
 
 export const defaultDetection = (): WAFDetectionPolicy => ({
   mode: 'observe', ban_scope: 'environment', observe_score: 30, limit_score: 60, ban_score: 100, limit_rpm: 30,
-  ban_minutes: 15, repeat_ban_minutes: 60, max_ban_minutes: 60, min_signals: 2, min_error_percent: 30,
-  weights: { crs: 12, probe: 8, method: 6, rate_limited: 2, auth: 2, notfound: 1, app: 2, routes: 2 }, allow_ips: [], exempt_paths: [], app_events_off: [],
+  ban_minutes: 15, repeat_ban_minutes: 60, max_ban_minutes: 1440, min_signals: 2, min_error_percent: 30, group_clients: 5,
+  weights: { crs: 12, ssrf: 12, group: 15, probe: 8, method: 6, rate_limited: 2, auth: 2, notfound: 1, app: 2, routes: 2 }, allow_ips: [], exempt_paths: [], app_events_off: [],
 })
 
 /** The policy with a PUT's partial one applied: absent fields keep their value. */
@@ -29,6 +29,7 @@ export function detectionProblem(p: WAFDetectionPolicy): string {
   if (!['environment', 'project', 'organization'].includes(p.ban_scope)) return 'detection.ban_scope must be environment, project or organization'
   if (p.limit_score <= p.observe_score || p.ban_score <= p.limit_score) return 'detection.ban_score the scores must rise from observe to limit to ban, up to 1000'
   if (p.repeat_ban_minutes < p.ban_minutes || p.max_ban_minutes < p.repeat_ban_minutes) return 'detection.max_ban_minutes the durations must rise from first to repeat to longest, up to 1440 minutes'
+  if (!Number.isInteger(p.group_clients) || p.group_clients < 2 || p.group_clients > 64) return 'detection.group_clients must be 2-64'
   const ip = p.allow_ips.find((v) => !isIPOrRange(v))
   if (ip !== undefined) return `detection.allow_ips "${ip}" is not an IP address or CIDR range`
   const path = p.exempt_paths.find((v) => !v.startsWith('/') || v === '/' || /[*?;%\\]|\.\.|\/\//.test(v))
@@ -58,7 +59,7 @@ export function installWAFDetectionMock(
     base(3, { level: 'ban', shadow: true, client: '198.51.100.8', environment_id: 'env_shop_pr42', host: 'pr-42.example.com', score: 104, signals: sig(['probe', 9, 72], ['notfound', 30, 30]), expires_at: at(4) }),
     base(4, { level: 'limit', client: '203.0.113.81', score: 76, signals: sig(['app', 3, 36, ['signup_abuse', 'invite_limit']], ['auth', 21, 40]) }),
     base(5, { level: 'ban', client: '198.51.100.201', score: 109, signals: sig(['probe', 10, 80], ['method', 5, 30]), blocked: 21, expires_at: at(20), released_at: at(-30), released_by: 'usr_owner' }),
-    base(6, { level: 'ban', client: '203.0.113.150', score: 101, signals: sig(['crs', 6, 72], ['auth', 15, 30]), blocked: 64, expires_at: at(-45) }),
+    base(6, { level: 'ban', client: '203.0.113.150', score: 133, requests: 41, window_minutes: 1440, signals: sig(['ssrf', 5, 60], ['probe', 7, 56], ['group', 1, 15]), strike: 3, blocked: 64, expires_at: at(-45) }),
     ...Array.from({ length: 18 }, (_, i) => base(7 + i, { client: `203.0.113.${20 + i}`, score: 31 + i })),
   ]
   const of = (project: string) => (project === 'prj_shop' ? seeded : [])
@@ -88,7 +89,9 @@ export function installWAFDetectionMock(
     const all = of(m[2]!).filter((d) => (!q.get('env') || d.environment_id === q.get('env')) && (!q.get('level') || d.level === q.get('level'))
       && (q.get('active') !== '1' || banActive(d, Date.now())) && (!q.get('before') || d.id < q.get('before')!))
     const items = all.slice(0, limit)
-    return json({ items, ...(all.length > limit ? { next_before: items[limit - 1]!.id } : {}), nodes: nodes(m[2]!) })
+    const group = (cls: WAFScanGroup['class'], clients: number): WAFScanGroup => ({ class: cls, clients, nodes: 2, first_at: at(-600), last_at: at(-3) })
+    const groups = of(m[2]!).length ? [group('files', 6), group('panels', 3)] : []
+    return json({ items, ...(all.length > limit ? { next_before: items[limit - 1]!.id } : {}), nodes: nodes(m[2]!), groups })
   })
   on('POST', '/orgs/:org/projects/:project/waf/detections/:id/release', (m) => {
     if (role() === 'viewer') return fail(403, 'forbidden', 'member role required')
