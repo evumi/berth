@@ -7161,9 +7161,11 @@ route update keeps it.
 observing is the default. Decisions never wait for the panel. Nodes report detections as
 `AgentMessage.waf_detections_json`; `internal/panel/waf/detections.go` validates them against
 the organization's data, stores them (`waf_detections`, migration 0133) and keeps every ingress node's
-bans equal to the stored ones with `SetWAFBans`: differences numbered per connection, the full set
-when a node is out of step, remaining seconds instead of an end time. `Hello.attack_detection` gates
-it per agent.
+bans equal to the stored ones with `SetWAFBans`: numbered differences within an epoch of the panel, the
+full set when a node is out of step. Nodes refuse an older epoch and ignore repeats, and answer
+what they hold (`CommandResult.waf_bans`), which is what the panel shows. A detection's `rev` orders its
+states everywhere. Counts of one client travel between the nodes of its environment once a
+minute. `Hello.attack_detection` gates it per agent.
 
 Applications add one signal of their own: signed events to `/_berth/security-events`, taken by the
 edge before the preview gate and the WAF (`internal/agent/edge/appevents.go`). The keys
@@ -7178,6 +7180,14 @@ every node counts the last 24 hours itself (`internal/agent/edge/detect_groups.g
 list (`waf_ip_blocks`, migration 0135) shares `SetWAFBans`, its numbering and the nodes' ban file
 with the automatic bans, and is checked before everything else a host does
 (`internal/agent/edge/ipblocks.go`, gate `waf_ip_blocks`).
+
+**API routes and trusted gateways** ([WAF.md](WAF.md)). API routes and `path_match` on exclusions are
+part of the WAF profile; a route that names a service gives its hosts a profile of their own. Gateway
+keys live in `waf_gateway_keys` (migration 0136, sealed with the org DEK) and reach the edge as
+`EdgeHost.waf_gateway_json`, never a container. The agent's `Hello.waf_api_routes` gates all three:
+older agents get the profile without routes and matched exclusions, and no keys. The node's WAF
+status in the heartbeat carries engine numbers and the last hour's inspection counts by service,
+which the panel keeps nowhere.
 
 
 ## Optional JavaScript extensions

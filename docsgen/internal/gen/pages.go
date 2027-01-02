@@ -46,7 +46,7 @@ var guideList = []struct{ path, section string }{
 	{"mcp/connect", "mcp"}, {"mcp/authorization", "mcp"}, {"mcp/secrets", "mcp"},
 	{"apps/headers", "apps"}, {"apps/services", "apps"}, {"apps/templates", "apps"}, {"apps/static-sites", "apps"}, {"apps/sandboxes", "apps"},
 	{"platform/architecture", "platform"}, {"platform/plugins", "platform"}, {"platform/waf", "platform"},
-	{"platform/waf-block-ip", "platform"}, {"platform/waf-detection", "platform"}, {"platform/waf-rules", "platform"}, {"platform/waf-attack-mode", "platform"}, {"platform/waf-ssrf", "platform"}, {"platform/waf-app-events", "platform"}, {"platform/waf-reference", "platform"},
+	{"platform/waf-block-ip", "platform"}, {"platform/waf-detection", "platform"}, {"platform/waf-rules", "platform"}, {"platform/waf-attack-mode", "platform"}, {"platform/waf-ssrf", "platform"}, {"platform/waf-app-events", "platform"}, {"platform/waf-api-routes", "platform"}, {"platform/waf-sources", "platform"}, {"platform/waf-timeouts", "platform"}, {"platform/waf-reference", "platform"},
 	{"platform/extensions", "platform"}, {"platform/geo-routing", "platform"}, {"platform/otel", "platform"}, {"platform/notifications", "platform"}, {"platform/podman", "platform"}, {"platform/mesh", "platform"}, {"platform/cloud-compute", "platform"}, {"platform/github-runners", "platform"}, {"platform/benchmark", "platform"},
 }
 

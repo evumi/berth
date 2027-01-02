@@ -42,6 +42,9 @@ func applyDetection(cur core.WAFSettings, next *core.WAFSettings, role core.Role
 		if err := p.next.NormalizeWAFDetection(); err != nil {
 			return invalid("settings", err.Error())
 		}
+		if !p.next.Detection.Normalized().FitsProfile() {
+			return invalid("detection", "the detection settings are too large; shorten exempt_paths or allow_ips")
+		}
 		if p.next.Detection.Normalized().BanScope == core.WAFBanOrganization && p.old.Detection.Normalized().BanScope != core.WAFBanOrganization && role != core.RoleOwner {
 			return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "detection.ban_scope only owners can make bans cover the whole organization", Field: "detection.ban_scope"}
 		}

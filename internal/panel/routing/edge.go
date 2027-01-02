@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 	"regexp"
 	"sort"
@@ -25,6 +26,8 @@ type EdgeSource interface {
 
 // EdgeInput is the edge part of the route table.
 type EdgeInput struct {
+	// Computed, when set, is told the version of the routes this input became, before they are sent.
+	Computed func(version string)
 	// ClientIPPolicy is the platform policy; nil preserves older panel semantics.
 	ClientIPPolicy *core.WAFClientIP
 	NodeRegions    map[string]string
@@ -33,6 +36,8 @@ type EdgeInput struct {
 	Revoked        []string
 	// Hosts are the domains (by domain id) that go through the edge.
 	Hosts map[string]EdgeHost
+	// Guards tell the project and the allow list of public bucket domains, for the IP block list.
+	Guards map[string]*core.WAFDetectionProfile
 	// Cache is the platform response cache setting (docs/EDGE-CACHE.md); nil: agents keep
 	// their defaults.
 	Cache *core.EdgeCachePlatform
@@ -67,6 +72,8 @@ type EdgeHost struct {
 	// Detection is not fail-closed and does not make a host need the edge: where the edge does
 	// not serve the host, its clients are not judged.
 	Detection *core.WAFDetectionProfile
+	// Gateway is who may name the visitor for a proxy of the customer's own; nil trusts nobody.
+	Gateway *core.WAFGatewayProfile
 	// Analytics is set for production domains of services bound to Evumi in host mode. It is
 	// not fail-closed: a host without an edge still serves its app, just without the script.
 	Analytics *core.AnalyticsProfile
@@ -297,6 +304,9 @@ func storageEdgeHost(in Input, opt Options, dm core.Domain, host string, sv core
 	}
 	if sv.Health.Path != "" {
 		h.HealthTimeoutSeconds = int32(sv.Health.TimeoutSeconds)
+	}
+	if in.Edge != nil && in.Edge.Guards[dm.ID] != nil {
+		h.WafDetectionJson, _ = json.Marshal(in.Edge.Guards[dm.ID])
 	}
 	for _, b := range h.Backends {
 		b.NodeId = nodes[b.Url]

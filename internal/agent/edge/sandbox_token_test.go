@@ -259,6 +259,7 @@ func TestSandboxPreviewTokenHygiene(t *testing.T) {
 		t.Run("gate_cookie/"+tc.name, func(t *testing.T) {
 			seenAuth, seenSbxHdr, seenQuery = "", "", ""
 			waf.called = false
+			srv.wafKnown = wafVerdicts{} // the WAF is shown two of these requests alike
 			req := httptest.NewRequest(http.MethodGet, "https://"+previewHost+"/api?keep=1&"+SandboxTokenParam+"="+rawTok, nil)
 			req.Header.Set("X-Forwarded-Proto", "https")
 			req.Header.Set("Cookie", gateCookieHdr+"; "+hostPrefix+sandboxBase+"="+rawTok)

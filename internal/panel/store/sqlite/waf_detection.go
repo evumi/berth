@@ -80,6 +80,10 @@ func (s *orgStore) PutWAFDetection(ctx context.Context, d core.WAFDetection) err
 		if old != nil && old.ReleasedAt != nil {
 			d.ReleasedAt, d.ReleasedBy = old.ReleasedAt, old.ReleasedBy
 		}
+		// Reports overtake each other, and there may be a second panel: the newer state stays.
+		if old != nil && d.Rev < old.Rev {
+			return nil
+		}
 		d.Blocked = 0
 		b, err := json.Marshal(d)
 		if err != nil {
@@ -217,8 +221,26 @@ func (s *orgStore) ReleaseWAFDetection(ctx context.Context, id, by string, at ti
 
 func (s *orgStore) PruneWAFDetections(ctx context.Context, before time.Time) error {
 	// expires_at is NULL below "ban", and NULL would fall out of a negated comparison.
-	return pruneChunks(ctx, s.d.q,
+	if err := pruneChunks(ctx, s.d.q,
 		`DELETE FROM waf_detections WHERE org_id = ? AND id IN (SELECT id FROM waf_detections WHERE org_id = ? AND updated_at < ?
 			AND (level <> 'ban' OR shadow = 1 OR released_at IS NOT NULL OR expires_at IS NULL OR expires_at <= ?) LIMIT ?)`,
-		s.org, s.org, ts(before), ts(now()), pruneChunk)
+		s.org, s.org, ts(before), ts(now()), pruneChunk); err != nil {
+		return err
+	}
+	// Anyone can make an entry by scanning from many addresses: the newest are kept.
+	var cutoff string
+	err := s.d.q.QueryRowContext(ctx, `SELECT id FROM waf_detections WHERE org_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?`, s.org, maxDetectionRows-1).Scan(&cutoff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return pruneChunks(ctx, s.d.q,
+		`DELETE FROM waf_detections WHERE org_id = ? AND id IN (SELECT id FROM waf_detections WHERE org_id = ? AND id < ?
+			AND (level <> 'ban' OR shadow = 1 OR released_at IS NOT NULL OR expires_at IS NULL OR expires_at <= ?) LIMIT ?)`,
+		s.org, s.org, cutoff, ts(now()), pruneChunk)
 }
+
+// maxDetectionRows is how many detections an organization keeps, apart from bans in force.
+var maxDetectionRows = 50_000

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -52,16 +53,21 @@ type Manager struct {
 	client                                                    atomic.Pointer[wafwire.Client]
 	status                                                    core.WAFPluginStatus
 	events                                                    []core.WAFEvent
-	eventBase                                                 int64              // sequence number of events[0]; see eventKey
+	eventBase                                                 int64 // sequence number of events[0]; see eventKey
+	eventRoutes                                               map[eventKey]routeCount
 	eventSeq                                                  map[eventKey]int64 // newest queued event of a key, by sequence number
 	wake                                                      chan struct{}
 	done                                                      chan struct{}
 	inspections, timeouts, failures, dropped, blocked, logged atomic.Uint64
-	merged                                                    atomic.Uint64         // events folded into a queued one (eventKey)
-	blocks                                                    blockWindow           // blocks per hour for Status.Blocked24h
-	runningCPU                                                atomic.Int32          // CPU limit of the currently running process, 0 when not running
-	runningMemoryMB                                           atomic.Int32          // memory budget of the currently running process, 0 when not running
-	active                                                    *agentpb.SetWAFPlugin // command the currently running process was started with, nil when not running
+	canceled                                                  atomic.Uint64                       // inspections whose client left
+	configuring                                               atomic.Int32                        // /configure calls under way
+	configured                                                atomic.Int64                        // unix nanos of the end of the last one
+	engine                                                    atomic.Pointer[core.WAFEngineStats] // nil when none runs or it does not tell
+	merged                                                    atomic.Uint64                       // events folded into a queued one (eventKey)
+	blocks                                                    blockWindow                         // blocks per hour for Status.Blocked24h
+	runningCPU                                                atomic.Int32                        // CPU limit of the currently running process, 0 when not running
+	runningMemoryMB                                           atomic.Int32                        // memory budget of the currently running process, 0 when not running
+	active                                                    *agentpb.SetWAFPlugin               // command the currently running process was started with, nil when not running
 	// saved is the stateMark of the last saved state (run loop only); drained counts the events
 	// handed to the panel, so a save follows an emptied queue too.
 	saved         uint64
@@ -139,6 +145,7 @@ func New(ctx context.Context, c Config) *Manager {
 		go m.releaseWorker()
 	}
 	go m.run()
+	go m.watchEngine()
 	m.kick()
 	return m
 }
@@ -329,7 +336,10 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	var result wafwire.ConfigureResult
 	cctx, cancel := context.WithCancel(ctx)
 	go cancelUnresponsive(cctx, cancel, c, configureProbeEvery, configureProbeTimeout)
+	m.configuring.Add(1)
 	err := c.Call(cctx, "/configure", wafwire.Configure{Profiles: ps}, &result)
+	m.configured.Store(time.Now().UnixNano())
+	m.configuring.Add(-1)
 	cancel()
 	if err != nil {
 		if _, ok := errors.AsType[*wafwire.StatusError](err); !ok {
@@ -348,7 +358,7 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	m.status.RejectedProfiles = result.Failed
 	m.mu.Unlock()
 	if len(result.Failed) > 0 {
-		return fmt.Errorf("%d of %d WAF profiles rejected", len(result.Failed), len(ps))
+		return fmt.Errorf("%d of %d WAF profiles rejected: %s", len(result.Failed), len(ps), result.Failed[0].Reason)
 	}
 	return nil
 }
@@ -385,7 +395,68 @@ func cancelUnresponsive(ctx context.Context, cancel context.CancelFunc, c *wafwi
 // errRulesOnly is Inspect's answer on a node that was given no plugin. The edge treats it like
 // any unavailable engine (the profile's failure policy decides), but it is not a failure of
 // anything: the engine was never installed, and custom rules are judged by the edge itself.
-var errRulesOnly = errors.New("WAF engine not installed (custom rules only)")
+var errRulesOnly error = rulesOnlyError{}
+
+type rulesOnlyError struct{}
+
+func (rulesOnlyError) Error() string      { return "WAF engine not installed (custom rules only)" }
+func (rulesOnlyError) WAFOutcome() string { return core.WAFOutcomeNoEngine }
+
+// Reloading reports whether the engine compiled rules at some time since began.
+func (m *Manager) Reloading(began time.Time) bool {
+	return m.configuring.Load() > 0 || m.configured.Load() >= began.UnixNano()
+}
+
+// countFailure files a call that brought no verdict under what it was: a client that left and a
+// budget that ended are not the engine's failures.
+func (m *Manager) countFailure(ctx context.Context, err error) {
+	switch o := wafwire.Outcome(ctx, err); {
+	case o == core.WAFOutcomeCanceled:
+		m.canceled.Add(1)
+	case core.WAFOutcomeTimeout(o):
+		m.timeouts.Add(1)
+	default:
+		m.failures.Add(1)
+	}
+}
+
+// statsEvery is how often the engine is asked about itself.
+const statsEvery = 10 * time.Second
+
+// watchEngine keeps the engine's account of itself. An engine of an older release has none (404).
+func (m *Manager) watchEngine() {
+	t := time.NewTicker(statsEvery)
+	defer t.Stop()
+	var last core.WAFEngineStats
+	var of *wafwire.Client
+	var at time.Time
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-t.C:
+		}
+		c := m.client.Load()
+		if c == nil {
+			m.engine.Store(nil)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(m.ctx, 2*time.Second)
+		var s core.WAFEngineStats
+		err := c.Call(ctx, "/stats", nil, &s)
+		cancel()
+		if err != nil {
+			m.engine.Store(nil)
+			continue
+		}
+		now := time.Now()
+		if of == c && s.CPUSeconds >= last.CPUSeconds {
+			s.CPUPercent = (s.CPUSeconds - last.CPUSeconds) / now.Sub(at).Seconds() * 100
+		}
+		last, of, at = s, c, now
+		m.engine.Store(&s)
+	}
+}
 
 // rulesOnly reports that the node has no engine and is not expected to: the panel never gave it
 // a plugin (none bundled, no signed release) or turned it off. m.mu is held.
@@ -413,11 +484,7 @@ func (m *Manager) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdi
 	m.inspections.Add(1)
 	err := c.Call(ctx, "/inspect", r, &v)
 	if err != nil {
-		if ctx.Err() != nil {
-			m.timeouts.Add(1)
-		} else {
-			m.failures.Add(1)
-		}
+		m.countFailure(ctx, err)
 		return v, err
 	}
 	if v.Action != "allow" && v.Action != "log" && v.Action != "block" || len(v.Matches) > 32 {
@@ -445,15 +512,24 @@ func (m *Manager) CountRuleHit(action string) {
 	}
 }
 
+// CountKnownVerdict counts a request whose verdict the edge remembered.
+func (m *Manager) CountKnownVerdict(action string) {
+	m.inspections.Add(1)
+	m.CountRuleHit(action)
+}
+
 // eventMergeWindow is how long a queued event keeps absorbing the same hit: a scanner sending
 // hundreds of requests a second becomes one event per window with a count, instead of filling
 // the node queue (maxQueuedEvents) and the organisation's retained events.
 const eventMergeWindow = 10 * time.Second
 
 // eventKey is what makes two events the same hit: the same rules, from the same client, to the
-// same host, with the same outcome.
+// same host, with the same outcome. Hits on the protocol alone are kept apart by route as well:
+// they come from few routes of an application and say which (core.WAFKindProtocol), while a
+// scanner's many paths stay one event.
 type eventKey struct {
 	org, env, service, host, client, action, rules string
+	method, route, contentType                     string
 }
 
 func keyOf(e *core.WAFEvent) eventKey {
@@ -464,7 +540,11 @@ func keyOf(e *core.WAFEvent) eventKey {
 		}
 		rules = strconv.AppendInt(rules, int64(x.RuleID), 10)
 	}
-	return eventKey{e.OrgID, e.EnvironmentID, e.ServiceID, e.Host, e.ClientIP, e.Action, string(rules)}
+	k := eventKey{org: e.OrgID, env: e.EnvironmentID, service: e.ServiceID, host: e.Host, client: e.ClientIP, action: e.Action, rules: string(rules)}
+	if core.WAFEventKind(e.Matches) == core.WAFKindProtocol {
+		k.method, k.route, k.contentType = e.Method, e.Route, e.ContentType
+	}
+	return k
 }
 
 // Event queues an event for the panel, folding it into the queued one of the same key when
@@ -475,17 +555,28 @@ func (m *Manager) Event(e core.WAFEvent) {
 	k := keyOf(&e)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, queued := m.eventSeq[k]; !queued && k.route != "" && k.route != "*" && !m.roomForRoute(k, e.At) {
+		// The client picks its paths and methods: beyond a few they are one event again.
+		e.Method, e.Route, e.ContentType = "*", "*", "*"
+		k = keyOf(&e)
+	}
 	if seq, ok := m.eventSeq[k]; ok {
 		if i := seq - m.eventBase; i >= 0 && i < int64(len(m.events)) {
 			q := &m.events[i]
 			if d := e.At.Sub(q.At); d < eventMergeWindow && d > -eventMergeWindow {
 				q.Count = max(q.Count, 1) + max(e.Count, 1)
+				if q.Route != e.Route {
+					q.Route = "*"
+				}
+				if q.ContentType != e.ContentType {
+					q.ContentType = "*"
+				}
 				m.merged.Add(1)
 				return
 			}
 		}
 	}
-	if len(m.events) >= maxQueuedEvents {
+	if len(m.events) >= maxQueuedEvents || len(m.events) >= maxQueuedEvents*3/4 && m.holdsMost(e.OrgID) {
 		m.dropped.Add(1)
 		return
 	}
@@ -494,6 +585,47 @@ func (m *Manager) Event(e core.WAFEvent) {
 	}
 	m.eventSeq[k] = m.eventBase + int64(len(m.events))
 	m.events = append(m.events, e)
+}
+
+// maxEventRoutes is how many routes of one client's protocol hits are told apart in a window.
+const maxEventRoutes = 8
+
+type routeCount struct {
+	since time.Time
+	n     int
+}
+
+// roomForRoute counts a new route of a client. The caller holds mu.
+func (m *Manager) roomForRoute(k eventKey, at time.Time) bool {
+	k.method, k.route, k.contentType = "", "", ""
+	c, known := m.eventRoutes[k]
+	if d := at.Sub(c.since); !known || d >= eventMergeWindow || d <= -eventMergeWindow {
+		if len(m.eventRoutes) >= maxQueuedEvents {
+			maps.DeleteFunc(m.eventRoutes, func(_ eventKey, c routeCount) bool { return at.Sub(c.since).Abs() >= eventMergeWindow })
+			if len(m.eventRoutes) >= maxQueuedEvents {
+				return false
+			}
+		}
+		if m.eventRoutes == nil {
+			m.eventRoutes = map[eventKey]routeCount{}
+		}
+		c = routeCount{since: at}
+	}
+	c.n++
+	m.eventRoutes[k] = c
+	return c.n <= maxEventRoutes
+}
+
+// holdsMost: the organization's events fill half of the queue, whose last quarter is for the
+// others. The caller holds mu.
+func (m *Manager) holdsMost(org string) bool {
+	n := 0
+	for i := range m.events {
+		if m.events[i].OrgID == org {
+			n++
+		}
+	}
+	return n >= maxQueuedEvents/2
 }
 
 // maxQueuedEvents bounds the events waiting for the panel.
@@ -550,6 +682,8 @@ func (m *Manager) Status() core.WAFPluginStatus {
 	}
 	s.Inspections = m.inspections.Load()
 	s.Timeouts = m.timeouts.Load()
+	canceled := m.canceled.Load()
+	s.Canceled, s.Engine = &canceled, m.engine.Load()
 	s.Failures = m.failures.Load()
 	s.Dropped = m.dropped.Load()
 	s.Blocked = m.blocked.Load()
@@ -908,11 +1042,7 @@ func (m *Manager) InspectResponse(ctx context.Context, r wafwire.Response) (wafw
 		}
 	}
 	if err := c.Call(ctx, "/response", r, &v); err != nil {
-		if ctx.Err() != nil {
-			m.timeouts.Add(1)
-		} else {
-			m.failures.Add(1)
-		}
+		m.countFailure(ctx, err)
 		return v, err
 	}
 	if v.Action != "allow" && v.Action != "block" && v.Action != "log" || len(v.Matches) > 32 {

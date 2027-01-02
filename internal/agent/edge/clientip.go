@@ -39,6 +39,10 @@ type reqClientIPCache struct {
 	// latency is the request's latency record (edgeLatencyTracker.track). It rides on this
 	// struct so that tracking costs a proxied request no context value of its own.
 	latency *latencyRequest
+
+	// gateway is the visitor's address as the service's own gateway signed it (gateway.go). When
+	// valid it is the client's address whatever the policy is.
+	gateway netip.Addr
 }
 
 func clientIPCacheOf(r *http.Request) *reqClientIPCache {
@@ -226,6 +230,9 @@ func pick(r *http.Request, peer netip.Addr, chain string, p *clientPolicy) (clie
 // peer. The address is invalid when the request's peer address does not parse.
 func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
 	cache := clientIPCacheOf(r)
+	if cache != nil && cache.gateway.IsValid() {
+		return cache.gateway, false
+	}
 	if cache != nil && cache.lastDone && cache.lastPolicy == p {
 		return cache.lastAddr, cache.lastCF
 	}
@@ -252,6 +259,9 @@ func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
 // resolveClientIP is resolveAddr as text; "" when the peer address is unusable.
 func resolveClientIP(r *http.Request, p *clientPolicy) (string, bool) {
 	cache := clientIPCacheOf(r)
+	if cache != nil && cache.gateway.IsValid() {
+		return cache.gateway.String(), false
+	}
 	if cache != nil && cache.lastDone && cache.lastPolicy == p {
 		if !cache.lastAddr.IsValid() {
 			return "", false

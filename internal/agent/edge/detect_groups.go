@@ -48,16 +48,21 @@ func (g *scanGroups) add(k groupKey, client netip.Addr, at, now time.Time) (size
 	}
 	last, known := cs[client]
 	fresh = !known || at.Sub(last) >= sightingRepeat
-	if fresh {
-		if !known && len(cs) >= core.WAFMaxGroupClients {
-			var oldest netip.Addr
-			for c, t := range cs {
-				if !oldest.IsValid() || t.Before(cs[oldest]) {
-					oldest = c
-				}
+	if fresh && !known && len(cs) >= core.WAFMaxGroupClients {
+		var oldest netip.Addr
+		for c, t := range cs {
+			if !oldest.IsValid() || t.Before(cs[oldest]) {
+				oldest = c
 			}
-			delete(cs, oldest)
 		}
+		if now.Sub(cs[oldest]) >= core.WAFGroupWindow {
+			delete(cs, oldest)
+		} else {
+			// Full: one more changes nothing here or on any other node.
+			fresh = false
+		}
+	}
+	if fresh {
 		cs[client] = at
 	}
 	for _, t := range cs {
@@ -111,7 +116,8 @@ func (s *Server) seen(h *hostDetect, e *hostEntry, client netip.Addr, class stri
 	if fresh {
 		s.detect.groups.tell(core.WAFSighting{OrgID: h.org, ProjectID: h.ProjectID, EnvironmentID: h.scope.env, Host: e.cfg.GetHost(), Class: class,
 			Client: core.WAFClientText(core.WAFBanPrefix(client)), At: now.UTC()})
-		s.detect.reports.signal()
+		// It goes with the next report. Sent at once, a scan from many addresses would make every
+		// probe a message to the panel and from there to every node.
 	}
 	return size >= h.GroupClients
 }
@@ -128,7 +134,14 @@ func (s *Server) ApplySightings(b []byte) error {
 	t, now := s.tab.Load(), s.cfg.Now()
 	for _, r := range rs {
 		e := t.hosts[strings.ToLower(r.Host)]
-		if e == nil || e.detect == nil || e.detect.org != r.OrgID || e.detect.ProjectID != r.ProjectID || !r.Valid(now) {
+		if e == nil || e.detect == nil || e.detect.org != r.OrgID || e.detect.ProjectID != r.ProjectID {
+			continue
+		}
+		if r.Class == core.WAFScanTally {
+			s.addTally(e, r, now)
+			continue
+		}
+		if !r.Valid(now) {
 			continue
 		}
 		if p, err := core.ParseWAFClient(r.Client); err == nil {

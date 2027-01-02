@@ -337,6 +337,26 @@ func TestCrossTenant(t *testing.T) {
 			_, e := db.Org(a.org.ID).DeleteWAFEventKey(ctx, a.project.ID, "wek_del")
 			must(t, e)
 		},
+		"CreateWAFGatewayKey": func(t *testing.T) {
+			notFound(t, sb.CreateWAFGatewayKey(ctx, &store.WAFGatewayKey{ID: "wgk_bravo", EnvironmentID: a.prod.ID, ServiceID: a.service.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+			// An own environment does not open another organization's service, nor the reverse.
+			notFound(t, sb.CreateWAFGatewayKey(ctx, &store.WAFGatewayKey{ID: "wgk_bravo", EnvironmentID: b.prod.ID, ServiceID: a.service.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+			notFound(t, sb.CreateWAFGatewayKey(ctx, &store.WAFGatewayKey{ID: "wgk_bravo", EnvironmentID: a.prod.ID, ServiceID: b.service.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+		},
+		"WAFGatewayKeys": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).CreateWAFGatewayKey(ctx, &store.WAFGatewayKey{ID: "wgk_list", EnvironmentID: a.prod.ID, ServiceID: a.service.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+			_, e := sb.WAFGatewayKeys(ctx, a.project.ID)
+			notFound(t, e)
+		},
+		"DeleteWAFGatewayKey": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).CreateWAFGatewayKey(ctx, &store.WAFGatewayKey{ID: "wgk_del", EnvironmentID: a.preview.ID, ServiceID: a.service.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
+			for _, project := range []string{a.project.ID, b.project.ID} {
+				_, e := sb.DeleteWAFGatewayKey(ctx, project, "wgk_del")
+				notFound(t, e)
+			}
+			_, e := db.Org(a.org.ID).DeleteWAFGatewayKey(ctx, a.project.ID, "wgk_del")
+			must(t, e)
+		},
 		"AddWAFDetectionHits": func(t *testing.T) {
 			d := putWAFBan(t, db, a, "wfd_hits")
 			notFound(t, sb.AddWAFDetectionHits(ctx, d.ID, 5))

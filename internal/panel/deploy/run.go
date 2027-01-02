@@ -166,7 +166,7 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 	switch {
 	case r.userCancelled.Load() || errors.Is(err, errCancelled):
 		r.cancelled()
-	case wctx.Err() != nil:
+	case wctx.Err() != nil || o.runCtx.Err() != nil: // a shutdown reaches wctx a moment after runCtx
 		cause := context.Cause(wctx)
 		if errors.Is(cause, errServiceStopped) || errors.Is(cause, errEnvironmentStopped) || errors.Is(cause, errServicePaused) {
 			r.fail(cause)

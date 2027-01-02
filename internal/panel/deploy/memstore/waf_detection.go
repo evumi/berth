@@ -50,6 +50,9 @@ func (o *orgStore) PutWAFDetection(ctx context.Context, d core.WAFDetection) err
 	if old.ReleasedAt != nil {
 		d.ReleasedAt, d.ReleasedBy = old.ReleasedAt, old.ReleasedBy
 	}
+	if found && d.Rev < old.Rev {
+		return nil
+	}
 	d.Blocked = 0
 	b, err := json.Marshal(d)
 	if err != nil {

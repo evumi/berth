@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -185,6 +186,18 @@ func TestWAFDetectionListAndPrune(t *testing.T) {
 	if !slices.Equal(wafIDs(got), []string{"d4_org_ban", "d3_project_ban", "d1_env_ban"}) {
 		t.Fatalf("after prune: %v", wafIDs(got))
 	}
+
+	defer func(n int) { maxDetectionRows = n }(maxDetectionRows)
+	maxDetectionRows = 3
+	for i := range 5 {
+		put(fmt.Sprintf("e%d_limit", i), func(d *core.WAFDetection) { d.Level, d.ExpiresAt = core.WAFLevelLimit, nil })
+	}
+	must(t, s.PruneWAFDetections(ctx, time.Now().Add(-time.Hour)))
+	got, err = s.WAFDetections(ctx, all)
+	must(t, err)
+	if !slices.Equal(wafIDs(got), []string{"e4_limit", "e3_limit", "e2_limit", "d4_org_ban", "d3_project_ban", "d1_env_ban"}) {
+		t.Fatalf("after the row limit: %v", wafIDs(got))
+	}
 }
 
 // An event without "count" stands for one request.
@@ -206,5 +219,29 @@ func TestWAFStatsRequests(t *testing.T) {
 	must(t, err)
 	if want := (core.WAFStats{Total: 4, Blocked: 2, Logged: 2, BlockedRequests: 41, LoggedRequests: 6}); stats != want {
 		t.Fatalf("%+v, want %+v", stats, want)
+	}
+}
+
+// An older state of a detection never replaces a newer one, whoever writes it.
+func TestWAFDetectionRevisions(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "rev", 405)
+	s := db.Org(g.org.ID)
+	d := wafDetectionFor(g, "wfd_rev", g.org.ID)
+	d.Rev = 3
+	must(t, s.PutWAFDetection(ctx, d))
+	old := d
+	old.Rev, old.Level, old.ExpiresAt = 2, core.WAFLevelObserve, nil
+	must(t, s.PutWAFDetection(ctx, old))
+	got, err := s.WAFDetection(ctx, d.ID)
+	must(t, err)
+	if got.Level != core.WAFLevelBan || got.Rev != 3 || got.ExpiresAt == nil {
+		t.Fatalf("%+v", got)
+	}
+	d.Rev, d.Score = 4, 200
+	must(t, s.PutWAFDetection(ctx, d))
+	if got, err = s.WAFDetection(ctx, d.ID); err != nil || got.Score != 200 {
+		t.Fatalf("%+v, %v", got, err)
 	}
 }

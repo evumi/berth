@@ -82,10 +82,13 @@ func (o *orgStore) CreateWAFIPBlock(ctx context.Context, b *core.WAFIPBlock) err
 	n := 0
 	for _, x := range o.s.wafIPBlocks {
 		if x.OrgID == b.OrgID && x.Active(b.CreatedAt) {
-			if n++; n >= core.WAFMaxOrgBlocks || x.ScopeID == b.ScopeID && x.Address == b.Address {
+			if n++; x.ScopeID == b.ScopeID && x.Address == b.Address {
 				return fmt.Errorf("%s: %w", b.Address, core.ErrConflict)
 			}
 		}
+	}
+	if n >= core.WAFMaxOrgBlocks {
+		return core.ErrWAFBlockLimit{Limit: core.WAFMaxOrgBlocks}
 	}
 	o.s.wafIPBlocks = append(o.s.wafIPBlocks, *b)
 	return nil

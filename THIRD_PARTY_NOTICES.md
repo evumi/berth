@@ -24,6 +24,8 @@ following notices from upstream Go modules are preserved:
   - Docker — Copyright 2012-2015 Docker, Inc. This product includes software developed at Docker, Inc. (https://www.docker.com).
 - **`github.com/containerd/stargz-snapshotter`**
   - Apache License 2.0; includes BSD-3-Clause subcomponents from Container Registry Filesystem Project (Copyright 2019 The Go Authors; Copyright 2019 Google LLC).
+- **`github.com/corazawaf/coraza/v3`**
+  - Apache License 2.0. A modified copy is in `third_party/coraza`; its `README.md` states the changes.
 - **`github.com/coreos/go-oidc/v3`**
   - CoreOS Project — Copyright 2014 CoreOS, Inc. This product includes software developed at CoreOS, Inc.
 - **`github.com/docker/cli`**

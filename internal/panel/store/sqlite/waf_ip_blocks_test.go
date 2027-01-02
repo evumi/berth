@@ -65,6 +65,10 @@ func TestWAFIPBlocks(t *testing.T) {
 	if b.RemovedBy != "usr_y" || b.Active(time.Now()) {
 		t.Fatalf("%+v", b)
 	}
+	var limit core.ErrWAFBlockLimit
+	if errors.As(s.CreateWAFIPBlock(ctx, &core.WAFIPBlock{ID: "6-wib_same", Scope: core.WAFBanOrganization, Address: "2001:db8:0:1::/64"}), &limit) {
+		t.Fatal("blocked already is not the same as full")
+	}
 	if _, err := s.RemoveWAFIPBlock(ctx, "1-wib_env", "usr_y", time.Now()); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("lifted twice: %v", err)
 	}

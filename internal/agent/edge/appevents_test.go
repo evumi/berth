@@ -206,8 +206,8 @@ func TestAppEventReplay(t *testing.T) {
 	}
 }
 
-// However low the settings are, an application's word alone never bans; with something the edge
-// saw itself it does.
+// However low the settings are, an application's word alone never bans, nor with a probe or two
+// next to it; with enough that the edge saw itself it does.
 func TestAppEventsAloneNeverBan(t *testing.T) {
 	low := func(p *core.WAFDetectionPolicy) {
 		enforce(p)
@@ -225,6 +225,10 @@ func TestAppEventsAloneNeverBan(t *testing.T) {
 		for range 3 {
 			f.send(call{host: hostA.host, client: attacker, path: "/.env"})
 		}
+		if banned(f, hostA.host, attacker) {
+			t.Fatalf("%s: banned for three probes", name)
+		}
+		f.send(call{host: hostA.host, client: attacker, path: "/.env"})
 		if !banned(f, hostA.host, attacker) {
 			t.Fatalf("%s: not banned although the edge saw a scan too", name)
 		}

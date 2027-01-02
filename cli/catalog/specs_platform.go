@@ -134,7 +134,7 @@ var platformSpecs = []*spec{
 	{name: "platform waf-ip-blocks", use: "IP addresses blocked on every domain", method: "GET", path: "/platform/waf/ip-blocks", scope: "platform:admin",
 		query: []qparam{q("active", "active", "1: only those in force"), q("before", "before", "The previous page's next_before"), q("limit", "limit", "1-200 (default 50)")}},
 	{name: "platform waf-ip-block", use: "Block an IP address on every domain of every organization", method: "POST", path: "/platform/waf/ip-blocks", scope: "platform:admin",
-		body: []field{req("address", "address", "IP address, or a range in CIDR notation"), num("minutes", "duration_minutes", "How long, in minutes (default 60)"), boolean("permanent", "permanent", "No end (owners only)"),
+		body: []field{req("address", "address", "IP address, or a range in CIDR notation"), num("minutes", "duration_minutes", "How long, in minutes (default 60)"), boolean("permanent", "permanent", "No end"),
 			str("reason", "reason", "Why, for your colleagues"), boolean("confirm", "confirm", "Go ahead after reading the warnings of an earlier answer")}},
 	{name: "platform waf-ip-unblock", use: "Lift a platform IP block", method: "DELETE", path: "/platform/waf/ip-blocks/{block}", scope: "platform:admin"},
 	{name: "platform moe", use: "JavaScript extension runtime settings and ingress status", method: "GET", path: "/platform/moe/", scope: "platform:admin"},

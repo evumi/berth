@@ -5095,12 +5095,54 @@ WAF is off. `detection_warning` is present when a connected ingress node's agent
 | GET | `/orgs/{org}/projects/{project}/waf/detections` | `{items: [detection], next_before?, nodes: [{node, state}], groups: [{class: files\|panels\|injection\|ssrf, clients, nodes, first_at, last_at}]}`, newest first. Filters `env`, `level` (`observe\|limit\|ban`), `active=1` (bans in force), `before`, `limit` 1–200 (50). `projects:read` |
 | POST | `/orgs/{org}/projects/{project}/waf/detections/{detection}/release` | `200` detection, with `pending_nodes` when ingress nodes have not confirmed. `409` not in force, `403` a ban of the whole organization and not an owner. `projects:write` plus member/owner |
 | GET | `/orgs/{org}/projects/{project}/waf/ip-blocks` | `{items: [{id, project_id?, environment_id?, scope, address, reason, created_by, created_at, expires_at?, removed_at?, removed_by?, blocked, last_hit_at?}], next_before?, nodes: [{node, state}]}`, newest first, with the organization's own. Filters `active=1`, `before`, `limit`. `projects:read` |
-| POST | `/orgs/{org}/projects/{project}/waf/ip-blocks` | `{address, scope: environment\|project\|organization, environment_id?, duration_minutes? (60) \| permanent?, reason?, confirm?}` → `201` block, with `pending_nodes` and `unsupported_nodes`. `409` `ip_block_confirm` or `ip_block_refused` with `error.problems: [{kind: proxy\|node\|allow_list\|self\|wide, hard, value?}]`; `409 conflict` blocked already or the list is full. `projects:write` plus member/owner; organization scope and `permanent` are an owner's |
+| POST | `/orgs/{org}/projects/{project}/waf/ip-blocks` | `{address, scope: environment\|project\|organization, environment_id?, duration_minutes? (60) \| permanent?, reason?, confirm?}` → `201` block, with `nodes` (as in the list), `pending_nodes`, `unsupported_nodes`, `unverified_nodes` and `in_effect`: true when every ingress node confirmed the list and the routes. `409` `ip_block_confirm` or `ip_block_refused` with `error.problems: [{kind: proxy\|node\|allow_list\|self\|wide, hard, value?}]`; `409 conflict` blocked already in this scope; `409 ip_block_limit` the list is full, the message names the limit. `projects:write` plus member/owner; organization scope and `permanent` are an owner's |
 | DELETE | `/orgs/{org}/projects/{project}/waf/ip-blocks/{block}` | `200` block, with `pending_nodes`. `409` not in force. `projects:write` plus member/owner |
 | GET, POST, DELETE | `/platform/waf/ip-blocks[/{block}]` | The platform's own list, for every domain: the same without `scope`. Platform administrators |
 | GET | `/orgs/{org}/projects/{project}/waf/event-keys` | `{items: [{id, environment_id, created_by?, created_at}]}`, newest first, never the value. `projects:read` |
 | POST | `/orgs/{org}/projects/{project}/waf/event-keys` | `{environment_id}` → `201` key with `key`, the value, this once. `409` when the environment has two. `projects:write` plus member/owner |
 | DELETE | `/orgs/{org}/projects/{project}/waf/event-keys/{key}` | `204`; events signed with it are refused from the next route update. `projects:write` plus member/owner |
+
+### API routes, trusted gateways, inspection time
+
+Contract: [WAF.md](WAF.md) "API routes", "Trusted gateway", "Where an address comes from" and
+"Inspection time and why it runs out".
+
+**Settings.** `settings.api_routes` (`PUT .../waf`) is a list of `{id?, enabled, scope?: all|production|previews,
+service_id?, path, match?: exact|segment, methods, content_types?, body?: "json", note?}`, at most 50.
+When present it replaces the stored list; an `id` that is not stored is replaced by a new one. A
+`service_id` must be a service of the project (`404`); invalid routes are `422`.
+`effective.*.api_routes` holds the enabled routes of the environment kind that name no service.
+`exclusions[]` (also `POST .../waf/exclusions`) accept `path_match: exact|segment|prefix`; `prefix`
+is stored as absent. `api_routes_warning` is present when the project has routes or an exclusion with
+`path_match` and a connected ingress node's agent is too old to apply them. The audit record
+`project.waf.update` gains the number of `api_routes` and may list `api_routes` in `changed`.
+
+| Method | Path | Result |
+|---|---|---|
+| POST | `/orgs/{org}/projects/{project}/waf/api-routes/preview` | `{method, path, content_type?, service_id?, kind?: "production" (default)\|"previews", api_routes?}` → `{method_allowed, type_allowed, by?, as_json}`; `by` is `default`, `api_compat` or a route's id, absent when refused. A query in `path` is dropped. `api_routes` tries that list instead of the stored one. Saves nothing. `projects:read` |
+| GET | `/orgs/{org}/projects/{project}/waf/api-routes/observed` | `{items: [{service_id, environment_id, method, route, content_type, rules, events, requests, last, covered}], events, truncated}`: protocol-only events of rules 920420 and 911100 grouped, at most 50, most requests first; `events` is how many were read (up to 1000 a rule). `projects:read` |
+| GET | `/orgs/{org}/projects/{project}/waf/gateway-keys` | `{items: [{id, environment_id, service_id, created_by?, created_at}]}`, never the value. `projects:read` |
+| POST | `/orgs/{org}/projects/{project}/waf/gateway-keys` | `{environment_id, service_id}` → `201` key with `key` (`<id>.<secret>`), this once, `no-store`. `404` not of this project, `409` two exist. `projects:write`, not a viewer |
+| DELETE | `/orgs/{org}/projects/{project}/waf/gateway-keys/{key}` | `204`; signatures of the key are ignored from the next route update. `projects:write`, not a viewer |
+| GET | `/orgs/{org}/projects/{project}/waf/health` | `{items: [{environment_id, service_id, ...summary, nodes: [{node, ...summary}]}], window_minutes: 60, outcomes: [names in order], nodes_without_timings: [node]}`. `projects:read` |
+
+Health summary: `{requests, timeouts, failed_open, failed_closed, outcomes: {name: n}, wait_ms?, run_ms?,
+total_ms?, bodies: [{le, requests, timeouts}], sources?: {source: n}, gateway?: {result: n}}`. The three
+times are `{p50, p95, p99}` in milliseconds, absent without a sample. `le` is a size in bytes (0, 1024,
+4096, 16384, 65536) and `-1` for the last bucket.
+
+Audit: `project.waf.gateway_key_create` and `project.waf.gateway_key_delete` (`key`, `environment`,
+`service`).
+
+**Events** (`GET .../waf/events` and `/platform/waf/events`) gain `kind` (`attack|protocol|rule`),
+`source`, `peer_ip`, `route`, `content_type`, `client_request_id` and `trace_id`; each is absent when
+unknown, and `route` and `content_type` are `*` when a merged event's requests differ.
+
+**Platform node status** (`GET /platform/waf`) gains `canceled` (requests whose client left, no longer
+counted in `timeouts`; absent from older agents), `engine` (`{slots, in_use, waiting, abandoned,
+abandoned_total, abandoned_ms, abandoned_max_ms, profiles, configuring, last_configure_ms,
+goroutines, heap_bytes, gc_cycles, gc_pause_ms, gc_cpu_percent, cpu_seconds, cpu_percent}`) and
+`timings` (a health summary of all services of the node).
 
 Applications send events to `POST /_berth/security-events` on their own hostname, not to the panel
 ([WAF.md](WAF.md) "Events from the application").
@@ -5111,14 +5153,20 @@ started_at, updated_at, expires_at?, released_at?, released_by?}`. `types` are t
 signal. `client` is an IPv4 address or an IPv6 /64; `shadow` means the environment only observed; `blocked` counts the requests the ban
 refused. A ban of the whole organization is listed in every project; where it started in another one
 the item has `foreign: true` and no project, environment, service, host, nodes or signals. Node
-`state`: `ok`, `syncing` (has not confirmed the current bans), `offline`, `unsupported`.
+`state`: `ok` (holds the current list in full), `syncing` (has not confirmed it), `partial` (no room for
+`missing` entries), `unsaved` (enforced, not on disk), `unverified` (took it, and is too old to say
+whether in full), `offline`, `unsupported`; for `ip-blocks` also `routes` (has the list, has not confirmed
+the routes). A node also has `list_version` and `route_version`, the last it confirmed. A release's
+`pending_nodes` includes the unverified ones. `rev` of a detection grows with every change.
+`ban_scope` of previews is accepted and acts as `environment`.
 
 Audit: `project.waf.detection_release` (`detection`, `client`, `scope`, `strike`, `pending_nodes`);
 `project.waf.event_key_create` and `project.waf.event_key_delete` (`key`, `environment`);
 `project.waf.update` gains each environment's `detection` mode and `detection` in `changed`.
 
 Agent stream: `Hello.attack_detection`, `EdgeHost.waf_detection_json`, `AgentMessage.waf_detections_json`
-(up), `PanelMessage.waf_bans` (down, `SetWAFBans`) and `PanelMessage.waf_app_events_json` (down: events
+(up), `PanelMessage.waf_bans` (down, `SetWAFBans`, answered with
+`CommandResult.waf_bans`: what the node holds) and `PanelMessage.waf_app_events_json` (down: events
 other nodes accepted).
 
 ## Optional JavaScript extensions

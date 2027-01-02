@@ -133,6 +133,9 @@ type reqState struct {
 	hasWAFResp bool
 	idRW       identityResponseWriter
 	det        detRequest
+	// gatewayResult is 1 + the gateway* result of a signed request, 0 without a signature.
+	gatewayResult uint8
+	gatewayUnsure bool // the signature holds, and may have been used before
 
 	e         *hostEntry
 	v         *visitor
@@ -221,7 +224,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// r.WithContext + context.WithValue allocations entirely.
 	var st *reqState
 	if e.storage != nil || e.static == nil || e.waf != nil ||
-		e.cfg.GetProtected() || e.attackMode != nil || e.detect != nil || s.detect.bans.blocks.n.Load() > 0 ||
+		e.cfg.GetProtected() || e.attackMode != nil || e.detect != nil || e.gateway != nil || s.detect.bans.blocks.n.Load() > 0 ||
 		(e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "") ||
 		(e.static != nil && len(e.static.proxies) > 0) {
 		st = acquireReqState()
@@ -229,6 +232,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), reqStateKey{}, st))
 	}
 
+	s.admitGateway(r, e, st)
 	if !s.admitAddress(w, r, e, rid) {
 		return
 	}
@@ -253,21 +257,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Before everything that costs something: a banned client does not solve challenges, use the
+	// WAF or wake a sleeping service, and a flood of refusals is not one traffic event each (the
+	// detection counts them).
+	if e.detect != nil && !s.detectAdmit(w, r, e, &st.det, rid) {
+		return
+	}
 	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host, rid)
 	defer finishTraffic()
 	tw, _ := w.(*trafficResponseWriter)
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()
-	if e.detect != nil {
-		// Before everything that costs something: a banned client does not solve challenges, use
-		// the WAF or wake a sleeping service.
-		if !s.detectAdmit(w, r, e, &st.det, rid) {
-			return
-		}
-		if tw != nil {
-			judged := r
-			defer func() { s.detectFinish(judged, e, &st.det, tw.status) }()
-		}
+	if e.detect != nil && tw != nil {
+		judged := r
+		defer func() { s.detectFinish(judged, e, &st.det, tw.status) }()
 	}
 	if !s.checkAttackMode(w, r, t, e, host, secure, rid) {
 		return
@@ -1027,6 +1030,9 @@ func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) 
 func (s *Server) clientIP(r *http.Request, e *hostEntry) (client netip.Addr, cloudflare, ok bool) {
 	policy := e.clientPolicy()
 	cache := clientIPCacheOf(r)
+	if cache != nil && cache.gateway.IsValid() {
+		return cache.gateway, false, true
+	}
 	if cache != nil && cache.edgeDone && cache.edgePolicy == policy {
 		return cache.edgeAddr, cache.edgeCF, cache.edgeOK
 	}

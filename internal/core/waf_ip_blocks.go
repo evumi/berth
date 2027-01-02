@@ -31,6 +31,21 @@ const (
 	wafBlockMinBits6, wafBlockWideBits6 = 32, 48
 )
 
+// ErrWAFBlockLimit: a new entry does not fit. It is an ErrConflict.
+type ErrWAFBlockLimit struct {
+	Limit int
+	// Platform: of all organizations together, which is what an ingress node holds.
+	Platform bool
+}
+
+func (e ErrWAFBlockLimit) Error() string {
+	if e.Platform {
+		return fmt.Sprintf("the ingress nodes hold at most %d IP blocks of all organizations together", e.Limit)
+	}
+	return fmt.Sprintf("at most %d IP blocks can be in force", e.Limit)
+}
+func (ErrWAFBlockLimit) Unwrap() error { return ErrConflict }
+
 // WAFIPBlock is one entry of the list.
 type WAFIPBlock struct {
 	ID            string    `json:"id"`

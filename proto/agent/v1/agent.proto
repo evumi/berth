@@ -381,6 +381,8 @@ message Hello {
   bool waf_ip_blocks = 478;
   // Takes PanelMessage.waf_sightings_json.
   bool waf_scan_groups = 479;
+  // Understands WAF profiles with api_routes and path_match, and EdgeHost.waf_gateway_json.
+  bool waf_api_routes = 480;
 }
 
 message RunningJob {
@@ -767,6 +769,7 @@ message CommandResult {
     DiagnoseInstanceResult diagnose_instance = 91;
     EphemeralRunnerResult ephemeral_runner = 92;
     bytes headscale_json = 93; // PanelHeadscale: what the panel program printed
+    WAFBansResult waf_bans = 94;
   }
 }
 // DiagnoseInstance asks for what the container engine reports about one service instance's
@@ -2013,6 +2016,9 @@ message EdgeHost {
   // Attack detection profile (core.WAFDetectionProfile JSON). Unset: detection is off. An older
   // agent ignores it and detects nothing (Hello.attack_detection).
   bytes waf_detection_json = 24;
+  // Keys a trusted gateway in front of the service signs the visitor's address with
+  // (core.WAFGatewayProfile JSON). An older agent ignores it and sees the gateway's address.
+  bytes waf_gateway_json = 25;
   // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
   bytes otel_rum_json = 18;
   // Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
@@ -2033,7 +2039,8 @@ message EdgeHost {
 // SetWAFBans changes the temporary bans a node enforces. Changes are numbered per connection: a
 // node applies them only when base is the sequence it holds, answers ok without applying what it
 // already has (seq not above its own), and otherwise refuses, upon which the panel sends the full
-// set. Sending a message twice changes nothing.
+// set. Sending a message twice changes nothing, a full set included: no two messages of an epoch
+// with an order have the same seq. The node answers with WAFBansResult.
 message SetWAFBans {
   string epoch = 1;          // names the numbering; another epoch starts with full
   uint64 base = 2;           // the sequence these changes follow
@@ -2042,6 +2049,12 @@ message SetWAFBans {
   repeated WAFBan bans = 5;
   // Detections the panel has dealt with (stored or rejected); the node stops repeating them.
   repeated string confirmed = 6;
+  // core.WAFDetection.rev of each of them, in the same order; 0 or missing: not known. A newer
+  // state of a detection stays unconfirmed.
+  repeated uint32 confirmed_revs = 7;
+  // Orders the epochs: a node refuses one older than its own, whose messages were overtaken. 0: an
+  // older panel, whose full sets always apply.
+  uint64 epoch_order = 8;
 }
 
 message WAFBan {
@@ -2056,6 +2069,18 @@ message WAFBan {
   // platform's. permanent: it has no end and ttl_seconds says nothing.
   bool block = 6;
   bool permanent = 7;
+  // When it ends, by the panel's clock. It only names the end: a node that holds this ban with the
+  // same one never moves its own end further away.
+  int64 end_unix_ms = 8;
+}
+
+// WAFBansResult is what a node holds after SetWAFBans, also when it refused the message.
+message WAFBansResult {
+  string epoch = 1;
+  uint64 seq = 2;
+  uint64 epoch_order = 3;
+  uint32 refused = 4;  // entries of this message it has no room for or cannot read
+  bool persisted = 5;  // on disk: a restart keeps them
 }
 
 message EdgeRedirect {

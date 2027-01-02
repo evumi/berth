@@ -57,7 +57,7 @@ func TestDisabledRestoreAndBounds(t *testing.T) {
 	}
 	for i := range 1100 {
 		// Distinct clients: identical events would merge into one (TestEventsMerge...).
-		m.Event(core.WAFEvent{At: time.Now(), ClientIP: fmt.Sprintf("10.0.%d.%d", i>>8, i&255)})
+		m.Event(core.WAFEvent{At: time.Now(), OrgID: fmt.Sprint(i % 3), ClientIP: fmt.Sprintf("10.0.%d.%d", i>>8, i&255)})
 	}
 	// The queue itself still caps at 1000 (100 of the 1100 dropped); draining now takes most of
 	// a full queue in one call (eventDrainBatch) instead of a tenth of it.

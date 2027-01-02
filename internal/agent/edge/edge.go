@@ -156,20 +156,22 @@ type Server struct {
 	analyticsUp *analyticsUpstream
 	rum         *otelRUMState
 
-	// wafInFlight/wafCapacity bound concurrent WAF inspections. Capacity defaults to 32 and is
-	// kept aligned with the plugin's advertised slot count (see wafCapacityReporter) rather than
-	// a fixed guess, so the edge does not admit more concurrent inspections than the engine
-	// actually has room for. Short bursts above wafCapacity wait in a bounded FIFO queue
-	// (wafWaiters, capped at wafQueueMax) until a slot opens or the inspection budget expires.
-	wafInFlight     atomic.Int64
-	wafSlotMu       sync.Mutex
-	wafWaiters      []chan struct{}
-	wafQueued       atomic.Int64
-	wafQueueFull    atomic.Uint64
-	wafQueueTimeout atomic.Uint64
+	gateways gatewayNonces
+
+	// wafSlots bounds concurrent WAF inspections. Its limit is the plugin's advertised slot count
+	// (wafCapacityReporter), wafCapacity (32) without a plugin, so the edge does not admit more
+	// inspections than the engine has room for. Short bursts above it wait in a bounded FIFO
+	// queue (wafQueueMax) until a slot opens or the inspection budget expires. wafLarge keeps
+	// large bodies from taking all of them.
+	wafSlots  wafGate
+	wafLarge  wafGate
+	wafKnown  wafVerdicts
+	wafCost   wafCost
+	wafHealth wafHealth
 	// wafBuffering counts requests receiving their body prefix for inspection (waf.go).
+	wafBufferMu         sync.Mutex
 	wafBuffering        atomic.Int64
-	wafBufferingOrgs    map[string]int // guarded by wafSlotMu
+	wafBufferingOrgs    map[string]int // guarded by wafBufferMu
 	wafBufferingRefused atomic.Uint64
 	wafCapacity         atomic.Int64
 	// wafResponseHeld counts requests holding a transaction the engine keeps for response
@@ -236,6 +238,7 @@ type hostEntry struct {
 	waf           *core.WAFProfile
 	attackMode    *core.AttackModeProfile
 	detect        *hostDetect    // attack detection policy (detect.go); nil: off
+	gateway       *hostGateway   // whose signed visitor addresses count (gateway.go)
 	guard         *hostGuard     // whose IP blocks count here (ipblocks.go)
 	rateScope     string         // whose rate counts this host's requests belong to (rateScope)
 	rules         *wafRuleSet    // custom WAF rules of waf, compiled; nil: none
@@ -341,6 +344,8 @@ func New(cfg Config) *Server {
 	_, _ = rand.Read(s.localPowKey)
 	s.powAuto = newPoWAutoTracker()
 	s.detect = newDetector(cfg.Now)
+	s.gateways.init(cfg.Now())
+	s.wafSlots.limit, s.wafLarge.limit = s.wafSlotLimit, s.wafLargeLimit
 	s.loadBans()
 	s.loadState()
 	s.loadAnalytics()
@@ -506,8 +511,8 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			c := proto.Clone(h).(*agentpb.EdgeHost)
 			c.Protected, c.Toolbar, c.ForwardUser, c.Wake, c.CacheOff = false, false, false, false, false
 			c.SandboxTokenHash = ""
-			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson, c.FlagsJson, c.WafDetectionJson = nil, nil, nil, nil, nil, nil, nil, nil
-			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, cache: sh.mode != core.StorageCacheOff}
+			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson, c.FlagsJson, c.WafDetectionJson, c.WafGatewayJson = nil, nil, nil, nil, nil, nil, nil, nil, nil
+			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, guard: guardOf(h.GetWafDetectionJson(), h.GetOrgId(), h.GetEnvId()), cache: sh.mode != core.StorageCacheOff}
 			continue
 		}
 		// A decode failure here used to fail the whole Apply (ErrStale aside, nothing else in
@@ -562,6 +567,9 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 				detects[k] = hd
 			}
 			e.detect = hd
+		}
+		if e.gateway, err = decodeGateway(h.GetWafGatewayJson()); err != nil {
+			s.log.Warn("edge: gateway keys rejected; the host trusts no gateway", "host", host, "err", err)
 		}
 		if wp != nil {
 			e.wafIP = newClientPolicy(wp.ClientIP)

@@ -55,6 +55,7 @@ type Store struct {
 	wafEvents          []core.WAFEvent
 	wafDetections      map[string]core.WAFDetection // by ID
 	wafEventKeys       []store.WAFEventKey          // oldest first
+	wafGatewayKeys     []store.WAFGatewayKey        // oldest first
 	wafIPBlocks        []core.WAFIPBlock            // oldest first
 	scriptVersions     map[string]core.ScriptVersion
 	scriptBindings     map[string]core.ScriptBinding

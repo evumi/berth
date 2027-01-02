@@ -64,12 +64,86 @@ summary: 防火墙的分数、默认值、规则编号、上限和命令，需�
 ## 上限 {#limits}
 
 - 请求内容只检查前 128 KB。超过 4000 个参数的请求会被拒绝。
-- 命中事件保留 7 天，不保存访问路径和内容。
+- 命中事件保留 7 天，不保存完整路径、参数和内容，只留一个抹掉编号的路径轮廓。
 - 每个项目最多 50 条自定义规则。
 - 手动封禁最长 366 天或永久，网段最大 IPv4 `/16`、IPv6 `/32`。
 - 上报一次最多 50 个事件、16 KB，每个密钥每秒 20 个。
 - 检测不包括 gRPC。
 
+## API 路由 {#api-routes}
+
+- 每个项目最多 50 条，每条最多 10 种内容类型。方法限 `GET HEAD POST PUT PATCH DELETE OPTIONS`。
+- 只放宽两条规则：`911100`（请求方法）和 `920420`（内容类型）。其他规则不变，包括 `921150`。
+- 路径按“完全一致”或“包括下级路径”比较。表单、multipart、XML 类型不能按 JSON 检查。
+- 指定了服务的路由会让防火墙插件多占一份内存（每台节点最多 32 份规则）。
+
+## 网关密钥 {#gateway}
+
+请求头格式：
+
+```text
+X-Berth-Gateway: k=<密钥 ID>,t=<秒级时间戳>,n=<随机串>,ip=<访客地址>,v1=<十六进制 HMAC-SHA256>
+```
+
+签名内容依次是 `berth-gateway-v1`、`t`、`n`、`ip`、请求方法、小写域名（不带端口）、路径和参数，用换行连接。密钥值是 `<id>.<secret>`，HMAC 密钥就是 `secret` 这段文字本身。
+
+- 时间偏差不超过 1 分钟。随机串 16 到 64 个字母、数字、`_` 或 `-`，只能用一次。
+- 每个服务在每个环境最多 2 个密钥。
+- 每台节点最多记住 400000 个随机串，每个密钥 120000 个。单个密钥在一台节点上持续超过每秒约 500 个请求时，超出的按未签名处理。
+- 防重放只在单台节点内：另一台入口节点在这一分钟内仍会接受同一个签名一次。
+
+## 访客地址来源 {#sources}
+
+| 代号 | 意思 | 能代表一个访客 |
+|---|---|---|
+| `direct` | 直接访问 | 是 |
+| `cloudflare` | 经 Cloudflare | 是 |
+| `forwarded` | 经你配置的代理 | 是 |
+| `gateway` | 网关签名 | 是 |
+| `shared` | 共享出口 | 否 |
+| `proxy` | 代理没说访客是谁 | 否 |
+
+Cloudflare Worker 跨域请求的公共地址是 `2a06:98c0:3600::103`。
+
+## 检查超时 {#timeouts}
+
+- 时间上限：平台的检查超时（默认 50 毫秒）加每 KB 请求内容 20 毫秒。
+- 同时检查的请求数是插件 CPU 数加 1。4 KB 及以上的请求内容最多占用其中减一个。
+- 边缘排队最多 256 个。请求内容接收最长 5 秒。
+- 检查耗时覆盖最近一小时；每台节点最多统计 200 个服务，上报最忙的 50 个。节点重启后清零。
+- 事件里新增：来源、连接地址、路径轮廓、内容类型、请求编号。
+
+| 代号 | 原因 | 算超时 |
+|---|---|---|
+| `ok` | 已检查 | |
+| `partial` | 请求内容超过上限，只检查了前面的部分，随后放行 | |
+| `client_canceled` | 客户端提前断开 | |
+| `buffer_full` | 同时接收的请求体太多 | |
+| `body_timeout` | 客户端请求体发送超时 | |
+| `queue_full` | 排队已满 | |
+| `queue_timeout` | 排队时超时，或轮到时剩余时间已不够检查 | 是 |
+| `engine_wait` | 在引擎里等待时超时 | 是 |
+| `engine_run` | 执行规则时超时 | 是 |
+| `reload` | 加载新规则时超时 | 是 |
+| `rpc` | 引擎进程没有响应 | |
+| `profile` | 节点没有这个域名的规则 | |
+| `engine_error` | 引擎拒绝了请求 | |
+| `no_engine` | 节点没有安装引擎 | |
+
+## 能承受多少访问 {#capacity}
+
+在一台 6 核（vCPU）的入口节点上实测，其中 4 核给防火墙：
+
+| 请求 | 每秒 |
+|---|---|
+| 来自已封禁的地址 | 约 9,100 |
+| 一分钟内见过的同样请求 | 约 5,200 |
+| 新的页面请求，完整检查 | 约 2,400 |
+| 1 KB 的 JSON，完整检查 | 约 1,190 |
+| 3 KB 的 JSON，完整检查 | 约 640 |
+
+不够时，先给插件加 CPU，再加入口节点。每秒十万次以上的攻击，应该先由 CDN 或机房的防护挡掉。
+
 ## 命令行 {#cli}
 
-[waf get](/docs/commands/waf-get)、[waf set](/docs/commands/waf-set)、[waf events](/docs/commands/waf-events)、[waf rule-add](/docs/commands/waf-rule-add)、[waf presets](/docs/commands/waf-presets)、[waf detections](/docs/commands/waf-detections)、[waf release](/docs/commands/waf-release)、[waf ip-blocks](/docs/commands/waf-ip-blocks)、[waf ip-block](/docs/commands/waf-ip-block)、[waf ip-unblock](/docs/commands/waf-ip-unblock)、[waf event-key-create](/docs/commands/waf-event-key-create)。平台开关是 [platform waf-set](/docs/commands/platform-waf-set)。
+[waf get](/docs/commands/waf-get)、[waf set](/docs/commands/waf-set)、[waf events](/docs/commands/waf-events)、[waf rule-add](/docs/commands/waf-rule-add)、[waf presets](/docs/commands/waf-presets)、[waf detections](/docs/commands/waf-detections)、[waf release](/docs/commands/waf-release)、[waf ip-blocks](/docs/commands/waf-ip-blocks)、[waf ip-block](/docs/commands/waf-ip-block)、[waf ip-unblock](/docs/commands/waf-ip-unblock)、[waf event-key-create](/docs/commands/waf-event-key-create)、[waf routes-observed](/docs/commands/waf-routes-observed)、[waf routes-preview](/docs/commands/waf-routes-preview)、[waf gateway-keys](/docs/commands/waf-gateway-keys)、[waf gateway-key-create](/docs/commands/waf-gateway-key-create)、[waf gateway-key-remove](/docs/commands/waf-gateway-key-remove)、[waf health](/docs/commands/waf-health)。API 路由本身用 `waf set --api-routes` 保存。平台开关是 [platform waf-set](/docs/commands/platform-waf-set)。

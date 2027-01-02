@@ -60,13 +60,18 @@ type WAFSettings struct {
 	// ..., rule 920420); preset rest-api-compat. Off by default: a stored project must keep
 	// behaving as it did.
 	APICompat bool `json:"api_compat"`
+	// APIRoutes do the same for single routes (waf_api_routes.go).
+	APIRoutes []WAFAPIRoute `json:"api_routes,omitempty"`
 }
 type WAFExclusion struct {
 	ID         string `json:"id,omitempty"`
 	RuleID     int    `json:"rule_id"`
 	PathPrefix string `json:"path_prefix,omitempty"`
-	Target     string `json:"target,omitempty"`
-	Note       string `json:"note,omitempty"`
+	// PathMatch is how PathPrefix is compared: WAFPathExact, WAFPathSegment, or "" for a literal
+	// prefix, which is what exclusions stored before it mean (/api also covers /api2).
+	PathMatch string `json:"path_match,omitempty"`
+	Target    string `json:"target,omitempty"`
+	Note      string `json:"note,omitempty"`
 }
 type WAFRepo struct {
 	Mode       string         `json:"mode,omitempty"`
@@ -87,6 +92,8 @@ type WAFProfile struct {
 	// APICompat changes how CRS is compiled, so it is part of the profile ID; omitempty keeps
 	// the ID of every profile without it unchanged, so upgrading recompiles nothing.
 	APICompat bool `json:"api_compat,omitempty"`
+	// APIRoutes of this environment kind and service; part of the ID for the same reason.
+	APIRoutes []WAFAPIRoute `json:"api_routes,omitempty"`
 	// SSRF: see WAFEnvironment; omitted for the default, for the same reason.
 	SSRF string `json:"ssrf,omitempty"`
 	// Rules are the enabled custom rules of this environment kind, judged by the edge. They are
@@ -116,6 +123,20 @@ type WAFEvent struct {
 	// rules, client, host and action into one event (docs/WAF.md "Events"). At, RequestID and
 	// Method are the first request's. Zero (older agents, a single request) means one.
 	Count int `json:"count,omitempty"`
+	// Kind is WAFEventKind of Matches, filled in when events are read.
+	Kind string `json:"kind,omitempty"`
+	// Source is where ClientIP comes from (waf_source.go) and PeerIP the address that connected
+	// to the node. Empty from older agents.
+	Source string `json:"source,omitempty"`
+	PeerIP string `json:"peer_ip,omitempty"`
+	// Route is the path with everything that may be an ID or a secret taken out, and ContentType
+	// the request's media type without parameters. "*" stands for several in a merged event.
+	Route       string `json:"route,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	// RequestID goes to the application as X-Berth-Request-Id. ClientRequestID and TraceID are
+	// what the request itself carried (X-Request-Id, traceparent): the sender's word.
+	ClientRequestID string `json:"client_request_id,omitempty"`
+	TraceID         string `json:"trace_id,omitempty"`
 }
 type WAFEventFilter struct {
 	ProjectID     string
@@ -140,10 +161,13 @@ type WAFPluginStatus struct {
 	Blocked     uint64 `json:"blocked"`
 	Logged      uint64 `json:"logged"`
 	Inspections uint64 `json:"inspections"`
-	Timeouts    uint64 `json:"timeouts"`
-	Failures    uint64 `json:"failures"`
-	Dropped     uint64 `json:"dropped"`
-	Isolated    bool   `json:"isolated"`
+	// Timeouts are inspections whose budget ended, Canceled those whose client left first; agents
+	// before Canceled counted both as timeouts.
+	Timeouts uint64  `json:"timeouts"`
+	Canceled *uint64 `json:"canceled,omitempty"`
+	Failures uint64  `json:"failures"`
+	Dropped  uint64  `json:"dropped"`
+	Isolated bool    `json:"isolated"`
 	// Blocked24h is the number of blocks in the last 24 hours (a rolling window the agent
 	// keeps, docs/EDGE-OVERVIEW.md) and Profiles the number of profiles the node holds. Both
 	// nil: an older agent that reports neither.
@@ -157,6 +181,9 @@ type WAFPluginStatus struct {
 	// configuration, not a process crash): their hosts use their failure policy, but the
 	// process itself was never restarted over this, since restarting would not fix bad data.
 	RejectedProfiles []WAFConfigureFailure `json:"rejected_profiles,omitempty"`
+	// Engine is the process's own account, and Health the last hour by service, from the edge.
+	Engine *WAFEngineStats `json:"engine,omitempty"`
+	Health []WAFHealthRow  `json:"health,omitempty"`
 }
 
 // WAFConfigureFailure is one profile rejected by /configure. It never causes the plugin
@@ -217,6 +244,15 @@ func ValidateWAFExclusions(xs []WAFExclusion) error {
 		if x.RuleID < 900000 || x.RuleID > 999999 || len(x.Note) > 256 || len(x.PathPrefix) > 256 || strings.ContainsAny(x.PathPrefix, "\r\n\x00\\") || x.PathPrefix != "" && !strings.HasPrefix(x.PathPrefix, "/") {
 			return wafInvalid("exclusion")
 		}
+		switch x.PathMatch {
+		case "":
+		case WAFPathExact, WAFPathSegment:
+			if p, ok := NormalizeWAFPath(x.PathPrefix); !ok || p != x.PathPrefix {
+				return wafInvalid("exclusion path")
+			}
+		default:
+			return wafInvalid("exclusion path_match")
+		}
 		if x.Target != "" && !wafTarget.MatchString(x.Target) && x.Target != "ARGS_NAMES" && x.Target != "REQUEST_BODY" && x.Target != "REQUEST_FILENAME" {
 			return wafInvalid("exclusion target")
 		}
@@ -248,6 +284,9 @@ func (s WAFSettings) Validate() error {
 	if err := ValidateWAFExclusions(s.Exclusions); err != nil {
 		return err
 	}
+	if err := ValidateWAFAPIRoutes(s.APIRoutes); err != nil {
+		return err
+	}
 	return ValidateWAFRules(s.Rules, s.NextRuleCode)
 }
 func (r WAFRepo) Validate() error {
@@ -256,7 +295,15 @@ func (r WAFRepo) Validate() error {
 	}
 	return ValidateWAFExclusions(r.Exclusions)
 }
+
+// EffectiveWAF is the profile of an environment kind without what is set for single services.
 func EffectiveWAF(p WAFPlatform, s WAFSettings, kind EnvKind, repo *WAFRepo) *WAFProfile {
+	return EffectiveServiceWAF(p, s, kind, "", repo)
+}
+
+// EffectiveServiceWAF is the profile of a service's hosts. Services differ in it only when an API
+// route names one of them: every profile of a node is a rule set in the engine's memory.
+func EffectiveServiceWAF(p WAFPlatform, s WAFSettings, kind EnvKind, service string, repo *WAFRepo) *WAFProfile {
 	e := s.Previews
 	if kind == EnvProduction {
 		e = s.Production
@@ -270,6 +317,7 @@ func EffectiveWAF(p WAFPlatform, s WAFSettings, kind EnvKind, repo *WAFRepo) *WA
 		xs[i].Note = ""
 	}
 	rules := profileRules(s.Rules, kind)
+	routes := profileAPIRoutes(s.APIRoutes, kind, service)
 	if s.AllowRepoConfig && repo != nil {
 		e.Paranoia = max(e.Paranoia, repo.Paranoia)
 		if repo.Mode == "block" {
@@ -278,7 +326,7 @@ func EffectiveWAF(p WAFPlatform, s WAFSettings, kind EnvKind, repo *WAFRepo) *WA
 		// Keep project exclusions first and bound the effective compiler input: by count, and
 		// by the size an agent accepts (WAFMaxProfileBytes), so a repository file can never
 		// push a profile past what the edge decodes.
-		room := WAFMaxProfileBytes - wafProfileSize(&WAFProfile{Exclusions: xs, ClientIP: wafWorstClientIP, Rules: rules})
+		room := WAFMaxProfileBytes - wafProfileSize(&WAFProfile{Exclusions: xs, ClientIP: wafWorstClientIP, Rules: rules, APIRoutes: routes})
 		for _, x := range repo.Exclusions[:min(len(repo.Exclusions), max(200-len(xs), 0))] {
 			x.ID, x.Note = "", ""
 			b, _ := json.Marshal(x)
@@ -292,7 +340,7 @@ func EffectiveWAF(p WAFPlatform, s WAFSettings, kind EnvKind, repo *WAFRepo) *WA
 	if fail == "inherit" {
 		fail = p.FailMode
 	}
-	out := &WAFProfile{ResponseHeaders: e.ResponseHeaders, Paranoia: min(e.Paranoia, p.MaxParanoia), Block: e.Mode == "block" && p.AllowBlockMode, FailClosed: fail == "closed", AnomalyThreshold: s.AnomalyThreshold, BodyLimitKB: min(s.BodyLimitKB, p.BodyLimitKB), TimeoutMS: p.InspectTimeoutMS, Exclusions: xs, ClientIP: p.ClientIP, APICompat: s.APICompat}
+	out := &WAFProfile{ResponseHeaders: e.ResponseHeaders, Paranoia: min(e.Paranoia, p.MaxParanoia), Block: e.Mode == "block" && p.AllowBlockMode, FailClosed: fail == "closed", AnomalyThreshold: s.AnomalyThreshold, BodyLimitKB: min(s.BodyLimitKB, p.BodyLimitKB), TimeoutMS: p.InspectTimeoutMS, Exclusions: xs, ClientIP: p.ClientIP, APICompat: s.APICompat, APIRoutes: routes}
 	if e.SSRF != WAFSSRFLog {
 		out.SSRF = e.SSRF // the default stays out of the ID
 	}
@@ -336,7 +384,7 @@ func (s WAFSettings) CheckProfileSize() error {
 	p.Enabled, p.ClientIP = true, wafWorstClientIP
 	s.Production.Enabled, s.Previews.Enabled = true, true
 	for _, kind := range []EnvKind{EnvProduction, EnvPreview} {
-		if n := wafProfileSize(EffectiveWAF(p, s, kind, nil)); n > WAFMaxProfileBytes {
+		if n := wafProfileSize(EffectiveServiceWAF(p, s, kind, wafAllServices, nil)); n > WAFMaxProfileBytes {
 			return fmt.Errorf("%w: the WAF profile for %s environments would be %d KiB, over the %d KiB limit; remove some exclusions or rules", ErrInvalid, kind, (n+1023)>>10, WAFMaxProfileBytes>>10)
 		}
 	}
@@ -363,6 +411,7 @@ func (p WAFProfile) Validate() error {
 	s.BodyLimitKB = p.BodyLimitKB
 	s.AnomalyThreshold = p.AnomalyThreshold
 	s.Exclusions = p.Exclusions
+	s.APIRoutes = p.APIRoutes
 	if err := s.Validate(); err != nil {
 		return err
 	}

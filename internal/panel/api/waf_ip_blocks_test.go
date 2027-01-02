@@ -98,3 +98,63 @@ func TestWAFIPBlocks(t *testing.T) {
 		t.Fatalf("%s", s)
 	}
 }
+
+// Each case is told apart: nothing is said to be in effect before every node has both the list and
+// the routes, and a full list says what its limit is.
+func TestWAFIPBlockAnswers(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/waf/ip-blocks"
+	for name, c := range map[string]struct {
+		before, after string
+		inEffect      bool
+		pending       int
+		unverified    int
+	}{
+		"all confirmed":    {waf.DetectionRoutes, waf.DetectionOK, true, 0, 0},
+		"not on disk":      {waf.DetectionOK, waf.DetectionUnsaved, true, 0, 0},
+		"routes under way": {waf.DetectionOK, waf.DetectionRoutes, false, 1, 0},
+		"no room":          {waf.DetectionOK, waf.DetectionPartial, false, 1, 0},
+		"older agent":      {waf.DetectionOK, waf.DetectionUnverified, false, 0, 1},
+	} {
+		f := &fakeBlocks{Manager: waf.New(waf.Config{Store: h.db}), before: c.before, after: c.after, routes: h.routes}
+		h.s.d.WAF = f
+		var b blockResult
+		w.owner.must(201, "POST", base, map[string]any{"address": "203.0.113.7", "scope": "project"}, &b)
+		if b.InEffect != c.inEffect || len(b.PendingNodes) != c.pending || len(b.UnverifiedNodes) != c.unverified || len(b.Nodes) != 1 {
+			t.Errorf("%s: %+v", name, b)
+		}
+		if f.early {
+			t.Errorf("%s: the nodes were asked before the routes were pushed", name)
+		}
+		w.owner.must(200, "DELETE", base+"/"+b.ID, nil, nil)
+	}
+	h.s.d.WAF = &fakeBlocks{Manager: waf.New(waf.Config{Store: h.db}), err: core.ErrWAFBlockLimit{Limit: core.WAFMaxOrgBlocks}}
+	if r := w.owner.do("POST", base, map[string]any{"address": "203.0.113.7", "scope": "project"}); r.status != 409 || !strings.Contains(string(r.body), codeIPBlockLimit) || !strings.Contains(string(r.body), "500") {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+}
+
+type fakeBlocks struct {
+	*waf.Manager
+	before, after string
+	err           error
+	routes        *fakeRoutes
+	pushes        int
+	early         bool
+}
+
+func (f *fakeBlocks) AddBlock(ctx context.Context, st store.WAFIPBlockStore, b *core.WAFIPBlock) ([]waf.DetectionNode, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.pushes = f.routes.n
+	if _, err := f.Manager.AddBlock(ctx, st, b); err != nil {
+		return nil, err
+	}
+	return []waf.DetectionNode{{Node: "n1", State: f.before}}, nil
+}
+
+func (f *fakeBlocks) BlockNodes(context.Context) ([]waf.DetectionNode, error) {
+	f.early = f.early || f.routes.n == f.pushes
+	return []waf.DetectionNode{{Node: "n1", State: f.after}}, nil
+}

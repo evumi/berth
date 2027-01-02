@@ -300,3 +300,16 @@ func TestRefresherEdgeStorageCapabilityDefaultsToNo(t *testing.T) {
 type relayOnly struct{}
 
 func (relayOnly) PanelRelay(string) bool { return false }
+
+// The bucket's edge host carries its project, for the IP block list.
+func TestStorageHostCarriesItsGuard(t *testing.T) {
+	in := storageInput()
+	in.Edge.Guards = map[string]*core.WAFDetectionProfile{"dom_cdn": {ProjectID: "prj_1"}}
+	out, err := Render(in, Options{NodeID: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := edgeHost(out.Edge, "cdn.example.org"); h == nil || !strings.Contains(string(h.WafDetectionJson), `"project_id":"prj_1"`) {
+		t.Fatalf("%+v", h)
+	}
+}

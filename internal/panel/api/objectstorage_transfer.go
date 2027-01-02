@@ -32,7 +32,6 @@ func (s *server) uploadStorageObject(w http.ResponseWriter, r *http.Request) {
 	// A canceled context alone does not interrupt a stalled incoming request body.
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(10 * time.Minute))
-	defer controller.SetReadDeadline(time.Time{})
 	r.Body = http.MaxBytesReader(w, r.Body, objectstorage.MaxUploadSize)
 	defer r.Body.Close()
 	object := objectstorage.Object{Key: r.URL.Query().Get("key"), Size: r.ContentLength, ContentType: r.Header.Get("Content-Type")}
@@ -41,6 +40,9 @@ func (s *server) uploadStorageObject(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.d.ObjectStorage.Upload(ctx, o, p, e, chi.URLParam(r, "bucket"), object, r.Body, overwrite == "true")
 	if err == nil {
+		// After an error it stays: cleared, a connection whose read ran out of time would be kept,
+		// and every later request on it would arrive canceled.
+		_ = controller.SetReadDeadline(time.Time{})
 		s.storageAudit(r, "object.upload", map[string]any{"bucket": chi.URLParam(r, "bucket"), "size": object.Size})
 	}
 	s.storageResult(w, r, http.StatusNoContent, nil, err)
