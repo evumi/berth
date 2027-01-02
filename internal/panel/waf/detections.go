@@ -44,11 +44,12 @@ type sentBan struct {
 
 // nodeBans is what one connection of a node was told.
 type nodeBans struct {
-	send      sync.Mutex // one push at a time; held without detections.mu
+	send      sync.Mutex // one push at a time; held without detections.mu, guards warned
 	epoch     string
 	seq       uint64
 	full      bool // the next push replaces the node's set
 	synced    bool
+	warned    bool // that the node refuses the list; once, not every tick
 	sent      map[banKey]sentBan
 	confirmed []string
 	redo      map[banKey]bool   // tell again: the node may have replaced what it was told
@@ -613,6 +614,7 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 	m.det.mu.Unlock()
 	nb.send.Lock()
 	defer nb.send.Unlock()
+	reason := ""
 	// Once more when the node says it is out of step: that push is the full set.
 	for range 2 {
 		msg, commit := m.nextPush(nb)
@@ -624,6 +626,7 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 		cancel()
 		if err == nil && res.GetOk() {
 			commit()
+			nb.warned = false
 			return
 		}
 		m.det.mu.Lock()
@@ -635,8 +638,12 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 		if err != nil {
 			return // the next tick tries again
 		}
+		reason = res.GetError()
 	}
-	slog.Warn("waf: the node did not take the ban list", "node", node)
+	if !nb.warned {
+		nb.warned = true
+		slog.Warn("waf: the node did not take the ban list", "node", node, "err", reason)
+	}
 }
 
 // nextPush builds the message that brings a node up to date, and the function that records that
