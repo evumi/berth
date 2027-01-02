@@ -303,7 +303,6 @@ type Orchestrator struct {
 	cleanup    map[string][]cleanupItem // node -> queued removals (cleanup.go), mirrored in the store
 	flushLocks map[string]*sync.Mutex   // one queue run per node at a time; later callers wait
 	loaded     chan struct{}            // closed once Run has loaded the persisted cleanup queue
-	waiting    map[string]bool          // deployments told they wait for a node
 	queuedWhy  map[string]string        // deployment id -> the queued-state reason last put on its timeline
 	offline    map[string]*time.Timer   // node -> pending failover (P1)
 	failovers  map[string]*failoverAttempt
@@ -374,7 +373,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
-		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{}, queuedWhy: map[string]string{},
+		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), queuedWhy: map[string]string{},
 		kept: map[string]keptInst{}, runs: map[string]*run{}, helloAt: map[string]time.Time{},
 		dbCertBackoff: map[string]dbCertBackoffState{},
 		recoveries:    map[string]*recovery{},
@@ -510,13 +509,16 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	// With no worker online (e.g. agents still reconnecting after a panel restart) deployments
-	// stay queued instead of failing; OnHello kicks the queue when a node connects. A cordoned
-	// worker counts: deployments pinned to it run in place, the rest fail with a clear error.
-	noWorker := false
+	// With no worker online (e.g. agents still reconnecting after a panel restart), or only ones
+	// without network isolation, deployments stay queued instead of failing; OnHello kicks the
+	// queue when a node connects. A cordoned worker counts: deployments pinned to it run in place,
+	// the rest fail with a clear error.
+	noWorker, noWorkerMsg := false, ""
 	if len(keys) > 0 {
 		_, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true, AllowCordoned: true})
-		noWorker = errors.Is(err, scheduler.ErrNoNode)
+		if noWorker = errors.Is(err, scheduler.ErrNoNode); noWorker {
+			noWorkerMsg = noWorkerText(err)
+		}
 	}
 	limit := o.concurrencyLimit(ctx)
 	for _, k := range keys {
@@ -531,7 +533,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 			// as long as an online static_edge ingress node is available (and a builder node
 			// with NeedWorker: false when a Git build is needed).
 			if !o.canRunStaticWithoutWorker(ctx, newest) {
-				o.noteWaiting(ctx, newest)
+				o.noteQueued(ctx, newest, noWorkerMsg, noWorkerMsg) // a changed reason is a new entry
 				continue
 			}
 		}
@@ -569,7 +571,6 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		wctx, cancel := context.WithCancelCause(ctx)
 		ar := &activeRun{cancel: cancel, done: make(chan struct{}), dep: newest.ID}
 		o.active[k] = ar
-		delete(o.waiting, newest.ID)
 		o.wg.Add(1)
 		o.mu.Unlock()
 		go func(d *core.Deployment) {
@@ -589,15 +590,14 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 	}
 }
 
-// noteWaiting adds one timeline entry per deployment that is held in the queue.
-func (o *Orchestrator) noteWaiting(ctx context.Context, d *core.Deployment) {
-	o.mu.Lock()
-	seen := o.waiting[d.ID]
-	o.waiting[d.ID] = true
-	o.mu.Unlock()
-	if !seen {
-		o.event(ctx, o.store.Org(d.OrgID), d.ID, "", "Waiting for a worker node to come online.")
+// noWorkerText says why no worker can take a deployment: none is online, or the online ones are
+// refused because their containers could reach other nodes and environments.
+func noWorkerText(err error) string {
+	var ni *scheduler.NotIsolatedError
+	if !errors.As(err, &ni) {
+		return "Waiting for a worker node to come online."
 	}
+	return fmt.Sprintf("Waiting: worker nodes are online but refused, because container network isolation is not enforced on them (%s). The deployment starts once an isolated worker is online.", strings.Join(ni.Nodes, "; "))
 }
 
 // slotsWaitText says why a deployment waits for a slot. running counts every holder of a slot:
