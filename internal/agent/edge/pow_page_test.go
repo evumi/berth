@@ -22,7 +22,7 @@ const (
 
 var powChallengeRE = regexp.MustCompile(`var CHALLENGE="([^"]+)"`)
 
-func powTestServer(t *testing.T, now *time.Time, p core.AttackModeProfile) *Server {
+func powTestServer(t *testing.T, now *time.Time, p core.AttackModeProfile, health ...string) *Server {
 	t.Helper()
 	srv := New(Config{
 		Now: func() time.Time { return *now },
@@ -37,7 +37,7 @@ func powTestServer(t *testing.T, now *time.Time, p core.AttackModeProfile) *Serv
 	}
 	if err := srv.Apply(&agentpb.ApplyEdge{
 		Version: "1", PowKey: bytes.Repeat([]byte{0x44}, 32),
-		Hosts: []*agentpb.EdgeHost{{Host: powTestHost, Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9999", Weight: 1}}, AttackModeJson: raw}},
+		Hosts: []*agentpb.EdgeHost{{Host: powTestHost, Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9999", Weight: 1}}, AttackModeJson: raw, HealthPath: strings.Join(health, "")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -210,5 +210,35 @@ func BenchmarkPoWPage(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		writePoWChallengePage(httptest.NewRecorder(), r, powTestHost, strings.Repeat("a", 90), 18, "8f3ac41e9b7d2065")
+	}
+}
+
+func TestPoWLetsTheHealthCheckThrough(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		health, method, path string
+		pass                 bool
+	}{
+		{"/healthz", http.MethodGet, "/healthz", true},
+		{"/healthz", http.MethodHead, "/healthz", true},
+		{"/healthz", http.MethodPost, "/healthz", false},
+		{"/healthz", http.MethodGet, "/healthz/", false},
+		{"/healthz", http.MethodGet, "/healthz/admin", false},
+		{"/healthz", http.MethodGet, "/healthz?next=/admin", false},
+		{"/healthz", http.MethodGet, "/HEALTHZ", false},
+		{"/healthz", http.MethodGet, "/%68ealthz", false},
+		{"/healthz", http.MethodGet, "/healthz/%2e%2e/admin", false},
+		{"/healthz", http.MethodGet, "/", false},
+		{"/status?full=1", http.MethodGet, "/status?full=1", true},
+		{"/status?full=1", http.MethodGet, "/status", false},
+		{"/", http.MethodGet, "/", false},
+		{"/?up", http.MethodGet, "/?up", false},
+		{"//", http.MethodGet, "//", false},
+		{"", http.MethodGet, "/healthz", false},
+	} {
+		srv := powTestServer(t, &now, core.AttackModeProfile{Enabled: true, Difficulty: core.AttackModeMinDifficulty, TTLSeconds: 1800}, tc.health)
+		if rec := powDo(srv, tc.method, tc.path, "", nil); (rec.Code == http.StatusOK) != tc.pass {
+			t.Errorf("health %q, %s %s: %d", tc.health, tc.method, tc.path, rec.Code)
+		}
 	}
 }

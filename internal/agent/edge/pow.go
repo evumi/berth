@@ -295,6 +295,17 @@ func powPathExempt(r *http.Request, bypass []string) bool {
 	return false
 }
 
+// powHealthCheck reports whether r is exactly the service's own health check, query included, so
+// outside monitoring keeps working. Unlike bypass paths this needs no setting, so it covers nothing
+// below the path and never the home page.
+func powHealthCheck(r *http.Request, healthPath string) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	p, _, _ := strings.Cut(healthPath, "?")
+	return p != "" && path.Clean(p) != "/" && r.URL.RequestURI() == healthPath
+}
+
 func (s *Server) powKeysOf(t *table) [][]byte {
 	if t != nil && len(t.powKeys) > 0 {
 		return t.powKeys
@@ -393,7 +404,7 @@ func (s *Server) checkAttackMode(w http.ResponseWriter, r *http.Request, t *tabl
 	if !enforced {
 		return true
 	}
-	if powPathExempt(r, e.attackMode.BypassPaths) {
+	if powPathExempt(r, e.attackMode.BypassPaths) || powHealthCheck(r, e.cfg.GetHealthPath()) {
 		return true
 	}
 	keys := s.powKeysOf(t)
