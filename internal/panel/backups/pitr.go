@@ -44,6 +44,8 @@ const (
 	// pitrStartupWait is how long enabling waits to learn that the archiver cannot start (a
 	// database without max_slot_wal_keep_size, a refused login).
 	pitrStartupWait = 20 * time.Second
+	// pitrEnableTimeout bounds enabling once the archiver was asked to start.
+	pitrEnableTimeout = 2 * time.Minute
 )
 
 // SetPitrHooks connects what a restore needs from the rest of the panel, which is built after
@@ -204,6 +206,10 @@ func (m *Manager) PitrEnable(ctx context.Context, orgID, serviceID string, in Pi
 		return nil, err
 	}
 	defer clearEnc(enc)
+	// From here the archiver runs and holds a replication slot. A request that goes away must
+	// not leave it behind with PITR recorded as off.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pitrEnableTimeout)
+	defer cancel()
 	// A restart of an earlier archive is not resumed: the new one starts from now, so the
 	// recoverable range begins with the first base backup.
 	res, err := m.sendPitr(ctx, inst.NodeID, archiveMsg("ensure", inst, nil, t, secret, dbEnv, prefix, false, enc), vals)

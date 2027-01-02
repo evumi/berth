@@ -12,6 +12,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -376,6 +377,7 @@ func TestRestoreDatabaseAllEngines(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			var live atomic.Bool
 			// Simulate deploy orchestrator making the new database service healthy on Kick.
 			e.m.cfg.Kick = func() {
 				svcs, _ := e.ms.Org(e.org).Services(ctx, e.project.ID)
@@ -387,12 +389,16 @@ func TestRestoreDatabaseAllEngines(t *testing.T) {
 						ID: ids.New(ids.Instance), OrgID: e.org, ServiceID: s.ID, EnvironmentID: e.prod.ID,
 						NodeID: "node1", ContainerID: "ctr-new-" + kind, State: core.InstanceHealthy,
 					})
+					e.liveSoon(s.ID, func() { live.Store(true) })
 				}
 			}
 
 			var gotRestore *agentpb.RunRestore
 			e.agents.onSend = func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 				if rr := m.GetRunRestore(); rr != nil {
+					if kind != "redis" && !live.Load() {
+						t.Errorf("%s: restored before the deployment was live", kind)
+					}
 					gotRestore = rr
 					return &agentpb.CommandResult{
 						Ok:     true,
@@ -734,6 +740,7 @@ func TestRestoreRedisFailsClosedOnNodeMismatch(t *testing.T) {
 				ID: ids.New(ids.Instance), OrgID: e.org, ServiceID: s.ID, EnvironmentID: e.prod.ID,
 				NodeID: "node2", ContainerID: "ctr-wrong-node", State: core.InstanceHealthy,
 			})
+			e.liveSoon(s.ID, nil)
 		}
 	}
 	e.agents.onSend = func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
@@ -802,6 +809,7 @@ func TestRestoreDatabaseFromPreviewTargetsProductionAndPreservesCredentials(t *t
 				ID: ids.New(ids.Instance), OrgID: e.org, ServiceID: s.ID, EnvironmentID: e.prod.ID,
 				NodeID: "node1", ContainerID: "ctr-restored-prod", State: core.InstanceHealthy,
 			})
+			e.liveSoon(s.ID, nil)
 		}
 	}
 	var gotEnv map[string]string
@@ -1081,6 +1089,7 @@ func TestRestoreMongoKeepsApplicationDatabaseNaming(t *testing.T) {
 					if s.ID != db.ID {
 						_ = e.ms.Org(e.org).CreateInstance(ctx, &core.Instance{ID: ids.New(ids.Instance), OrgID: e.org, ServiceID: s.ID,
 							EnvironmentID: e.prod.ID, NodeID: "node1", ContainerID: "ctr-new", State: core.InstanceHealthy})
+						e.liveSoon(s.ID, nil)
 					}
 				}
 			}
@@ -1172,4 +1181,21 @@ func TestGetServiceBackupSettingsFiltersEphemeralNodes(t *testing.T) {
 	if !foundPerm {
 		t.Fatalf("persistent worker missing from AvailableNodes: %+v", view.AvailableNodes)
 	}
+}
+
+// liveSoon makes the service's deployment live after its instance was healthy for a moment;
+// before is called first.
+func (e *extEnv) liveSoon(serviceID string, before func()) {
+	ctx := context.Background()
+	e.m.wg.Go(func() {
+		time.Sleep(20 * time.Millisecond)
+		if before != nil {
+			before()
+		}
+		os := e.ms.Org(e.org)
+		deps, _ := os.Deployments(ctx, serviceID, e.prod.ID, 1)
+		for _, d := range deps {
+			_ = os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployLive, "", time.Now())
+		}
+	})
 }

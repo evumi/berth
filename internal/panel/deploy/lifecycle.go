@@ -406,6 +406,7 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	var exited []exitedInstance
 	var cutOff []core.Instance // running without their environment network
 	var cutOffCtr []string
+	var running []core.Instance
 	if len(hello.GetContainers()) > 0 {
 		live, err := o.store.System().AllLiveInstances(ctx)
 		if err != nil {
@@ -426,6 +427,9 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 				if inst, ok := byID[id]; ok {
 					if o.adoptAddr(ctx, node.ID, inst, c.GetContainerId(), c.GetBackendAddr(), c.GetExtraBackendAddrs()) {
 						changed = true
+					}
+					if c.GetState() == "running" && inst.NodeID == node.ID {
+						running = append(running, inst)
 					}
 					if c.GetState() == "exited" && inst.State == core.InstanceHealthy {
 						if c.GetStoppedOutside() && inst.NodeID == node.ID && (inst.ContainerID == "" || inst.ContainerID == c.GetContainerId()) {
@@ -492,6 +496,7 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 		o.scheduleRecovery(x.Instance, node.ID, x.container, 0)
 	}
 	o.recoverExitedMembers(ctx, node, members)
+	o.reopenMySQLOf(ctx, running)
 	for k, i := range cutOff {
 		if i.Member != databases.ProxyMember && o.replicatedCluster(ctx, i) {
 			// Bringing such a member back in place could revive a replaced primary, and a
@@ -534,7 +539,8 @@ func (o *Orchestrator) replicatedCluster(ctx context.Context, inst core.Instance
 // queueClusterRestarts redeploys each multi-member database that lost members on a
 // node that was away (a reboot). Starting such a member in place could revive a primary another
 // member replaced meanwhile; a deployment recovers the primary first and replaces the rest,
-// which is the clusters' own recovery. Nothing is queued while one runs or is queued already.
+// which is the clusters' own recovery. One that is queued already does for these members too;
+// while one runs, they are looked at again once it is over.
 func (o *Orchestrator) queueClusterRestarts(ctx context.Context, node core.Node, exited []core.Instance) {
 	type key struct{ org, svc, env string }
 	seen := map[key]bool{}
@@ -553,8 +559,18 @@ func (o *Orchestrator) queueClusterRestarts(ctx context.Context, node core.Node,
 			continue
 		}
 		ds, err := os.Deployments(ctx, i.ServiceID, i.EnvironmentID, 20)
-		if err != nil || slices.ContainsFunc(ds, func(d core.Deployment) bool { return d.InProgress() }) {
+		if err != nil || slices.ContainsFunc(ds, deploying) {
+			var same []core.Instance
+			for _, x := range exited {
+				if (key{x.OrgID, x.ServiceID, x.EnvironmentID}) == k {
+					same = append(same, x)
+				}
+			}
+			o.restartMembersLater(node, same)
 			continue
+		}
+		if slices.ContainsFunc(ds, func(d core.Deployment) bool { return d.InProgress() }) {
+			continue // queued: it looks at the members itself when it starts (dropExited)
 		}
 		d := &core.Deployment{
 			ID: newID("dep_"), OrgID: i.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID,
@@ -711,6 +727,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 			rcancel()
 		}
 		o.proxyMembersStarted(i)
+		o.reopenMySQLOf(ctx, []core.Instance{i})
 		return
 	}
 	if ev.GetAction() == "stop" {

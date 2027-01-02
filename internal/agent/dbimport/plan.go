@@ -213,7 +213,9 @@ func (Mongo) Plan(req *agentpb.RunImport) (*Plan, error) {
 	p.File = []byte("password: \"" + pw + "\"\n")
 	p.Argv = []string{"mongorestore", "--archive", "--authenticationDatabase=admin", "--username=" + user, "--config=" + p.Path}
 	if o.GetClean() {
-		p.Argv = append(p.Argv, "--drop")
+		// --drop would also replace this database's logins with those of the dump, and the password
+		// the panel holds would stop working.
+		p.Argv = append(p.Argv, "--drop", "--nsExclude=admin.system.*")
 	}
 	return p, nil
 }

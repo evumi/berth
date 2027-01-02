@@ -851,7 +851,9 @@ Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Red
 
 ### 重启 Docker，以及手动停止容器
 
-Docker 重启、升级或崩溃后，Berth 会把之前在运行的内容恢复：Agent 启动本节点的 Traefik，面板启动服务实例，并在对应部署的时间线上写明。Docker 恢复响应后几秒内完成，不需要操作。已暂停和休眠的服务保持停止。
+Docker 重启、升级或崩溃后，Berth 会把之前在运行的内容恢复：Agent 启动本节点的 Traefik，面板启动服务实例，并在对应部署的时间线上写明。Docker 恢复响应后几秒内完成（数据库需要先恢复数据时会更久），不需要操作。已暂停和休眠的服务保持停止。
+
+正在进行的备份会以 “interrupted” 失败。定时备份会自动重试，连同第一次最多三次，每次间隔十分钟；手动备份请自己重新发起。
 
 你自己停掉的容器（`docker stop` 或 `podman stop`）会保持停止，重启 Docker、Agent 或面板都不会把它拉起来：
 
@@ -878,6 +880,7 @@ sudo docker update --restart=no berth-traefik
   - **带 ufw 的 Docker 节点：** 升级后的 agent 自己装上 `ACCEPT` 规则，不需要改 ufw。
 - 带 Headscale 管理功能的版本：不需要任何操作。现有 Headscale 保持原样运行，在你交给 Berth（§8.4）之前仍由你管理；面板会开始显示它的状态并发送告警。交给 Berth 之前，先升级控制节点的 agent。
 - 面板更新使用公开 R2，默认每 6 小时检查；也可手动检查。先 panel 后 agents，确认全部完成，离线节点另行追踪。
+- 带 Redis 内存上限的版本（v0.5.29）：新建的 Redis 和 Valkey 数据库把数据限制在容器内存的三分之一到一半左右（`REDIS_MAXMEMORY=auto`，有 gVisor 时更低），写满时拒绝写入，而不是被系统杀掉。已有数据库不变。节点使用 gVisor 时，请把已有数据库的内存上限调到 `used_memory`（`redis-cli INFO memory`）的两倍再加 76 MB 以上，然后添加变量 `REDIS_MAXMEMORY=auto` 并重新部署。旧版本做的 Redis 和 MongoDB 备份可以用这个版本还原；Redis 的修复在 Agent 里，所以 Agent 也要升级。
 - 带 Traefik v3.8.3 的版本：agent 升级后会自己替换本节点的 `berth-traefik`，不需要手动操作。它会先下载镜像，所以每个入口节点要能访问 Docker Hub。替换时该节点的 80/443 会中断几秒；只有一个入口节点时，请选空闲时段升级。新容器起不来时，agent 会退回原来的镜像，并记录日志 `traefik upgrade: could not replace container`。下载失败时旧 Traefik 继续服务，agent 会自动重试。用 `sudo docker ps --filter name=berth-traefik` 检查（Podman 节点用 `podman`）。你自己运行的 Traefik（`--no-traefik`）不会被改动。
 - 可选 WAF/MoeJS 使用匹配版本的独立签名资产；普通业务服务不需要添加插件依赖。
 - 通过同版本安装器重跑可修复安装；升级使用新版本脚本与 `--version`。不要无意降级。

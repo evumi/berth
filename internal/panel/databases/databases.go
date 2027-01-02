@@ -120,6 +120,19 @@ func (m *Manager) ApplicationDatabase(ctx context.Context, os store.OrgStore, db
 	return resolved[MongoDatabaseKey], nil
 }
 
+// RedisMaxMemory returns the Redis db's own RedisMaxMemoryKey variable in envID, "" without one.
+func (m *Manager) RedisMaxMemory(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (string, error) {
+	vars, err := os.Variables(ctx, envID)
+	if err != nil || !hasVar(vars, db.ID, RedisMaxMemoryKey) {
+		return "", err
+	}
+	resolved, _, err := m.Secrets.Resolve(ctx, os, envID, db.ID)
+	if err != nil {
+		return "", err
+	}
+	return resolved[RedisMaxMemoryKey], nil
+}
+
 // Credentials are the values generated for one environment.
 type Credentials struct {
 	User     string
@@ -127,6 +140,8 @@ type Credentials struct {
 	Database string
 	// RootPassword is set for MySQL (root) and is the root password for MongoDB.
 	RootPassword string
+	// MaxMemory is a new Redis's RedisMaxMemoryKey; "" stores none (no limit of its own).
+	MaxMemory string
 	// key is libSQL's token signing key, set only on freshly generated credentials. It is
 	// stored sealed (database_signing_keys), never as a variable.
 	key ed25519.PrivateKey
@@ -144,7 +159,7 @@ func Generate(kind string) Credentials {
 	case "mongodb":
 		c.User, c.RootPassword = "root", c.Password
 	case "redis":
-		c.User, c.Database = "default", "0"
+		c.User, c.Database, c.MaxMemory = "default", "0", RedisMaxMemoryAuto
 	}
 	return c
 }
@@ -190,7 +205,11 @@ func ServiceVariables(kind string, c Credentials) map[string]string {
 	case "mysql":
 		return map[string]string{"MYSQL_ROOT_PASSWORD": c.RootPassword, "MYSQL_USER": c.User, "MYSQL_PASSWORD": c.Password, "MYSQL_DATABASE": c.Database}
 	case "redis":
-		return map[string]string{"REDIS_PASSWORD": c.Password}
+		vals := map[string]string{"REDIS_PASSWORD": c.Password}
+		if c.MaxMemory != "" {
+			vals[RedisMaxMemoryKey] = c.MaxMemory
+		}
+		return vals
 	case "mongodb":
 		vals := map[string]string{"MONGO_INITDB_ROOT_USERNAME": c.User, "MONGO_INITDB_ROOT_PASSWORD": c.Password, MongoReplicaKey: Password(64)}
 		if c.Database != "" {

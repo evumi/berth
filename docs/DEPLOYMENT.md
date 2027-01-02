@@ -938,8 +938,11 @@ cannot reach Docker Hub needs it loaded first ("Deployment still uses HAProxy af
 
 After Docker restarts, is upgraded or crashes, Berth brings back what ran before: the agent starts
 the node's Traefik, and the panel starts the service instances and says so on each deployment's
-timeline. This takes a few seconds after Docker answers again and needs no action. Paused and sleeping
-services stay down.
+timeline. This takes a few seconds after Docker answers again (longer for a database that first has to
+recover its data) and needs no action. Paused and sleeping services stay down.
+
+A backup that was running fails with "interrupted". A scheduled one is tried again, up to three times in
+all, ten minutes apart; start a manual one again yourself.
 
 A container you stop yourself (`docker stop` or `podman stop`) stays down, also after a restart of
 Docker, the agent or the panel:
@@ -970,6 +973,7 @@ and has no such exception.
   - **Regional KV and queues:** upgrade every agent before switching a project to `regional`. An older agent still receives the home cell and acts as in `single` mode.
   - **WAF:** the release archive now carries the `berth-waf` plugin, which `install.sh` (and the panel's self-update) verifies against `SHA256SUMS` and installs under `<data-dir>/plugins/bundled/<version>/`. A node without any plugin shows `rules_only` and still enforces custom rules and rate limits.
   - **Docker nodes with ufw:** the upgraded agent installs the `ACCEPT` rules itself; no change to ufw is needed.
+- Release with a Redis memory limit (v0.5.29): new Redis and Valkey databases keep their data under about a third to a half of the container's memory (`REDIS_MAXMEMORY=auto`; less with gVisor) and refuse writes at the limit instead of being killed. Existing databases are not changed. On a node with gVisor, give an existing one a memory limit of at least twice its `used_memory` (`redis-cli INFO memory`) plus 76 MB, then add the variable `REDIS_MAXMEMORY=auto` and redeploy. Redis and MongoDB backups made by earlier versions can be restored with this one; upgrade the agents too, the Redis part is theirs.
 - Release with managed Headscale: nothing to do. An existing Headscale keeps running as it is and stays yours until you hand it over (§8.4); the panel starts to show its state and to alert on it. Upgrade the control node's agent before handing it over.
 - Panel updates use public R2, checked every 6 hours by default or manually. Upgrade the panel, then agents; verify completion and track offline nodes separately.
 - Release with Traefik v3.8.3: an upgraded agent replaces its node's `berth-traefik` by itself, so there is no manual step. It downloads the image first, so allow each ingress node to reach Docker Hub. The node's ports 80/443 are closed for a few seconds during the swap; with one ingress node, upgrade in a quiet window. If the new container does not come up, the agent goes back to the previous image and logs `traefik upgrade: could not replace container`. If the download fails, the old Traefik keeps serving and the agent retries. Check with `sudo docker ps --filter name=berth-traefik` (`podman` on Podman nodes). A Traefik you run yourself (`--no-traefik`) is left alone.

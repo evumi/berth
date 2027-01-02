@@ -759,7 +759,9 @@ func (m *Manager) Schedule(ctx context.Context, every time.Duration) {
 }
 
 // Tick starts the scheduled backups that are due: the latest run time of the schedule today
-// (in its timezone) has come and no scheduled backup of the service started since then.
+// (in its timezone) has come and no scheduled backup of the service started since then, or the
+// ones that did failed and scheduleAttempts allows another (a Docker upgrade or a restart of the
+// database in the middle of a dump would otherwise cost the day's backup).
 func (m *Manager) Tick(ctx context.Context) {
 	scheds, err := m.store.System().BackupSchedules(ctx)
 	if err != nil {
@@ -782,14 +784,7 @@ func (m *Manager) Tick(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		done := false
-		for _, b := range recent {
-			if b.Trigger == "scheduled" && !b.At.Before(slot) {
-				done = true
-				break
-			}
-		}
-		if done {
+		if !scheduledDue(recent, slot, now) {
 			continue
 		}
 		if _, err := m.Run(ctx, s.OrgID, s.ServiceID, RunOptions{Trigger: "scheduled"}); err != nil {
@@ -801,6 +796,27 @@ func (m *Manager) Tick(ctx context.Context) {
 			m.cfg.Log.Warn("scheduled backup", "org", s.OrgID, "service", s.ServiceID, "err", err)
 		}
 	}
+}
+
+const (
+	// scheduleAttempts is how often one scheduled run is tried in all, scheduleRetry apart.
+	scheduleAttempts = 3
+	scheduleRetry    = 10 * time.Minute
+)
+
+// scheduledDue reports whether the run of slot still has to start, or start again.
+func scheduledDue(recent []store.Backup, slot, now time.Time) bool {
+	tries := 0
+	for _, b := range recent {
+		if b.Trigger != "scheduled" || b.At.Before(slot) {
+			continue
+		}
+		if b.Status != store.BackupFailed || now.Sub(b.FinishedAt) < scheduleRetry {
+			return false
+		}
+		tries++
+	}
+	return tries < scheduleAttempts
 }
 
 // recoverInterrupted marks backups and restores still "running" from a previous panel process

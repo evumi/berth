@@ -251,6 +251,14 @@ func (m *Manager) RestoreDatabase(ctx context.Context, orgID, serviceID, backupI
 		}
 		credsOpt = &c
 	}
+	if ns.Source.DatabaseKind == "redis" {
+		// The source's memory limit, or none: an automatic one could be below the restored data.
+		c := databases.Generate("redis")
+		if c.MaxMemory, err = m.dbs.RedisMaxMemory(ctx, os, svc, srcEnv.ID); err != nil {
+			return nil, err
+		}
+		credsOpt = &c
+	}
 
 	now := m.cfg.Now().UTC()
 	rec := &store.BackupRestore{
@@ -370,7 +378,7 @@ func (m *Manager) executeDBRestore(orgID string, ns *core.Service, env *core.Env
 		if m.cfg.Kick != nil {
 			m.cfg.Kick()
 		}
-		return m.waitHealthy(ctx, os, ns, env.ID)
+		return m.waitLive(ctx, os, ns, env.ID)
 	}
 
 	if kind == "redis" {

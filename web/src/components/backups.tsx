@@ -11,7 +11,7 @@ const RESTORE: Record<DatabaseKind, { cmd?: string }> = {
   mysql: { cmd: 'gunzip -c backup.sql.gz | docker exec -i -e MYSQL_PWD <container> mysql -u root' },
   redis: {},
   mongodb: {
-    cmd: 'gunzip backup.archive.gz\ndocker cp backup.archive <container>:/tmp/backup.archive\ndocker exec -it <container> mongorestore --archive=/tmp/backup.archive --drop -u root --authenticationDatabase admin',
+    cmd: 'gunzip backup.archive.gz\ndocker cp backup.archive <container>:/tmp/backup.archive\ndocker exec -it <container> mongorestore --archive=/tmp/backup.archive --drop --nsExclude="admin.system.*" -u root --authenticationDatabase admin',
   },
   // The dump as one Hrana "sequence" request; LIBSQL_URL / LIBSQL_AUTH_TOKEN of the target.
   libsql: {

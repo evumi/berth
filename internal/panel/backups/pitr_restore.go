@@ -422,15 +422,8 @@ func (m *Manager) waitHealthy(ctx context.Context, os store.OrgStore, ns *core.S
 				return in, nil
 			}
 		}
-		if deps, err := os.Deployments(ctx, ns.ID, envID, 1); err == nil && len(deps) == 1 {
-			switch d := deps[0]; d.Status {
-			case core.DeployFailed, core.DeployCancelled, core.DeployRolledBack:
-				msg := d.Error
-				if msg == "" {
-					msg = string(d.Status)
-				}
-				return nil, fmt.Errorf("the new database did not start: %s", msg)
-			}
+		if _, err := m.newDeployment(ctx, os, ns, envID); err != nil {
+			return nil, err
 		}
 		select {
 		case <-ctx.Done():
@@ -438,6 +431,45 @@ func (m *Manager) waitHealthy(ctx context.Context, os store.OrgStore, ns *core.S
 		case <-time.After(m.pitrPoll()):
 		}
 	}
+}
+
+// waitLive is waitHealthy for a restore that writes into the running database: a healthy
+// container is not enough, because its deployment still prepares it for writes (it initiates
+// MongoDB's replica set, for one, and until then there is no primary to restore into).
+func (m *Manager) waitLive(ctx context.Context, os store.OrgStore, ns *core.Service, envID string) (*core.Instance, error) {
+	for {
+		live, err := m.newDeployment(ctx, os, ns, envID)
+		if err != nil {
+			return nil, err
+		}
+		if live {
+			return m.waitHealthy(ctx, os, ns, envID)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.New("the new database did not become ready in time")
+		case <-time.After(m.pitrPoll()):
+		}
+	}
+}
+
+// newDeployment reports whether the new service's deployment is live; an error if it failed.
+func (m *Manager) newDeployment(ctx context.Context, os store.OrgStore, ns *core.Service, envID string) (live bool, err error) {
+	deps, err := os.Deployments(ctx, ns.ID, envID, 1)
+	if err != nil || len(deps) == 0 {
+		return false, nil // asked again at the next poll
+	}
+	switch d := deps[0]; d.Status {
+	case core.DeployFailed, core.DeployCancelled, core.DeployRolledBack:
+		msg := d.Error
+		if msg == "" {
+			msg = string(d.Status)
+		}
+		return false, fmt.Errorf("the new database did not start: %s", msg)
+	case core.DeployLive:
+		return true, nil
+	}
+	return false, nil
 }
 
 // resumeRestores continues restores a restarted panel left unfinished. One that was still

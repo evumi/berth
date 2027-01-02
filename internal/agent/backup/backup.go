@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -545,6 +546,10 @@ func (t *tailWriter) Write(p []byte) (int, error) {
 func (r *Runner) exitCode(ctx context.Context, execID string) (int, error) {
 	for range 50 {
 		res, err := r.cli.ExecInspect(ctx, execID, client.ExecInspectOptions{})
+		if cerrdefs.IsNotFound(err) {
+			// The engine forgets its execs when it or the container restarts.
+			return 0, errors.New("interrupted: the database or the container engine restarted during the backup")
+		}
 		if err != nil {
 			return 0, fmt.Errorf("inspect dump: %w", err)
 		}

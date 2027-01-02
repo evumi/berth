@@ -191,6 +191,25 @@ func QuorumEnv(kind string, members int) map[string]string {
 	return map[string]string{EnvMinReplicas: strconv.Itoa(n)}
 }
 
+const (
+	// RedisMaxMemoryKey is the service variable that limits a Redis's data: RedisMaxMemoryAuto,
+	// a number of MB, or 0 (no limit). New databases get auto. One from before the variable has
+	// none and keeps running without a limit: its data may be over the automatic one already,
+	// and then every write would be refused.
+	RedisMaxMemoryKey  = "REDIS_MAXMEMORY"
+	RedisMaxMemoryAuto = "auto"
+	// EnvMemoryMB tells redisMemberScript the container's memory limit.
+	EnvMemoryMB = "BERTH_MEMORY_MB"
+)
+
+// RedisMemoryEnv is set on Redis members; nil for other kinds.
+func RedisMemoryEnv(kind string, memoryMB int) map[string]string {
+	if kind != "redis" {
+		return nil
+	}
+	return map[string]string{EnvMemoryMB: strconv.Itoa(memoryMB)}
+}
+
 // WriteQuorum is how many replicas must hold a write besides the primary for it to be on a
 // majority of the members: 1 of 3, 2 of 5. 0 below three members or for other kinds.
 func WriteQuorum(kind string, members int) int {
@@ -522,6 +541,12 @@ done`
 // derived from REDIS_PASSWORD exactly like core.RedisProbePassword; the file stores only its
 // SHA-256 (core.RedisProbePasswordHash), never a plaintext probe password.
 //
+// REDIS_MAXMEMORY=auto keeps the data small enough for an AOF rewrite or a backup to fit into the
+// container: both fork, and under gVisor the pages written meanwhile are copied in 2 MB pieces, so
+// the data is soon held twice (measured: 100 MB of data peaked at 236 MB, against 156 MB with
+// runc, which therefore gets more). Without a limit the kernel kills Redis there, it starts the same rewrite again and runs
+// out of restarts. At the limit it refuses writes with an OOM error and keeps the data.
+//
 // BERTH_RESEED is one-shot (ReseedGuard): a Docker restart of a reseeded replica, which the
 // panel may have promoted in place since, keeps its data.
 //
@@ -556,6 +581,23 @@ case "${BERTH_MIN_REPLICAS:-}" in
 '') ;;
 *[!0-9]*) echo "invalid BERTH_MIN_REPLICAS" >&2; exit 1 ;;
 *) printf 'min-replicas-to-write %s\nmin-replicas-max-lag 5\n' "$BERTH_MIN_REPLICAS" >> "$cfg" ;;
+esac
+max=${REDIS_MAXMEMORY:-0}
+if [ "$max" = auto ]; then
+	case "${BERTH_MEMORY_MB:-}" in
+	''|0|*[!0-9]*) max=0 ;;
+	*)
+		case "$(uname -r)" in
+		*gvisor*) max=$(((BERTH_MEMORY_MB - 76) / 2)) ;;
+		*) max=$(((BERTH_MEMORY_MB - 40) * 2 / 3)) ;;
+		esac
+		[ "$max" -ge 16 ] || max=16 ;;
+	esac
+fi
+case "$max" in
+0) ;;
+*[!0-9]*) echo "berth: ignoring REDIS_MAXMEMORY: it is auto, a number of MB, or 0" >&2 ;;
+*) printf 'maxmemory %smb\n' "$max" >> "$cfg" ;;
 esac
 chown redis:redis "$cfg"
 exec docker-entrypoint.sh redis-server "$cfg"`

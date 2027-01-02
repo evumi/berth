@@ -91,7 +91,9 @@ func PlanRestore(req *agentpb.RunRestore) (*RestorePlan, error) {
 		p.Path = "/tmp/berth-restore-" + hex.EncodeToString(suffix[:]) + ".yaml"
 		pw := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(dbEnv["BERTH_DB_PASSWORD"])
 		p.File = []byte("password: \"" + pw + "\"\n")
-		p.Argv = []string{"mongorestore", "--archive", "--gzip", "--drop", "--authenticationDatabase=admin", "--username=" + user, "--config=" + p.Path}
+		// The dump holds the source's logins; with --drop they would replace the new database's own,
+		// and the password the panel generated for it would stop working.
+		p.Argv = []string{"mongorestore", "--archive", "--gzip", "--drop", "--nsExclude=admin.system.*", "--authenticationDatabase=admin", "--username=" + user, "--config=" + p.Path}
 		p.KeepGzip = true
 	case "redis":
 		p.RedisVolume = true
@@ -458,6 +460,9 @@ func (r *Runner) restoreRedisVolume(ctx context.Context, s3 *minio.Client, req *
 	if _, err := tmp.ReadAt(magic[:], 0); err != nil || string(magic[:]) != "REDIS" {
 		return nil, errors.New("redis backup does not start with REDIS RDB magic")
 	}
+	if rdbSize, err = rdbLength(tmp, rdbSize); err != nil {
+		return nil, fmt.Errorf("read redis backup: %w", err)
+	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -483,6 +488,35 @@ func (r *Runner) restoreRedisVolume(ctx context.Context, s3 *minio.Client, req *
 		AppliedBytes:    rdbSize,
 		Sha256:          payload.sumHex(),
 	}, nil
+}
+
+// rdbMarkSize is the length of the end mark of a diskless replication stream.
+const rdbMarkSize = 40
+
+// rdbLength is the length of the RDB in f without the end mark. redis-cli --rdb cuts the mark
+// off a file but not off its standard output, which is what a backup stores. Redis ignores it
+// behind a dump.rdb, but reads it as a broken command behind the base file of an append-only
+// database and refuses to start. The mark is 40 hex digits; an RDB ends with 0xff and 8 bytes
+// of checksum, so it can not be taken for one.
+func rdbLength(f io.ReaderAt, size int64) (int64, error) {
+	const eof = 0xff
+	end := size - rdbMarkSize
+	if end < 9 {
+		return size, nil
+	}
+	var tail [9 + rdbMarkSize]byte
+	if _, err := f.ReadAt(tail[:], end-9); err != nil {
+		return 0, err
+	}
+	if tail[0] != eof {
+		return size, nil
+	}
+	for _, c := range tail[9:] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return size, nil
+		}
+	}
+	return end, nil
 }
 
 // writeRedisRestoreTar writes a canonical tar containing dump.rdb and the Redis 7+/Valkey 8+

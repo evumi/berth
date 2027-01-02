@@ -262,6 +262,9 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 	if err := c.stopUnowned(ctx, extra); err != nil {
 		return err
 	}
+	if err := c.dropExited(ctx); err != nil {
+		return err
+	}
 	if err := c.recoverPrimary(ctx); err != nil {
 		return err
 	}
@@ -672,6 +675,7 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 	// count, so a member that becomes primary later in a resize carries the setting too.
 	delete(env, databases.EnvMinReplicas)
 	maps.Copy(env, databases.QuorumEnv(c.kind, r.svc.Replicas))
+	maps.Copy(env, databases.RedisMemoryEnv(c.kind, r.svc.Resources.MemoryMB))
 	// A token that tells this start apart from Docker restarting the same container later
 	// (postgresMemberScript, databases.ReseedGuard).
 	env[databases.EnvStartToken] = ids.Random(16)
