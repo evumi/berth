@@ -94,6 +94,8 @@ func NewRequestID() string { return NewID("req_") }
 // goroutines and must not block for long.
 type Hooks struct {
 	OnWAFEvents func(nodeID string, data []byte)
+	// OnWAFDetections takes a core.WAFDetectionReport (AgentMessage.waf_detections_json).
+	OnWAFDetections func(nodeID string, data []byte)
 	// OnOtelBatch persists one compressed telemetry batch from a node and returns an ack
 	// (sent asynchronously on the stream without blocking heartbeats).
 	OnOtelBatch func(ctx context.Context, nodeID string, b *agentpb.OtelTelemetryBatch) *agentpb.OtelBatchAck
@@ -503,6 +505,8 @@ type Capabilities struct {
 	EdgeStorage bool
 	// EdgePow: enforces EdgeHost.attack_mode_json (WASM SHA-256 Proof-of-Work Attack Mode).
 	EdgePow bool
+	// AttackDetection: scores clients and enforces EdgeHost.waf_detection_json and SetWAFBans.
+	AttackDetection bool
 	// FeatureFlags: serves /v1/flags on the config listener and /_berth/flags on Berth Edge.
 	FeatureFlags bool
 	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
@@ -612,6 +616,11 @@ func (r *Registry) SupportsWAFRules(nodeID string) bool { return r.Capabilities(
 
 // SupportsEdgePow reports whether the node's connected agent enforces Edge PoW Attack Mode.
 func (r *Registry) SupportsEdgePow(nodeID string) bool { return r.Capabilities(nodeID).EdgePow }
+
+// SupportsAttackDetection reports whether the node's connected agent runs attack detection.
+func (r *Registry) SupportsAttackDetection(nodeID string) bool {
+	return r.Capabilities(nodeID).AttackDetection
+}
 
 // SupportsFeatureFlags reports whether the node's connected agent serves /v1/flags and /_berth/flags.
 func (r *Registry) SupportsFeatureFlags(nodeID string) bool {

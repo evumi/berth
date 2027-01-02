@@ -53,6 +53,8 @@ type Store struct {
 	wafSettings        map[string]core.WAFSettings
 	wafUpdate          sync.Mutex // serialises UpdateWAFSettings (mu is taken inside it)
 	wafEvents          []core.WAFEvent
+	wafDetections      map[string]core.WAFDetection // by ID
+	wafEventKeys       []store.WAFEventKey          // oldest first
 	scriptVersions     map[string]core.ScriptVersion
 	scriptBindings     map[string]core.ScriptBinding
 	scriptDecisions    map[string]core.ScriptDecision

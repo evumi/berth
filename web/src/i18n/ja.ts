@@ -1991,6 +1991,7 @@ export const ja: Messages = {
       'mesh.api_key_expiring': 'メッシュ API キーの期限切れ間近',
       'mesh.upgrade_failed': 'メッシュのアップグレード失敗',
       'service.edge_no_backend': 'イングレスがバックエンドに届かない',
+      'service.waf_ban': '攻撃元の遮断',
       'certificate.expiring': '証明書の期限間近',
       'certificate.failed': '証明書の発行失敗',
       'node.offline': 'ノードがオフライン',

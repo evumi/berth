@@ -1,0 +1,788 @@
+package edge
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/maphash"
+	"math/bits"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/errorpage"
+)
+
+// Attack detection (docs/WAF.md "Attack detection"): which clients of an environment behave like
+// a scanner, judged from what the application and the WAF refused them over 1, 5, 15 and 60
+// minutes. Everything here is in memory and local to the node; nothing on a request waits for
+// the panel. Bans are in detect_bans.go.
+//
+// A client gets a record with its first signal, so ordinary visitors cost one lookup that finds
+// nothing. Records are bounded for the node and for each environment: a flood of addresses
+// against one environment pushes out that environment's own records, not its neighbours'.
+
+const (
+	detShards     = 64
+	detMaxRecords = 32_768
+	detMaxPerEnv  = 4_096
+	detFineSlots  = 5  // of one minute
+	detWideSlots  = 12 // of five minutes
+	// detLimitHold is how long a client stays limited after it last scored enough for it.
+	detLimitHold = 5 * time.Minute
+	// detEvictSample bounds the work of making room: full shards are the sign of a flood.
+	detEvictSample = 16
+)
+
+// The signals as indexes; routes has no count of its own. In the order of core.WAFSignals.
+const (
+	detCRS = iota
+	detProbe
+	detMethod
+	detRateLimited
+	detAuth
+	detNotFound
+	detApp
+	detRoutes
+	detKinds
+	detNone = -1
+)
+
+var detSpecs = core.WAFSignals()
+
+// detWindows are the windows a client is judged over. The same score means less the longer it
+// took to collect, so the thresholds rise a little with the window (percent).
+var detWindows = [...]struct {
+	minutes, slots, percent int
+	wide                    bool
+}{{1, 1, 90, false}, {5, 5, 100, false}, {15, 3, 110, true}, {60, 12, 115, true}}
+
+type detBucket struct {
+	slot     uint32 // the minute (or five minutes) it counts, since the epoch
+	requests uint32
+	refused  uint32
+	counts   [detRoutes]uint16
+	appUnits uint16 // what the application's events weigh; counts has their number
+	appTypes uint8
+	routes   uint64 // one bit per hashed route: undercounts when full, never overcounts
+}
+
+// detScope is an environment's share of the records. It outlives route updates.
+type detScope struct {
+	env     string
+	records atomic.Int64
+}
+
+type detKey struct {
+	scope  *detScope
+	client netip.Addr
+}
+
+type detRecord struct {
+	fine [detFineSlots]detBucket
+	wide [detWideSlots]detBucket
+	// The episode: set when the client reaches its first level, cleared when it calms down.
+	id         string
+	started    time.Time
+	level      int8
+	limitUntil time.Time
+	// quietUntil: a ban was decided; until it is over nothing is judged (in observe mode this is
+	// what keeps the client from being reported again and again).
+	quietUntil time.Time
+	seen       uint32 // minute of the last request
+	// The limited client's allowance, by minute.
+	limitMinute, limitUsed uint32
+}
+
+type detShard struct {
+	mu        sync.Mutex
+	n         atomic.Int64 // len(records), readable without the lock
+	records   map[detKey]*detRecord
+	lastPurge uint32
+}
+
+type detector struct {
+	now    func() time.Time
+	seed   maphash.Seed
+	shards [detShards]detShard
+
+	perShard, perEnv int
+
+	scopesMu sync.Mutex
+	scopes   map[string]*detScope
+
+	bans    banTable
+	reports detReports
+	events  appEvents
+
+	overflow atomic.Uint64
+	signals  [detKinds]atomic.Uint64
+	levels   [2][4]atomic.Uint64 // [shadow][core.WAFLevelRank]
+	limited  atomic.Uint64
+	refused  atomic.Uint64
+}
+
+func newDetector(now func() time.Time) *detector {
+	d := &detector{now: now, seed: maphash.MakeSeed(), perShard: detMaxRecords / detShards, perEnv: detMaxPerEnv, scopes: map[string]*detScope{}}
+	for i := range d.shards {
+		d.shards[i].records = map[detKey]*detRecord{}
+	}
+	d.bans.init()
+	d.reports.init()
+	d.events.init(now())
+	return d
+}
+
+// hostDetect is an environment's compiled policy; its hosts share one.
+type hostDetect struct {
+	core.WAFDetectionProfile
+	scope    *detScope
+	org      string
+	banScope string // the ID a ban of this environment is for
+	enforce  bool
+	weights  [detKinds]int
+	allow    []netip.Prefix
+	// Keys of the application's events by ID, and the types that are turned off.
+	eventKeys map[string][]byte
+	eventsOff uint8
+}
+
+// decodeDetection compiles a host's profile. Nil without an error: nothing to detect.
+func (d *detector) decodeDetection(raw []byte, org, env, scope string) (*hostDetect, error) {
+	if len(raw) == 0 || org == "" || env == "" {
+		return nil, nil
+	}
+	if len(raw) > core.WAFMaxDetectionProfileBytes {
+		return nil, fmt.Errorf("detection profile too large (%d bytes)", len(raw))
+	}
+	h := &hostDetect{org: org}
+	if err := json.Unmarshal(raw, &h.WAFDetectionProfile); err != nil {
+		return nil, err
+	}
+	h.WAFDetectionPolicy = h.WAFDetectionPolicy.Normalized()
+	if err := h.Validate(); err != nil {
+		return nil, err
+	}
+	switch h.Mode {
+	case core.WAFDetectOff:
+		return nil, nil
+	case core.WAFDetectEnforce:
+		h.enforce = true
+	}
+	switch h.BanScope {
+	case core.WAFBanEnvironment:
+		h.banScope = env
+	case core.WAFBanProject:
+		h.banScope = h.ProjectID
+	case core.WAFBanOrganization:
+		h.banScope = org
+	}
+	if h.ProjectID == "" {
+		return nil, errors.New("detection profile without a project")
+	}
+	for i, s := range detSpecs {
+		h.weights[i] = h.Weights[s.Kind]
+	}
+	for _, s := range h.AllowIPs {
+		p, err := core.ParseIPOrPrefix(s)
+		if err != nil {
+			return nil, err
+		}
+		h.allow = append(h.allow, p)
+	}
+	for _, k := range h.EventKeys {
+		if k.ID == "" || len(k.Secret) < 32 {
+			return nil, errors.New("detection profile with a malformed event key")
+		}
+		if h.eventKeys == nil {
+			h.eventKeys = map[string][]byte{}
+		}
+		h.eventKeys[k.ID] = []byte(k.Secret)
+	}
+	h.EventKeys = nil // one copy is enough
+	for _, t := range h.AppEventsOff {
+		h.eventsOff |= core.WAFAppEvent{Type: t}.TypeBit()
+	}
+	h.scope = d.scopeFor(scope, env)
+	return h, nil
+}
+
+func (d *detector) scopeFor(key, env string) *detScope {
+	d.scopesMu.Lock()
+	defer d.scopesMu.Unlock()
+	sc := d.scopes[key]
+	if sc == nil {
+		sc = &detScope{env: env}
+		d.scopes[key] = sc
+	}
+	return sc
+}
+
+// dropScopes forgets the scopes no host uses any more once their records are gone.
+func (d *detector) dropScopes(t *table) {
+	used := map[*detScope]bool{}
+	for _, e := range t.hosts {
+		if e.detect != nil {
+			used[e.detect.scope] = true
+		}
+	}
+	d.scopesMu.Lock()
+	defer d.scopesMu.Unlock()
+	for k, sc := range d.scopes {
+		if !used[sc] && sc.records.Load() == 0 {
+			delete(d.scopes, k)
+		}
+	}
+}
+
+// detRequest is what a request's stages note down for its verdict (reqState.det).
+type detRequest struct {
+	h      *hostDetect
+	client netip.Addr // the first address of the client's block
+	crs    bool       // a high-confidence CRS family matched
+	// wafRefused: the WAF answered 403 because of it.
+	wafRefused  bool
+	rateLimited bool // over a custom rate rule, whatever its action
+	// reached: the request got past the edge, so a refusal is the application's own.
+	reached bool
+}
+
+// detectedCRS reports whether a CRS rule belongs to the families that mean an attack rather than
+// an odd client: file access, code and command injection, XSS, SQL injection, session fixation
+// and Java. Protocol, method, scanner-name (User-Agent) and response rules stay out.
+func detectedCRS(rule int) bool {
+	switch rule / 1000 {
+	case 930, 931, 932, 933, 934, 941, 942, 943, 944:
+		return true
+	}
+	return false
+}
+
+// literalPath is the cleaned request path, or false when the path carries traversal, path
+// parameters or encoded separators: such a path must never match an exemption.
+func literalPath(r *http.Request) (string, bool) {
+	p := r.URL.Path
+	if strings.Contains(p, "..") || strings.ContainsAny(p, "\\;\x00") || strings.Contains(p, "//") || !strings.HasPrefix(p, "/") {
+		return "", false
+	}
+	// RawPath is only set when the escaped form is not the default one.
+	if raw := r.URL.RawPath; raw != "" {
+		l := strings.ToLower(raw)
+		if strings.Contains(l, "%2e") || strings.Contains(l, "%2f") || strings.Contains(l, "%5c") {
+			return "", false
+		}
+	}
+	return p, true
+}
+
+func (h *hostDetect) exempt(r *http.Request) bool {
+	if len(h.ExemptPaths) == 0 {
+		return false
+	}
+	p, ok := literalPath(r)
+	if !ok {
+		return false
+	}
+	for _, e := range h.ExemptPaths {
+		if p == e || e[len(e)-1] == '/' && strings.HasPrefix(p, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// judgeable returns the client an address stands for, or false for one that is never held
+// responsible: private and shared addresses, proxies, and the allow list.
+func judgeable(h *hostDetect, e *hostEntry, addr netip.Addr) (netip.Addr, bool) {
+	addr = addr.Unmap()
+	// A proxy's own address stands for everyone behind it (its visitor header was missing).
+	if !core.WAFBannable(addr) || cloudflarePolicy.trusts(addr) || e.clientPolicy().trusts(addr) {
+		return netip.Addr{}, false
+	}
+	for i := range h.allow {
+		if h.allow[i].Contains(addr) {
+			return netip.Addr{}, false
+		}
+	}
+	return core.WAFBanPrefix(addr).Addr(), true
+}
+
+// detectAdmit refuses a banned or limited client and reports whether the request goes on. It
+// fills det for detectFinish; det.h stays nil when the request is not judged.
+func (s *Server) detectAdmit(w http.ResponseWriter, r *http.Request, e *hostEntry, det *detRequest, rid string) bool {
+	h := e.detect
+	if h == nil || h.exempt(r) {
+		return true
+	}
+	addr, _, ok := s.clientIP(r, e)
+	if !ok {
+		return true
+	}
+	client, ok := judgeable(h, e, addr)
+	if !ok {
+		return true
+	}
+	d := s.detect
+	if h.enforce && d.bans.any() {
+		if left := d.bans.check(h, client, d.now()); left > 0 {
+			d.refused.Add(1)
+			w.Header().Set("Retry-After", strconv.Itoa(left))
+			errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})
+			return false
+		}
+	}
+	limited, retry := d.arrive(h, client)
+	if limited {
+		d.limited.Add(1)
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFRateLimited, RequestID: rid})
+		return false
+	}
+	// A sleeping environment answers with the panel's wake page: its statuses say nothing.
+	if !e.cfg.GetWake() {
+		det.h, det.client = h, client
+	}
+	return true
+}
+
+func (d *detector) shard(k detKey) *detShard {
+	return &d.shards[maphash.Comparable(d.seed, k)%detShards]
+}
+
+func minuteOf(t time.Time) uint32 { return uint32(t.Unix() / 60) }
+
+// arrive counts a request of a client that has a record, and applies its rate limit. Refused
+// requests are not counted: being refused must not make a client look worse.
+func (d *detector) arrive(h *hostDetect, client netip.Addr) (limited bool, retry int) {
+	k := detKey{h.scope, client}
+	sh := d.shard(k)
+	if sh.n.Load() == 0 {
+		return false, 0
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	rec := sh.records[k]
+	if rec == nil {
+		return false, 0
+	}
+	now := d.now()
+	m := minuteOf(now)
+	if h.enforce && rec.level >= 2 && now.Before(rec.limitUntil) {
+		if rec.limitMinute != m {
+			rec.limitMinute, rec.limitUsed = m, 0
+		}
+		if int(rec.limitUsed) >= h.LimitRPM {
+			return true, 60 - int(now.Unix()%60)
+		}
+		rec.limitUsed++
+	}
+	rec.seen = m
+	rec.fineAt(m).requests++
+	rec.wideAt(m).requests++
+	return false, 0
+}
+
+func (r *detRecord) fineAt(m uint32) *detBucket { return slotOf(r.fine[:], m) }
+func (r *detRecord) wideAt(m uint32) *detBucket { return slotOf(r.wide[:], m/5) }
+
+func slotOf(bs []detBucket, slot uint32) *detBucket {
+	b := &bs[int(slot)%len(bs)]
+	if b.slot != slot {
+		*b = detBucket{slot: slot}
+	}
+	return b
+}
+
+// signalOf names the one signal a finished request gives, and whether its route counts as
+// refused. A request that succeeded gives none, whatever it looked like.
+func signalOf(r *http.Request, det *detRequest, status int) (kind int, route bool) {
+	refused := status >= 400 && status < 500
+	switch {
+	case det.crs && (det.wafRefused || refused):
+		return detCRS, false
+	case !det.reached:
+		if det.rateLimited {
+			return detRateLimited, false
+		}
+		return detNone, false // the edge's own refusal: a custom rule, a challenge, no backend
+	case !refused || r.Method == http.MethodOptions:
+		if det.rateLimited {
+			return detRateLimited, false
+		}
+		return detNone, false // OPTIONS: a CORS preflight the application does not answer
+	}
+	rawPath := r.URL.RawPath
+	if rawPath == "" {
+		rawPath = r.URL.Path
+	}
+	lower := strings.ToLower(r.URL.Path)
+	if isProbePath(rawPath, lower) {
+		return detProbe, true
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		if status == http.StatusMethodNotAllowed && r.Method != http.MethodHead {
+			return detMethod, true
+		}
+	default:
+		if status == http.StatusMethodNotAllowed || r.Method == http.MethodTrace || r.Method == http.MethodConnect {
+			return detMethod, true
+		}
+	}
+	switch {
+	case det.rateLimited:
+		return detRateLimited, false
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return detAuth, true
+	case status == http.StatusNotFound && !isAssetExtension(lower):
+		return detNotFound, true
+	}
+	return detNone, false
+}
+
+// routeBit hashes a path with its ids taken out, so /orders/1 and /orders/2 are one route. The
+// path itself is not kept.
+func (d *detector) routeBit(p string) uint64 {
+	var mh maphash.Hash
+	mh.SetSeed(d.seed)
+	for n := 0; p != "" && n < 8; n++ {
+		p = strings.TrimLeft(p, "/")
+		seg, rest, _ := strings.Cut(p, "/")
+		if looksLikeID(seg) {
+			seg = ":id"
+		}
+		_ = mh.WriteByte('/')
+		_, _ = mh.WriteString(seg[:min(len(seg), 64)])
+		p = rest
+	}
+	return 1 << (mh.Sum64() % 64)
+}
+
+// looksLikeID: a number, or a token with digits in it that no one would name a route.
+func looksLikeID(s string) bool {
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			digits++
+		}
+	}
+	return digits > 0 && (digits == len(s) || len(s) >= 16 || digits >= 4)
+}
+
+// detectFinish judges a finished request.
+func (s *Server) detectFinish(r *http.Request, e *hostEntry, det *detRequest, status int) {
+	if det.h == nil || status == 0 {
+		return
+	}
+	kind, route := signalOf(r, det, status)
+	if kind == detNone || det.h.weights[kind] == 0 {
+		return
+	}
+	d := s.detect
+	d.signals[kind].Add(1)
+	var bit uint64
+	if route {
+		bit = d.routeBit(r.URL.Path)
+	}
+	if rep := d.score(det.h, det.client, detSignal{kind: kind, route: bit}); rep != nil {
+		rep.ServiceID, rep.Host = e.cfg.GetServiceId(), e.cfg.GetHost()
+		d.report(det.h, rep, det.client)
+	}
+}
+
+// detSignal is one observation: of a refused request, or an event of the application (units).
+type detSignal struct {
+	kind  int
+	route uint64
+	units uint16
+	types uint8
+}
+
+// score adds one signal to a client's record and returns the detection when the client reached a
+// new level.
+func (d *detector) score(h *hostDetect, client netip.Addr, sig detSignal) *core.WAFDetection {
+	now := d.now()
+	m := minuteOf(now)
+	k := detKey{h.scope, client}
+	sh := d.shard(k)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	rec := sh.records[k]
+	if rec == nil {
+		if !d.makeRoom(sh, h.scope, m) {
+			d.overflow.Add(1)
+			return nil
+		}
+		rec = &detRecord{seen: m}
+		if sig.kind != detApp { // an event is no request
+			rec.fineAt(m).requests++
+			rec.wideAt(m).requests++
+		}
+		sh.records[k] = rec
+		sh.n.Add(1)
+		h.scope.records.Add(1)
+	}
+	if now.Before(rec.quietUntil) {
+		return nil
+	}
+	for _, b := range []*detBucket{rec.fineAt(m), rec.wideAt(m)} {
+		if sig.kind == detApp {
+			b.appUnits = uint16(min(int(b.appUnits)+int(sig.units), 1<<16-1))
+			b.appTypes |= sig.types
+		} else {
+			b.refused++
+			b.routes |= sig.route
+		}
+		if b.counts[sig.kind] < 1<<16-1 {
+			b.counts[sig.kind]++
+		}
+	}
+	v := h.judge(rec, m)
+	if v.level < 1 {
+		if rec.level > 0 && !now.Before(rec.limitUntil) {
+			rec.level, rec.id = 0, ""
+		}
+		return nil
+	}
+	if v.level >= 2 {
+		rec.limitUntil = now.Add(detLimitHold)
+	}
+	if v.level <= int(rec.level) {
+		return nil
+	}
+	if rec.id == "" {
+		rec.id, rec.started = newDetectionID(now), now
+	}
+	rec.level = int8(v.level)
+	out := v.detection(rec, h, now)
+	if v.level == 3 {
+		// Start over once the ban is done: the same hour must not ban the client twice.
+		until := now.Add(time.Duration(h.BanMinutes) * time.Minute)
+		out.ExpiresAt = &until
+		*rec = detRecord{seen: m, quietUntil: until}
+	}
+	return out
+}
+
+type detVerdict struct {
+	level, score, window, requests int
+	signals                        []core.WAFDetectionSignal
+}
+
+// judge scores every window and keeps the one that weighs most against its thresholds.
+func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
+	var best detVerdict
+	bestShare := -1
+	for _, w := range detWindows {
+		var sum detBucket
+		bs, slot := rec.fine[:], m
+		if w.wide {
+			bs, slot = rec.wide[:], m/5
+		}
+		var counts [detKinds]int
+		units := 0
+		for i := range bs {
+			if b := &bs[i]; b.slot <= slot && slot-b.slot < uint32(w.slots) {
+				sum.requests += b.requests
+				sum.refused += b.refused
+				sum.routes |= b.routes
+				sum.appTypes |= b.appTypes
+				units += int(b.appUnits)
+				for j, c := range b.counts {
+					counts[j] += int(c)
+				}
+			}
+		}
+		counts[detRoutes] = bits.OnesCount64(sum.routes)
+		weak := sum.requests >= core.WAFMinSample && int(sum.refused)*100 >= int(sum.requests)*h.MinErrorPercent
+		total, kinds, strong := 0, 0, 0
+		var points [detKinds]int
+		for j, spec := range detSpecs {
+			n := counts[j]
+			if j == detRoutes {
+				n = max(n-core.WAFFreeRoutes, 0)
+			}
+			if j == detApp {
+				n = units
+			}
+			if spec.Weak && !weak {
+				n = 0
+			}
+			if points[j] = min(n*h.weights[j], spec.Cap); points[j] > 0 {
+				total += points[j]
+				kinds++
+				if !spec.Weak {
+					strong += points[j]
+				}
+			}
+		}
+		at := func(score int) bool { return total*100 >= score*w.percent }
+		// An office behind one address gives plenty of 401 and 404: they add to what is there, but
+		// only watch a client by themselves.
+		backed := func(score int) bool { return at(score) && strong*100 >= h.LimitScore*core.WAFStrongPercent }
+		level := 0
+		switch {
+		case backed(h.BanScore) && kinds >= h.MinSignals && total > points[detApp]:
+			// Something the edge saw itself: an application's word alone bans nobody.
+			level = 3
+		case backed(h.LimitScore):
+			level = 2
+		case at(h.ObserveScore):
+			level = 1
+		}
+		if share := level*1_000_000 + total*10_000/w.percent; share > bestShare {
+			bestShare = share
+			best = detVerdict{level: level, score: total, window: w.minutes, requests: int(sum.requests)}
+			if level > 0 {
+				for j, spec := range detSpecs {
+					if points[j] > 0 {
+						sig := core.WAFDetectionSignal{Kind: spec.Kind, Count: counts[j], Points: points[j]}
+						if j == detApp {
+							sig.Types = core.WAFAppEventNames(sum.appTypes)
+						}
+						best.signals = append(best.signals, sig)
+					}
+				}
+			}
+		}
+	}
+	return best
+}
+
+func (v detVerdict) detection(rec *detRecord, h *hostDetect, now time.Time) *core.WAFDetection {
+	return &core.WAFDetection{ID: rec.id, OrgID: h.org, ProjectID: h.ProjectID, EnvironmentID: h.scope.env,
+		Level: [...]string{"", core.WAFLevelObserve, core.WAFLevelLimit, core.WAFLevelBan}[v.level], Shadow: !h.enforce,
+		Scope: h.BanScope, ScopeID: h.banScope, Score: v.score, WindowMinutes: v.window, Requests: v.requests, Signals: v.signals,
+		StartedAt: rec.started.UTC(), UpdatedAt: now.UTC()}
+}
+
+// report applies a new level on this node and queues it for the panel.
+func (d *detector) report(h *hostDetect, rep *core.WAFDetection, client netip.Addr) {
+	rep.Client = core.WAFClientText(core.WAFBanPrefix(client))
+	if rep.Level == core.WAFLevelBan && h.enforce && !d.bans.add(h, client, rep.ID, *rep.ExpiresAt) {
+		// No room for another ban. The client is judged afresh and is limited meanwhile.
+		rep.Level, rep.ExpiresAt = core.WAFLevelLimit, nil
+		d.calm(h, client)
+	}
+	shadow := 0
+	if rep.Shadow {
+		shadow = 1
+	}
+	d.levels[shadow][core.WAFLevelRank(rep.Level)].Add(1)
+	d.reports.put(*rep, d.now())
+}
+
+// calm puts a client whose ban found no room back under the limit.
+func (d *detector) calm(h *hostDetect, client netip.Addr) {
+	k := detKey{h.scope, client}
+	sh := d.shard(k)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if rec := sh.records[k]; rec != nil {
+		rec.quietUntil, rec.level, rec.limitUntil = time.Time{}, 2, d.now().Add(detLimitHold)
+	}
+}
+
+// forget drops what is known about a client wherever a lifted ban applied, so that it is not
+// banned again for what it did before.
+func (d *detector) forget(scopeID string, client netip.Addr, in func(*detScope) bool) {
+	for i := range d.shards {
+		sh := &d.shards[i]
+		if sh.n.Load() == 0 {
+			continue
+		}
+		sh.mu.Lock()
+		for k := range sh.records {
+			if k.client == client && (k.scope.env == scopeID || in(k.scope)) {
+				d.remove(sh, k)
+			}
+		}
+		sh.mu.Unlock()
+	}
+}
+
+func (d *detector) remove(sh *detShard, k detKey) {
+	delete(sh.records, k)
+	sh.n.Add(-1)
+	k.scope.records.Add(-1)
+}
+
+// makeRoom makes sure a record of scope fits. The caller holds sh's lock.
+func (d *detector) makeRoom(sh *detShard, scope *detScope, m uint32) bool {
+	full := len(sh.records) >= d.perShard
+	over := scope.records.Load() >= int64(d.perEnv)
+	if !full && !over {
+		return true
+	}
+	if sh.lastPurge != m {
+		sh.lastPurge = m
+		d.purge(sh, m)
+		full, over = len(sh.records) >= d.perShard, scope.records.Load() >= int64(d.perEnv)
+		if !full && !over {
+			return true
+		}
+	}
+	// Replace the longest idle of a few records that reached no level: this environment's own
+	// when it is at its bound, otherwise one of an environment that holds more than it does.
+	var victim detKey
+	var idle *detRecord
+	n := 0
+	for k, rec := range sh.records {
+		if n++; n > detEvictSample {
+			break
+		}
+		if rec.level > 0 || !rec.quietUntil.IsZero() {
+			continue
+		}
+		if k.scope != scope && (over || k.scope.records.Load() <= scope.records.Load()) {
+			continue
+		}
+		if idle == nil || rec.seen < idle.seen {
+			victim, idle = k, rec
+		}
+	}
+	if idle == nil {
+		return false
+	}
+	d.remove(sh, victim)
+	return true
+}
+
+// purge drops the records whose last hour is empty.
+func (d *detector) purge(sh *detShard, m uint32) {
+	now := d.now()
+	for k, rec := range sh.records {
+		if m-rec.seen > 65 && !now.Before(rec.quietUntil) {
+			d.remove(sh, k)
+		}
+	}
+}
+
+// sweep is the once-a-minute upkeep.
+func (d *detector) sweep() {
+	m := minuteOf(d.now())
+	for i := range d.shards {
+		sh := &d.shards[i]
+		if sh.n.Load() == 0 {
+			continue
+		}
+		sh.mu.Lock()
+		d.purge(sh, m)
+		sh.mu.Unlock()
+	}
+	d.bans.expire(d.now())
+	d.events.sweep(d.now())
+}
+
+// tracked is the number of records held.
+func (d *detector) tracked() (n int64) {
+	for i := range d.shards {
+		n += d.shards[i].n.Load()
+	}
+	return n
+}

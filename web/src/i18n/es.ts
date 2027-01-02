@@ -1998,6 +1998,7 @@ export const es: Messages = {
       'mesh.api_key_expiring': 'Clave de API de la red mesh por caducar',
       'mesh.upgrade_failed': 'Actualización de la red mesh fallida',
       'service.edge_no_backend': 'Ingress sin acceso al backend',
+      'service.waf_ban': 'Direcciones bloqueadas',
       'certificate.expiring': 'Certificado próximo a vencer',
       'certificate.failed': 'Fallo de certificado',
       'node.offline': 'Nodo sin conexión',

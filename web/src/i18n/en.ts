@@ -1991,6 +1991,7 @@ export const en: Messages = {
       'mesh.api_key_expiring': 'Mesh API key expiring',
       'mesh.upgrade_failed': 'Mesh upgrade failed',
       'service.edge_no_backend': 'Ingress cannot reach backend',
+      'service.waf_ban': 'Addresses banned',
       'certificate.expiring': 'Certificate expiring',
       'certificate.failed': 'Certificate failed',
       'node.offline': 'Node offline',

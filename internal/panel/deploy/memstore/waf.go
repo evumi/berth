@@ -149,11 +149,14 @@ func (o *orgStore) WAFStats(ctx context.Context, project string) (core.WAFStats,
 	for _, e := range o.s.wafEvents {
 		if e.OrgID == o.org && e.ProjectID == project {
 			v.Total++
+			n := uint64(max(e.Count, 1))
 			if e.Action == "block" {
 				v.Blocked++
+				v.BlockedRequests += n
 			}
 			if e.Action == "log" {
 				v.Logged++
+				v.LoggedRequests += n
 			}
 		}
 	}

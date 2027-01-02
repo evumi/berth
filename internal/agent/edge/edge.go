@@ -193,6 +193,8 @@ type Server struct {
 	// Attack Mode Proof-of-Work fallback key (used only before panel pushes PowKey), auto-trigger state, and counters.
 	localPowKey          []byte
 	powAuto              *powAutoTracker
+	detect               *detector
+	banSave              sync.Mutex
 	powIssued            atomic.Uint64
 	powPassed            atomic.Uint64
 	powFailed            atomic.Uint64
@@ -233,6 +235,8 @@ type hostEntry struct {
 	geo           *geoPolicy
 	waf           *core.WAFProfile
 	attackMode    *core.AttackModeProfile
+	detect        *hostDetect    // attack detection policy (detect.go); nil: off
+	rateScope     string         // whose rate counts this host's requests belong to (rateScope)
 	rules         *wafRuleSet    // custom WAF rules of waf, compiled; nil: none
 	wafBroken     bool           // the host's WAF profile was rejected and asked for fail_closed: refuse requests
 	script        *scriptProfile // nil: no request script
@@ -335,6 +339,8 @@ func New(cfg Config) *Server {
 	s.localPowKey = make([]byte, 32)
 	_, _ = rand.Read(s.localPowKey)
 	s.powAuto = newPoWAutoTracker()
+	s.detect = newDetector(cfg.Now)
+	s.loadBans()
 	s.loadState()
 	s.loadAnalytics()
 	return s
@@ -445,6 +451,8 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	profiles := map[string]core.WAFProfile{}
 	decoded := map[string]*scriptProfile{}
 	geoDecoded := map[string]*geoPolicy{}
+	type detectKey struct{ scope, raw string }
+	detects := map[detectKey]*hostDetect{}
 	for _, h := range ae.GetHosts() {
 		host := strings.ToLower(strings.TrimSuffix(h.GetHost(), "."))
 		if !validHost.MatchString(host) {
@@ -496,7 +504,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			c := proto.Clone(h).(*agentpb.EdgeHost)
 			c.Protected, c.Toolbar, c.ForwardUser, c.Wake, c.CacheOff = false, false, false, false, false
 			c.SandboxTokenHash = ""
-			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson, c.FlagsJson = nil, nil, nil, nil, nil, nil, nil
+			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson, c.FlagsJson, c.WafDetectionJson = nil, nil, nil, nil, nil, nil, nil, nil
 			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, cache: sh.mode != core.StorageCacheOff}
 			continue
 		}
@@ -536,7 +544,18 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			s.log.Warn("edge: attack mode profile rejected; host served without PoW gate", "host", host, "err", err)
 			am = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, attackMode: am, rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, attackMode: am, rateScope: rateScope(h, host), rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
+		if raw := h.GetWafDetectionJson(); len(raw) > 0 {
+			k := detectKey{e.rateScope, string(raw)}
+			hd, seen := detects[k]
+			if !seen {
+				if hd, err = s.detect.decodeDetection(raw, h.GetOrgId(), h.GetEnvId(), e.rateScope); err != nil {
+					s.log.Warn("edge: detection profile rejected; host served without attack detection", "host", host, "err", err)
+				}
+				detects[k] = hd
+			}
+			e.detect = hd
+		}
 		if wp != nil {
 			e.wafIP = newClientPolicy(wp.ClientIP)
 		}
@@ -621,6 +640,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	s.linkOutages(t, pools)
 	s.scripts = decoded
 	s.tab.Store(t)
+	s.detect.dropScopes(t)
 	var routed []latencyKey
 	scripts := map[string]bool{}
 	for _, e := range t.hosts {
@@ -795,13 +815,18 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	go func() {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
+		bans := time.NewTicker(5 * time.Second)
+		defer bans.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-bans.C:
+				s.saveBans()
 			case <-t.C:
 				s.cache.saveCounters()
 				s.saveAnalytics()
+				s.detect.sweep()
 			}
 		}
 	}()
@@ -813,6 +838,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	s.cache.close()
 	s.staticPool.close()
 	s.saveAnalytics()
+	s.saveBans()
 	if err == nil {
 		s.setStopped("edge proxy stopped")
 		return nil

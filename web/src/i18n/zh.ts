@@ -1975,6 +1975,7 @@ export const zh = {
       'mesh.api_key_expiring': '组网 API 密钥即将过期',
       'mesh.upgrade_failed': '组网升级失败',
       'service.edge_no_backend': '入口连不上后端',
+      'service.waf_ban': '攻击地址被封禁',
       'certificate.expiring': '证书快过期',
       'certificate.failed': '证书申请失败',
       'node.offline': '节点离线',

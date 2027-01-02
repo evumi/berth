@@ -2266,6 +2266,7 @@ export const NOTIFY_EVENTS = [
   'mesh.api_key_expiring',
   'mesh.upgrade_failed',
   'service.edge_no_backend',
+  'service.waf_ban',
   'certificate.expiring',
   'certificate.failed',
   'node.offline',

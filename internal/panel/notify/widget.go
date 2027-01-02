@@ -138,6 +138,7 @@ var widgetSubjects = map[string][2]string{
 	NodeUnreachable:       {"节点失联", "Node unreachable"},
 	NodeFlapping:          {"节点连接不稳定", "Node flapping"},
 	EdgeNoBackend:         {"入口无可用后端", "Ingress without backend"},
+	WAFBan:                {"地址封禁", "Address bans"},
 	UptimeDown:            {"可用性监控", "Uptime check"},
 	OTelErrorRate:         {"OTel 错误率", "OTel error rate"},
 	OTelP95Latency:        {"OTel P95 延迟", "OTel P95 latency"},
@@ -250,6 +251,10 @@ func widgetFor(lang string, e Event, link string) widgetData {
 		}
 		if e.Count > 0 {
 			row("503 响应", "503 responses", strconv.Itoa(e.Count))
+		}
+	case WAFBan:
+		if counted(e.Value) {
+			row("封禁地址数", "Banned addresses", strconv.Itoa(int(e.Value))+w.pick("（阈值 ", " (threshold ")+strconv.Itoa(int(e.Threshold))+w.pick("）", ")"))
 		}
 	case ContainerCrashLoop:
 		n := e.Count

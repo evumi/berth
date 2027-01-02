@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -445,6 +446,9 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if e.rules != nil {
 		res := s.evalWAFRules(r, e, clientAddr)
 		ruleCodes = res.codes
+		if st := reqStateOf(r); st != nil {
+			st.det.rateLimited = res.overRate
+		}
 		if res.blocked {
 			s.wafRuleEvent(r, e, rid, clientIP, "block", ruleCodes, nil)
 			if res.retryAfter > 0 {
@@ -556,6 +560,12 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if state != nil {
 		state.ready = true
 	}
+	if st := reqStateOf(r); st != nil && v.Action != "allow" {
+		// A match alone is not a signal: the request must be refused as well (signalOf), so a
+		// post that merely quotes SQL and succeeds never counts against its author.
+		st.det.crs = slices.ContainsFunc(v.Matches, func(m core.WAFMatch) bool { return detectedCRS(m.RuleID) })
+		st.det.wafRefused = v.Action == "block" && p.Block
+	}
 	if len(ruleCodes) > 0 && v.Action == "allow" {
 		// Rule hits in log mode on a request the engine let through: the plugin counted nothing.
 		s.countWAFRuleHit("log")
@@ -617,7 +627,7 @@ func (s *Server) evalWAFRules(r *http.Request, e *hostEntry, clientAddr netip.Ad
 	if e.rules.needsCountry && q.ip.IsValid() && s.cfg.Geo != nil {
 		q.country = s.cfg.Geo.Country(q.ip)
 	}
-	return e.rules.eval(&q, e.waf.Block, s.wafRate)
+	return e.rules.eval(&q, e.waf.Block, s.wafRate, e.rateScope)
 }
 
 // wafRuleEvent reports a request's WAF hits as one event: the custom rules' codes first, then

@@ -453,6 +453,27 @@ type OrgStore interface {
 	WAFStats(context.Context, string) (core.WAFStats, error)
 	WAFEvents(context.Context, core.WAFEventFilter) ([]core.WAFEvent, error)
 	PruneWAFEvents(context.Context, time.Time) error
+	// PutWAFDetection stores d under its ID, creating or replacing it. The project, environment
+	// and service must be the organization's and belong together (else core.ErrNotFound), and so
+	// must a stored detection with that ID. d.Blocked is not written: AddWAFDetectionHits is the
+	// only writer of the count, so a late update cannot undo it.
+	PutWAFDetection(ctx context.Context, d core.WAFDetection) error
+	WAFDetection(ctx context.Context, id string) (*core.WAFDetection, error)
+	// WAFDetections lists a project's detections, newest first (core.WAFDetectionFilter).
+	WAFDetections(ctx context.Context, f core.WAFDetectionFilter) ([]core.WAFDetection, error)
+	// WAFBans lists the organization's bans in force at now, newest first, at most limit.
+	WAFBans(ctx context.Context, now time.Time, limit int) ([]core.WAFDetection, error)
+	// WAFClientBans lists the enforced bans of client in one scope that started at or after
+	// since, newest first, whether in force, over or released.
+	WAFClientBans(ctx context.Context, scopeID, client string, since time.Time) ([]core.WAFDetection, error)
+	// AddWAFDetectionHits adds n to the count of requests a ban refused.
+	AddWAFDetectionHits(ctx context.Context, id string, n int64) error
+	// ReleaseWAFDetection ends a ban in force at at. Any other detection of the organization is
+	// core.ErrConflict. Returns the stored detection.
+	ReleaseWAFDetection(ctx context.Context, id, by string, at time.Time) (*core.WAFDetection, error)
+	// PruneWAFDetections deletes detections last updated before the cutoff, except bans in force.
+	PruneWAFDetections(ctx context.Context, before time.Time) error
+	WAFEventKeyStore
 
 	HTTPSStore
 	RuntimeLogStore

@@ -114,14 +114,17 @@ func (s *Store) WAFEvents(ctx context.Context, orgID, orgSlug string, f core.WAF
 	return out, err
 }
 
-// WAFStats returns total/blocked/logged hot counts for a project.
+// WAFStats returns total/blocked/logged hot counts for a project, of events and of the requests
+// they merged.
 func (s *Store) WAFStats(ctx context.Context, orgID, orgSlug, projectID string) (core.WAFStats, error) {
 	var v core.WAFStats
 	err := s.WithOrgHot(ctx, orgID, orgSlug, false, func(db *sql.DB) error {
 		return db.QueryRowContext(ctx, `SELECT count(*),
 			coalesce(sum(CASE WHEN action='block' THEN 1 ELSE 0 END), 0),
-			coalesce(sum(CASE WHEN action='log' THEN 1 ELSE 0 END), 0)
-			FROM waf_events WHERE project_id = ?`, projectID).Scan(&v.Total, &v.Blocked, &v.Logged)
+			coalesce(sum(CASE WHEN action='log' THEN 1 ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN action='block' THEN max(coalesce(json_extract(CAST(event AS TEXT), '$.count'), 1), 1) ELSE 0 END), 0),
+			coalesce(sum(CASE WHEN action='log' THEN max(coalesce(json_extract(CAST(event AS TEXT), '$.count'), 1), 1) ELSE 0 END), 0)
+			FROM waf_events WHERE project_id = ?`, projectID).Scan(&v.Total, &v.Blocked, &v.Logged, &v.BlockedRequests, &v.LoggedRequests)
 	})
 	return v, err
 }

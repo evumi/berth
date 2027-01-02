@@ -3,7 +3,8 @@
 // Bearer token of vercel.json crons) and QUEUE_MESSAGE_KEY (seals queue payloads in the project's
 // Valkey). Each is 32 random bytes as 64 hex characters, made on first use and sealed with the
 // org DEK. The RunContainer wrapper here is the one place that adds BERTH_SIGNING_SECRET and
-// CRON_SECRET to containers, so cron, queues and alarms share one signing secret.
+// CRON_SECRET to containers, so cron, queues and alarms share one signing secret. It also adds
+// BERTH_SECURITY_EVENTS_KEY (eventkeys.go), which people make and delete themselves.
 package envsecrets
 
 import (
@@ -75,9 +76,9 @@ func Key(ctx context.Context, box Sealer, os store.OrgStore, envID, name string)
 	return k, nil
 }
 
-// Inject returns run with BERTH_SIGNING_SECRET (cron, queues or alarms on for the project) and
-// CRON_SECRET (cron on, unless the service sets its own) added and redacted, or nil when it
-// adds nothing. A failure leaves the container without them (it is logged).
+// Inject returns run with BERTH_SIGNING_SECRET (cron, queues or alarms on for the project),
+// CRON_SECRET (cron on, unless the service sets its own) and BERTH_SECURITY_EVENTS_KEY (the
+// environment has one) added and redacted, or nil when it adds nothing. A failure leaves the container without them (it is logged).
 func Inject(ctx context.Context, st store.Store, box Sealer, log *slog.Logger, run *agentpb.RunContainer) *agentpb.RunContainer {
 	l := run.GetLabels()
 	org, envID, svcID := l["berth.org"], l["berth.env"], l["berth.service"]
@@ -89,27 +90,35 @@ func Inject(ctx context.Context, st store.Store, box Sealer, log *slog.Logger, r
 	if err != nil || svc.Platform != "" {
 		return nil
 	}
-	caps, err := os.ProjectCapabilities(ctx, svc.ProjectID)
+	c := proto.Clone(run).(*agentpb.RunContainer)
+	if c.Env == nil {
+		c.Env = map[string]string{}
+	}
+	added := injectEventKey(ctx, os, box, log, svc.ProjectID, envID, c)
+	if injectSigning(ctx, os, box, log, svc.ProjectID, envID, c) || added {
+		return c
+	}
+	return nil
+}
+
+func injectSigning(ctx context.Context, os store.OrgStore, box Sealer, log *slog.Logger, projectID, envID string, c *agentpb.RunContainer) bool {
+	caps, err := os.ProjectCapabilities(ctx, projectID)
 	if err != nil {
-		return nil
+		return false
 	}
 	on := map[string]bool{}
 	for _, c := range caps {
 		on[c] = true
 	}
 	if !on[core.CapabilityCron] && !on[core.CapabilityQueues] && !on[core.CapabilityAlarms] {
-		return nil
+		return false
 	}
 	sign, err := Get(ctx, box, os, envID, store.SecretSigning)
 	if err != nil {
 		if log != nil {
 			log.Warn("signing secret for a new container", "environment", envID, "err", err)
 		}
-		return nil
-	}
-	c := proto.Clone(run).(*agentpb.RunContainer)
-	if c.Env == nil {
-		c.Env = map[string]string{}
+		return false
 	}
 	c.Env[store.SecretSigning] = string(sign)
 	c.Redact = append(c.Redact, string(sign))
@@ -119,5 +128,5 @@ func Inject(ctx context.Context, st store.Store, box Sealer, log *slog.Logger, r
 			c.Redact = append(c.Redact, string(cs))
 		}
 	}
-	return c
+	return true
 }

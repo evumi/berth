@@ -1,0 +1,775 @@
+package waf
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Attack detection, the panel's half (docs/WAF.md "Attack detection"). The ingress nodes judge
+// and ban on their own; the panel keeps the record, decides how long a repeated ban lasts, and
+// passes every ban to the other nodes. The store is the truth: what a node is told is always the
+// difference between the bans stored and the ones it was told before, so a lost, repeated or
+// reordered message, a restart of either side and a second panel all end at the same set.
+
+const (
+	detectionTick    = 30 * time.Second
+	detectionStrikes = 24 * time.Hour // how long a ban counts against its client
+	detectionMerge   = 10 * time.Minute
+	detectionPrune   = 20 // ticks
+	banPushTimeout   = 10 * time.Second
+	maxReportBytes   = 2 << 20
+	releaseWait      = 5 * time.Second // for the nodes to confirm a lifted ban
+)
+
+type banKey struct{ scopeID, client string }
+
+type recentKey struct {
+	banKey
+	env    string
+	shadow bool
+}
+
+type recentLevel struct {
+	id string
+	at time.Time
+}
+
+type sentBan struct {
+	id    string
+	until time.Time
+}
+
+// nodeBans is what one connection of a node was told.
+type nodeBans struct {
+	send      sync.Mutex // one push at a time; held without detections.mu, guards warned
+	epoch     string
+	seq       uint64
+	full      bool // the next push replaces the node's set
+	synced    bool
+	warned    bool // that the node refuses the list; once, not every tick
+	sent      map[banKey]sentBan
+	confirmed []string
+	redo      map[banKey]bool   // tell again: the node may have replaced what it was told
+	lift      map[banKey]string // bans only this node made and the panel does not accept
+}
+
+type detections struct {
+	work  sync.Mutex // one writer of the store and the book at a time
+	mu    sync.Mutex
+	bans  map[banKey]core.WAFDetection // in force
+	nodes map[string]*nodeBans
+	// The latest level below a ban by client, to keep one entry when several nodes see the same
+	// thing: every node scores what an application reports. Guarded by work.
+	recent map[recentKey]recentLevel
+
+	ingest chan batch
+	wake   chan struct{}
+	now    func() time.Time
+	events eventRelay
+}
+
+func newDetections() detections {
+	return detections{bans: map[banKey]core.WAFDetection{}, recent: map[recentKey]recentLevel{}, nodes: map[string]*nodeBans{}, ingest: make(chan batch, 64), wake: make(chan struct{}, 1), now: time.Now}
+}
+
+// node returns the node's state. The caller holds mu.
+func (d *detections) node(id string) *nodeBans {
+	n := d.nodes[id]
+	if n == nil {
+		n = &nodeBans{}
+		n.reset()
+		d.nodes[id] = n
+	}
+	return n
+}
+
+func (n *nodeBans) reset() {
+	n.epoch, n.seq, n.full, n.synced = ids.New("bep_"), 0, true, false
+	n.sent, n.redo, n.lift = map[banKey]sentBan{}, map[banKey]bool{}, map[banKey]string{}
+}
+
+// hello: a new connection knows nothing of what the old one was told.
+func (d *detections) hello(node string) {
+	d.mu.Lock()
+	d.node(node).reset()
+	d.mu.Unlock()
+	d.kick()
+}
+
+func (d *detections) kick() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+type detectionCaps interface {
+	SupportsAttackDetection(nodeID string) bool
+}
+
+func (m *Manager) supportsDetection(node string) bool {
+	c, ok := m.c.Agents.(detectionCaps)
+	return ok && c.SupportsAttackDetection(node)
+}
+
+// States of a node in DetectionNodes.
+const (
+	DetectionOK          = "ok"
+	DetectionSyncing     = "syncing"     // connected, and has not confirmed the current bans
+	DetectionOffline     = "offline"     // keeps the bans it has until they end
+	DetectionUnsupported = "unsupported" // an older agent: detects and bans nothing
+)
+
+type DetectionNode struct {
+	Node  string `json:"node"`
+	State string `json:"state"`
+}
+
+// DetectionNodes says for every ingress node whether detection runs on it.
+func (m *Manager) DetectionNodes(ctx context.Context) ([]DetectionNode, error) {
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []DetectionNode{}
+	for _, n := range nodes {
+		if !n.Ingress {
+			continue
+		}
+		st := DetectionNode{Node: n.ID, State: DetectionOffline}
+		if m.c.Agents != nil && m.c.Agents.Connected(n.ID) {
+			m.det.mu.Lock()
+			synced := m.det.nodes[n.ID] != nil && m.det.nodes[n.ID].synced
+			m.det.mu.Unlock()
+			switch {
+			case !m.supportsDetection(n.ID):
+				st.State = DetectionUnsupported
+			case synced:
+				st.State = DetectionOK
+			default:
+				st.State = DetectionSyncing
+			}
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+// KickDetections applies changed settings to the bans in force soon.
+func (m *Manager) KickDetections() { m.det.kick() }
+
+// ReceiveDetections takes a node's report. A full queue drops it: the node repeats what was not
+// confirmed.
+func (m *Manager) ReceiveDetections(node string, b []byte) {
+	if len(b) > maxReportBytes {
+		return
+	}
+	select {
+	case m.det.ingest <- batch{node: node, data: slices.Clone(b)}:
+	default:
+	}
+}
+
+func (m *Manager) runDetections(ctx context.Context) {
+	tick := time.NewTicker(detectionTick)
+	defer tick.Stop()
+	m.det.kick()
+	for n := 0; ; {
+		select {
+		case <-ctx.Done():
+			return
+		case b := <-m.det.ingest:
+			m.ingestDetections(ctx, b)
+			m.pushBans(ctx)
+		case <-m.det.wake:
+			m.reloadBans(ctx)
+			m.pushBans(ctx)
+		case <-tick.C:
+			if n++; n%detectionPrune == 0 {
+				m.pruneDetections(ctx)
+			}
+			m.reloadBans(ctx)
+			m.pushBans(ctx)
+		}
+	}
+}
+
+func (m *Manager) pruneDetections(ctx context.Context) {
+	p, err := m.Settings(ctx)
+	if err != nil {
+		return
+	}
+	orgs, err := m.c.Store.System().ListOrgs(ctx)
+	if err != nil {
+		return
+	}
+	for _, o := range orgs {
+		_ = m.c.Store.Org(o.ID).PruneWAFDetections(ctx, m.det.now().Add(-time.Duration(p.RetentionDays)*24*time.Hour))
+	}
+}
+
+func detectionPolicy(s *core.WAFSettings, kind core.EnvKind) core.WAFDetectionPolicy {
+	if kind == core.EnvProduction {
+		return s.Production.Detection.Normalized()
+	}
+	return s.Previews.Detection.Normalized()
+}
+
+func allowed(list []string, client netip.Prefix) bool {
+	return slices.ContainsFunc(list, func(s string) bool {
+		p, err := core.ParseIPOrPrefix(s)
+		return err == nil && p.Overlaps(client)
+	})
+}
+
+// reloadBans reads the bans in force, and ends those their own settings no longer allow: an
+// environment that went back to observing must not show bans nobody enforces.
+func (m *Manager) reloadBans(ctx context.Context) {
+	m.det.work.Lock()
+	defer m.det.work.Unlock()
+	orgs, err := m.c.Store.System().ListOrgs(ctx)
+	if err != nil {
+		return
+	}
+	trusted, err := m.trustedProxies(ctx)
+	if err != nil {
+		return
+	}
+	now := m.det.now()
+	next := map[banKey]core.WAFDetection{}
+	for _, o := range orgs {
+		os := m.c.Store.Org(o.ID)
+		bans, err := os.WAFBans(ctx, now, core.WAFMaxOrgBans)
+		if err != nil {
+			slog.Warn("waf: read bans; the nodes keep what they have", "err", err)
+			return
+		}
+		settings := map[string]*core.WAFSettings{}
+		envs := map[string]*core.Environment{}
+		for _, d := range bans {
+			client, err := core.ParseWAFClient(d.Client)
+			if err != nil {
+				continue
+			}
+			s, env := settings[d.ProjectID], envs[d.EnvironmentID]
+			if s == nil {
+				if s, err = os.WAFSettings(ctx, d.ProjectID); err != nil {
+					return
+				}
+				settings[d.ProjectID] = s
+			}
+			if env == nil {
+				if env, err = os.Environment(ctx, d.EnvironmentID); err != nil {
+					return
+				}
+				envs[d.EnvironmentID] = env
+			}
+			p := detectionPolicy(s, env.Kind)
+			if env.Status == core.EnvDeleted || p.Mode != core.WAFDetectEnforce || p.BanScope != d.Scope || allowed(p.AllowIPs, client) || allowed(trusted, client) {
+				if _, err := os.ReleaseWAFDetection(ctx, d.ID, "", now); err != nil && !errors.Is(err, core.ErrConflict) {
+					slog.Warn("waf: end a ban after a settings change", "err", err)
+				}
+				continue
+			}
+			k := banKey{d.ScopeID, d.Client}
+			// Two panels may have stored one each for the same client: the later end holds.
+			if old, ok := next[k]; !ok || d.ExpiresAt.After(*old.ExpiresAt) {
+				next[k] = d
+			}
+		}
+	}
+	m.det.mu.Lock()
+	m.det.bans = next
+	m.det.mu.Unlock()
+}
+
+func (m *Manager) trustedProxies(ctx context.Context) ([]string, error) {
+	c, err := m.ClientIP(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append(slices.Clone(c.TrustedCIDRs), m.ranges.CIDRs...), nil
+}
+
+var detectionID = regexp.MustCompile(`^[0-9]{20}-wfd_[0-9a-f]{20}$`)
+
+// cleanDetection bounds what a node reported and keeps nothing it does not know. skew is how far
+// the node's clock is behind.
+func cleanDetection(d *core.WAFDetection, now time.Time, skew time.Duration) bool {
+	if !detectionID.MatchString(d.ID) || core.WAFLevelRank(d.Level) == 0 || len(d.Host) > 253 {
+		return false
+	}
+	client, err := core.ParseWAFClient(d.Client)
+	if err != nil {
+		return false
+	}
+	d.Client = core.WAFClientText(client)
+	if len(d.Signals) > len(core.WAFSignals()) {
+		return false
+	}
+	for i := range d.Signals {
+		sig := &d.Signals[i]
+		if !slices.ContainsFunc(core.WAFSignals(), func(s core.WAFSignalSpec) bool { return s.Kind == sig.Kind }) {
+			return false
+		}
+		if sig.Kind != core.WAFSignalApp {
+			sig.Types = nil
+		} else if slices.ContainsFunc(sig.Types, func(t string) bool { return !slices.Contains(core.WAFAppEventTypes(), t) }) || len(sig.Types) > len(core.WAFAppEventTypes()) {
+			return false
+		}
+		sig.Count, sig.Points = min(max(sig.Count, 0), maxEventCount), min(max(sig.Points, 0), 1000)
+	}
+	d.Score, d.Requests = min(max(d.Score, 0), 1000), min(max(d.Requests, 0), maxEventCount)
+	d.WindowMinutes = min(max(d.WindowMinutes, 1), 60)
+	at := func(t time.Time) time.Time {
+		t = t.Add(skew)
+		if t.Before(now.Add(-24*time.Hour)) || t.After(now) {
+			return now.UTC()
+		}
+		return t.UTC()
+	}
+	d.StartedAt, d.UpdatedAt = at(d.StartedAt), at(d.UpdatedAt)
+	if d.UpdatedAt.Before(d.StartedAt) {
+		d.UpdatedAt = d.StartedAt
+	}
+	if d.ExpiresAt != nil {
+		// Only to know whether the node's ban is over already; the length is the panel's.
+		end := d.ExpiresAt.Add(skew).UTC()
+		d.ExpiresAt = &end
+	}
+	d.Strike, d.Blocked, d.ReleasedAt, d.ReleasedBy = 0, 0, nil, ""
+	return true
+}
+
+// banLength is how long the strike-th ban within a day lasts.
+func banLength(p core.WAFDetectionPolicy, strike int) time.Duration {
+	n := p.BanMinutes
+	if strike >= 2 {
+		n = p.RepeatBanMinutes
+		for i := 2; i < strike && n < p.MaxBanMinutes; i++ {
+			n *= 2
+		}
+	}
+	return time.Duration(min(n, p.MaxBanMinutes, core.WAFMaxBanMinutes)) * time.Minute
+}
+
+func (m *Manager) ingestDetections(ctx context.Context, b batch) {
+	var rep core.WAFDetectionReport
+	if json.Unmarshal(b.data, &rep) != nil || len(rep.Detections) > core.WAFMaxReportDetections || len(rep.Hits) > core.WAFMaxReportHits || len(rep.Events) > core.WAFMaxReportEvents {
+		return
+	}
+	n, err := m.c.Store.System().Node(ctx, b.node)
+	if err != nil || !n.Ingress {
+		return
+	}
+	m.relayEvents(ctx, b.node, rep.Events)
+	trusted, err := m.trustedProxies(ctx)
+	if err != nil {
+		return
+	}
+	m.det.work.Lock()
+	defer m.det.work.Unlock()
+	now := m.det.now()
+	var skew time.Duration
+	// Under a few seconds it is the way here, not the clock.
+	if d := now.Sub(rep.SentAt); !rep.SentAt.IsZero() && d.Abs() > 5*time.Second {
+		skew = d
+	}
+	for _, d := range rep.Detections {
+		scope := banKey{d.ScopeID, d.Client}
+		holds := d.Level == core.WAFLevelBan && !d.Shadow // the node enforces a ban of its own
+		out := outcome{}
+		if cleanDetection(&d, now, skew) {
+			if out, err = m.storeDetection(ctx, b.node, &d, trusted, now); err != nil {
+				// Not confirmed: the node keeps its ban and says it again.
+				slog.Warn("waf: store a detection", "node", b.node, "err", err)
+				continue
+			}
+		}
+		m.det.mu.Lock()
+		nb := m.det.node(b.node)
+		if d.ID != "" && !slices.Contains(nb.confirmed, d.ID) {
+			nb.confirmed = append(nb.confirmed, d.ID)
+		}
+		// Only for a ban: lifting also makes the node forget the client, which would keep one
+		// that is merely being watched from ever climbing.
+		if holds && (!out.inForce || out.key != scope) {
+			nb.lift[scope] = d.ID
+		}
+		if out.inForce {
+			nb.redo[out.key] = true
+			m.det.bans[out.key] = out.ban
+		}
+		m.det.mu.Unlock()
+	}
+	for _, h := range rep.Hits {
+		if h.OrgID == "" || h.ID == "" || h.Count < 1 {
+			continue
+		}
+		if err := m.c.Store.Org(h.OrgID).AddWAFDetectionHits(ctx, h.ID, min(h.Count, maxEventCount)); err != nil && !errors.Is(err, core.ErrNotFound) {
+			slog.Warn("waf: count refused requests", "err", err)
+		}
+	}
+}
+
+// outcome is what became of a reported detection. inForce: key is banned by ban.
+type outcome struct {
+	inForce bool
+	key     banKey
+	ban     core.WAFDetection
+}
+
+// storeDetection checks a report against the organization's own data and settings, and stores it.
+// An error means it should be tried again; a report that is refused is no error.
+func (m *Manager) storeDetection(ctx context.Context, node string, d *core.WAFDetection, trusted []string, now time.Time) (outcome, error) {
+	none := outcome{}
+	refuse := func(err error) (outcome, error) {
+		if errors.Is(err, core.ErrNotFound) {
+			return none, nil
+		}
+		return none, err
+	}
+	os := m.c.Store.Org(d.OrgID)
+	env, err := os.Environment(ctx, d.EnvironmentID)
+	if err != nil {
+		return refuse(err)
+	}
+	svc, err := os.Service(ctx, d.ServiceID)
+	if err != nil {
+		return refuse(err)
+	}
+	if env.ProjectID != svc.ProjectID || env.Status == core.EnvDeleted {
+		return none, nil
+	}
+	domains, err := os.Domains(ctx, d.ServiceID, d.EnvironmentID)
+	if err != nil {
+		return refuse(err)
+	}
+	if !slices.ContainsFunc(domains, func(x core.Domain) bool { return strings.EqualFold(x.Hostname, d.Host) }) {
+		return none, nil
+	}
+	settings, err := os.WAFSettings(ctx, env.ProjectID)
+	if err != nil {
+		return refuse(err)
+	}
+	p := detectionPolicy(settings, env.Kind)
+	client, _ := core.ParseWAFClient(d.Client)
+	if p.Mode == core.WAFDetectOff || allowed(p.AllowIPs, client) || allowed(trusted, client) {
+		return none, nil
+	}
+	d.ProjectID, d.Nodes = env.ProjectID, []string{node}
+	d.Shadow = d.Shadow || p.Mode != core.WAFDetectEnforce
+	d.Scope = p.BanScope
+	switch p.BanScope {
+	case core.WAFBanEnvironment:
+		d.ScopeID = env.ID
+	case core.WAFBanProject:
+		d.ScopeID = env.ProjectID
+	case core.WAFBanOrganization:
+		d.ScopeID = d.OrgID
+	}
+	key := banKey{d.ScopeID, d.Client}
+
+	prev, err := os.WAFDetection(ctx, d.ID)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return none, err
+	}
+	if prev != nil && core.WAFLevelRank(prev.Level) >= core.WAFLevelRank(d.Level) {
+		// Said before. What was decided then stands.
+		if prev.BanActive(now) {
+			return outcome{inForce: true, key: banKey{prev.ScopeID, prev.Client}, ban: *prev}, nil
+		}
+		return none, nil
+	}
+	ended := d.ExpiresAt
+	d.ExpiresAt = nil
+	if d.Level != core.WAFLevelBan {
+		if err := m.putLevel(ctx, os, key, d, prev == nil, now); err != nil {
+			return refuse(err)
+		}
+		// Another node may have the client banned already.
+		return m.inForce(key, now), nil
+	}
+	if d.Shadow {
+		until := d.UpdatedAt.Add(banLength(p, 1))
+		d.ExpiresAt, d.Strike = &until, 1
+		_, err := refuse(os.PutWAFDetection(ctx, *d))
+		return none, err
+	}
+	if cur := m.inForce(key, now); cur.inForce && cur.ban.ID != d.ID {
+		// Two nodes caught the client at the same time: one ban, both as its source.
+		if !slices.Contains(cur.ban.Nodes, node) && len(cur.ban.Nodes) < 64 {
+			cur.ban.Nodes = append(slices.Clone(cur.ban.Nodes), node)
+			cur.ban.Score, cur.ban.UpdatedAt = max(cur.ban.Score, d.Score), now.UTC()
+			if err := os.PutWAFDetection(ctx, cur.ban); err != nil {
+				return refuse(err)
+			}
+		}
+		return cur, nil
+	}
+	past, err := os.WAFClientBans(ctx, d.ScopeID, d.Client, now.Add(-detectionStrikes))
+	if err != nil {
+		return none, err
+	}
+	d.Strike = 1
+	for _, b := range past {
+		switch {
+		case b.ReleasedAt != nil && !d.UpdatedAt.After(*b.ReleasedAt):
+			return none, nil // decided before someone lifted the client's ban: it was on its way here
+		case b.ReleasedAt == nil && b.ID != d.ID:
+			d.Strike++
+		}
+	}
+	if m.orgBans(d.OrgID) >= core.WAFMaxOrgBans {
+		d.Level, d.Strike = core.WAFLevelLimit, 0
+		_, err := refuse(os.PutWAFDetection(ctx, *d))
+		return none, err
+	}
+	until := d.UpdatedAt.Add(banLength(p, d.Strike))
+	if ended != nil && !ended.After(now) && ended.After(d.UpdatedAt) && ended.Before(until) {
+		// The node was cut off and its ban has run out. A repeat would last longer, but a ban
+		// that is over is never brought back.
+		until = *ended
+	}
+	d.ExpiresAt = &until
+	if err := os.PutWAFDetection(ctx, *d); err != nil {
+		return refuse(err)
+	}
+	if !d.BanActive(now) {
+		return none, nil // over before the panel heard of it; kept as history
+	}
+	return outcome{inForce: true, key: key, ban: *d}, nil
+}
+
+// putLevel stores a level below a ban, on the entry another node made for the same client within
+// detectionMerge if there is one.
+func (m *Manager) putLevel(ctx context.Context, os store.OrgStore, key banKey, d *core.WAFDetection, fresh bool, now time.Time) error {
+	rk := recentKey{key, d.EnvironmentID, d.Shadow}
+	if r, ok := m.det.recent[rk]; ok && fresh && r.id != d.ID && now.Sub(r.at) < detectionMerge {
+		old, err := os.WAFDetection(ctx, r.id)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		if err == nil && old.Level != core.WAFLevelBan {
+			if !slices.Contains(old.Nodes, d.Nodes[0]) && len(old.Nodes) < 64 {
+				old.Nodes = append(slices.Clone(old.Nodes), d.Nodes[0])
+			}
+			if d.Score > old.Score {
+				old.Score, old.WindowMinutes, old.Requests, old.Signals = d.Score, d.WindowMinutes, d.Requests, d.Signals
+			}
+			if core.WAFLevelRank(d.Level) > core.WAFLevelRank(old.Level) {
+				old.Level = d.Level
+			}
+			if d.UpdatedAt.After(old.UpdatedAt) {
+				old.UpdatedAt = d.UpdatedAt
+			}
+			return os.PutWAFDetection(ctx, *old)
+		}
+	}
+	if err := os.PutWAFDetection(ctx, *d); err != nil {
+		return err
+	}
+	if len(m.det.recent) >= 4096 {
+		maps.DeleteFunc(m.det.recent, func(_ recentKey, r recentLevel) bool { return now.Sub(r.at) >= detectionMerge })
+	}
+	if len(m.det.recent) < 4096 {
+		m.det.recent[rk] = recentLevel{d.ID, now}
+	}
+	return nil
+}
+
+func (m *Manager) inForce(k banKey, now time.Time) outcome {
+	m.det.mu.Lock()
+	defer m.det.mu.Unlock()
+	b, ok := m.det.bans[k]
+	return outcome{inForce: ok && b.BanActive(now), key: k, ban: b}
+}
+
+func (m *Manager) orgBans(org string) (n int) {
+	m.det.mu.Lock()
+	defer m.det.mu.Unlock()
+	for _, b := range m.det.bans {
+		if b.OrgID == org {
+			n++
+		}
+	}
+	return n
+}
+
+// ReleaseBan lifts a ban and tells the nodes. pending lists the ingress nodes that have not
+// confirmed yet: an offline node keeps the ban until it reconnects or the ban ends.
+func (m *Manager) ReleaseBan(ctx context.Context, os store.OrgStore, id, by string) (d *core.WAFDetection, pending []string, err error) {
+	m.det.work.Lock()
+	d, err = os.ReleaseWAFDetection(ctx, id, by, m.det.now())
+	if err == nil {
+		m.det.mu.Lock()
+		if b, ok := m.det.bans[banKey{d.ScopeID, d.Client}]; ok && b.ID == d.ID {
+			delete(m.det.bans, banKey{d.ScopeID, d.Client})
+		}
+		m.det.mu.Unlock()
+	}
+	m.det.work.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	cctx, cancel := context.WithTimeout(ctx, releaseWait)
+	m.pushBans(cctx)
+	cancel()
+	nodes, err := m.DetectionNodes(ctx)
+	if err != nil {
+		return d, nil, nil // lifted all the same
+	}
+	for _, n := range nodes {
+		if n.State == DetectionSyncing || n.State == DetectionOffline {
+			pending = append(pending, n.Node)
+		}
+	}
+	return d, pending, nil
+}
+
+// pushBans brings every connected node up to date, all at once: a slow one delays nobody else.
+func (m *Manager) pushBans(ctx context.Context) {
+	if m.c.Agents == nil {
+		return
+	}
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, n := range nodes {
+		if !n.Ingress || !m.c.Agents.Connected(n.ID) || !m.supportsDetection(n.ID) {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.pushNode(ctx, n.ID)
+		}()
+	}
+	wg.Wait()
+}
+
+func (m *Manager) pushNode(ctx context.Context, node string) {
+	m.det.mu.Lock()
+	nb := m.det.node(node)
+	m.det.mu.Unlock()
+	nb.send.Lock()
+	defer nb.send.Unlock()
+	reason := ""
+	// Once more when the node says it is out of step: that push is the full set.
+	for range 2 {
+		msg, commit := m.nextPush(nb)
+		if msg == nil {
+			return
+		}
+		cctx, cancel := context.WithTimeout(ctx, banPushTimeout)
+		res, err := m.c.Agents.Send(cctx, node, &agentpb.PanelMessage{RequestId: ids.New("req_"), Cmd: &agentpb.PanelMessage_WafBans{WafBans: msg}})
+		cancel()
+		if err == nil && res.GetOk() {
+			commit()
+			nb.warned = false
+			return
+		}
+		m.det.mu.Lock()
+		if nb.epoch == msg.Epoch {
+			// It may or may not have applied this. A full set settles it either way.
+			nb.full, nb.synced = true, false
+		}
+		m.det.mu.Unlock()
+		if err != nil {
+			return // the next tick tries again
+		}
+		reason = res.GetError()
+	}
+	if !nb.warned {
+		nb.warned = true
+		slog.Warn("waf: the node did not take the ban list", "node", node, "err", reason)
+	}
+}
+
+// nextPush builds the message that brings a node up to date, and the function that records that
+// it did. Nil: it is up to date.
+func (m *Manager) nextPush(nb *nodeBans) (*agentpb.SetWAFBans, func()) {
+	d := &m.det
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.now()
+	msg := &agentpb.SetWAFBans{Epoch: nb.epoch, Base: nb.seq, Seq: nb.seq + 1, Full: nb.full, Confirmed: slices.Clone(nb.confirmed)}
+	sent := map[banKey]sentBan{}
+	for k, b := range d.bans {
+		if !b.BanActive(now) || len(sent) >= core.WAFMaxNodeBans {
+			continue
+		}
+		s := sentBan{b.ID, *b.ExpiresAt}
+		sent[k] = s
+		if old, ok := nb.sent[k]; nb.full || !ok || old != s || nb.redo[k] {
+			left := b.ExpiresAt.Sub(now)
+			msg.Bans = append(msg.Bans, &agentpb.WAFBan{Id: b.ID, OrgId: b.OrgID, ScopeId: k.scopeID, Client: k.client, TtlSeconds: uint32((left + time.Second - 1) / time.Second)})
+		}
+	}
+	lift := maps.Clone(nb.lift)
+	for k, s := range nb.sent {
+		// One that ran out needs no message: the node knows its end.
+		if _, still := sent[k]; !still && s.until.After(now) {
+			lift[k] = s.id
+		}
+	}
+	for k, id := range lift {
+		if _, banned := sent[k]; banned || id == "" || k.scopeID == "" {
+			continue
+		}
+		msg.Bans = append(msg.Bans, &agentpb.WAFBan{Id: id, OrgId: "-", ScopeId: k.scopeID, Client: k.client})
+	}
+	if !nb.full && len(msg.Bans) == 0 && len(msg.Confirmed) == 0 {
+		nb.synced = true
+		return nil, nil
+	}
+	nb.redo = map[banKey]bool{} // if this push fails the next one is the full set
+	return msg, func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if nb.epoch != msg.Epoch {
+			return // it reconnected meanwhile
+		}
+		nb.seq, nb.full, nb.synced, nb.sent = msg.Seq, false, true, sent
+		nb.confirmed = nb.confirmed[len(msg.Confirmed):]
+		for k, id := range lift {
+			if nb.lift[k] == id {
+				delete(nb.lift, k)
+			}
+		}
+	}
+}
+
+// DetectionUnsupported lists the connected ingress nodes whose agent has no attack detection.
+func (m *Manager) DetectionUnsupported(ctx context.Context) ([]string, error) {
+	nodes, err := m.DetectionNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	var out []string
+	for _, n := range nodes {
+		if n.State == DetectionUnsupported {
+			out = append(out, n.Node)
+		}
+	}
+	return out, nil
+}

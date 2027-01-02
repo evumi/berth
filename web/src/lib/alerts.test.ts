@@ -38,6 +38,18 @@ function rule(p: Partial<AlertRule>): AlertRule {
   }
 }
 
+const wafBan: AlertKindInfo = { kind: 'waf_ban', event: 'service.waf_ban', threshold: { min: 1, max: 1000, default: 1, integer: true, unit: 'count' }, window: null, min_requests: null, default_enabled: true, scopable: true }
+
+describe('waf_ban rule form', () => {
+  it('has a count threshold of 1 to 1000 and no window', () => {
+    const f = ruleForm(wafBan)
+    expect(f.threshold).toBe('1')
+    expect(validateRuleForm(wafBan, f)).toEqual({})
+    expect(validateRuleForm(wafBan, { ...f, threshold: '1001' })).toEqual({ threshold: 'range' })
+    expect(ruleParams(wafBan, f)).not.toHaveProperty('window_seconds')
+  })
+})
+
 describe('rule scopes and grouping', () => {
   it('names the scope from the ids it carries', () => {
     expect(ruleScope(rule({}))).toBe('org')

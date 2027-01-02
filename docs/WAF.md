@@ -520,7 +520,10 @@ the org store before collaborator availability checks, preserving cross-tenant 4
 | POST | `.../waf/exclusions` | Add a validated exclusion |
 | DELETE | `.../waf/exclusions/{exclusion}` | Remove exclusion |
 | GET | `.../waf/events` | `{items,next}`; filters env, service, action, rule_id, request_id, before, limit (1–200) |
-| GET | `.../waf/stats` | `{total,blocked,logged}` for retained project matching events |
+| GET | `.../waf/stats` | `{total,blocked,logged}` retained events, and `{blocked_requests,logged_requests}`: the requests they stand for |
+| GET | `.../waf/detections` | Attack detection: `{items,next_before,nodes}` |
+| POST | `.../waf/detections/{id}/release` | Lift a ban in force |
+| GET/POST/DELETE | `.../waf/event-keys`, `.../waf/event-keys/{key}` | Keys of the application's security events; the value is only in the answer that creates one |
 
 SQLite migration 0053 adds `project_waf` and `waf_events`. Custom rules are part of the `project_waf.settings` JSON (SQLite BLOB, Postgres BYTEA), so they need no migration: settings stored before them load with no rules and the first rule code. Rules are read and written only through `OrgStore.WAFSettings`, `PutWAFSettings` and `UpdateWAFSettings` (one transaction, so two writers cannot hand out the same code). Platform policy and Cloudflare
 ranges use system_settings. All tenant methods are org-scoped with cross-tenant tests.
@@ -535,6 +538,201 @@ that happened to need it for some other reason.
 
 `edge_waf_rate_keys` and `edge_waf_rate_overflow_total` on the node's metrics page report the
 rate limiter (above).
+
+## Attack detection
+
+Rules and CRS judge one request. Attack detection judges a **client over time**: someone who walks
+through keys, routes and paid features at three requests a minute never meets a rate limit and
+never sends a signature. Each ingress node scores the clients of an environment in Go
+(`internal/agent/edge/detect.go`), and moves them through three levels. It needs neither the
+platform WAF nor the CRS plugin, and it never edits the custom rules.
+
+| Level | Default score | `observe` mode (the default) | `enforce` mode |
+|---|---|---|---|
+| observe | 30 | recorded | recorded |
+| limit | 60 | recorded | the client keeps 30 requests a minute, the rest get `429` with `Retry-After` |
+| ban | 100 | recorded | `403` with `Retry-After` until the ban ends |
+
+Every environment starts in `observe`, also after an upgrade: **nothing is refused until someone
+chooses `enforce`**. Programs get the edge's JSON error (`WAF_RATE_LIMITED`, `WAF_BLOCKED`), never a
+browser challenge. Attack Mode stays a separate, manual setting; a banned client is refused before
+its challenge, so solving it is no way around a ban.
+
+### What counts
+
+| Signal | Points each | At most | |
+|---|---|---|---|
+| `crs` | 12 | 80 | a CRS attack family matched, and the WAF blocked it or the answer was 4xx |
+| `probe` | 8 | 80 | a well-known scanner path (`/.env`, `/wp-login.php`, …) that was refused |
+| `method` | 6 | 30 | a method the application answers with 405 |
+| `rate_limited` | 2 | 30 | over a custom rate rule |
+| `auth` | 2 | 40 | 401 or 403 from the application (weak) |
+| `notfound` | 1 | 30 | 404 from the application, static assets aside (weak) |
+| `app` | 2 | 80 | what the application reports itself ("Events from the application" below) |
+| `routes` | 2 | 45 | each distinct refused route after the first five (weak) |
+
+One request gives one signal, the strongest, plus its route. The score is taken over 1, 5, 15 and
+60 minutes; the long windows need slightly more (110 % and 115 % of the threshold), the shortest
+less (90 %). Weak signals count only when the window holds at least 20 requests and at least
+`min_error_percent` (30) of them were refused, so a busy API client with a few errors scores
+nothing. **Weak signals alone only watch**, in any amount: twenty colleagues behind one address with
+an expired session look like that too. A limit or a ban needs 40 % of the limit score from the
+other signals (24 points at the defaults: three probe paths, or two CRS matches), and a ban needs
+`min_signals` (2) kinds.
+**`app` alone never bans**, whatever the settings: at least one signal must be the edge's own.
+
+Total request rate, the user agent and a single 4xx are never a reason. 5xx answers, CORS preflights,
+a sleeping environment's wake page and refusals by custom rules give no points. Open SSE streams and
+WebSockets are judged once, when they end.
+
+**The client** is the address of "Visitor IP and Cloudflare" below: forged `X-Forwarded-For` and
+`CF-Connecting-IP` headers change nothing. An IPv6 client is its /64. Requests whose address is
+unknown, private, CGNAT, NAT64, Cloudflare's or a configured trusted proxy's are not judged.
+
+### Settings
+
+`production.detection` and `previews.detection` in the project's WAF settings (`PUT .../waf`; absent
+fields keep their value):
+
+| Field | Default | |
+|---|---|---|
+| `mode` | `observe` | `off`, `observe`, `enforce` |
+| `ban_scope` | `environment` | `environment`, `project`, or `organization` (only an owner can choose it) |
+| `observe_score`, `limit_score`, `ban_score` | 30, 60, 100 | rising, up to 1000 |
+| `limit_rpm` | 30 | requests a minute a limited client keeps, per node |
+| `ban_minutes`, `repeat_ban_minutes`, `max_ban_minutes` | 15, 60, 60 | first ban; second within 24 hours; later ones double up to the last. Never over 1440: there is no permanent automatic ban |
+| `min_signals`, `min_error_percent` | 2, 30 | see above |
+| `weights` | the table above | 0–50 points by signal; 0 turns one off |
+| `allow_ips` | empty | up to 100 addresses or CIDRs that are never judged, limited or banned |
+| `app_events_off` | empty | event types of the application that do not count |
+| `exempt_paths` | empty | up to 32 literal paths (a prefix when it ends with `/`) that are neither judged nor refused: health checks, webhooks |
+
+An office, a school or a mobile carrier can share one address. Requests that succeed do not protect
+it from strong signals: one person scanning from it can get it banned. Put such addresses in
+`allow_ips`, or stay in `observe`. The other side of it: a walk over unknown routes that touches no
+probe path, no odd method and no CRS rule is watched and never refused by itself. Use a rate rule,
+or let the application report it.
+
+### Events from the application
+
+An application knows what the edge cannot see: the third throwaway account from one address, an
+invitation limit reached, a model called without the plan for it. Its server can say so:
+
+`POST /_berth/security-events` on the application's own hostname, one event or a list of up to 50:
+
+```json
+{"id":"01J…","at":"2027-01-02T10:00:00Z","type":"signup_abuse","client_ip":"203.0.113.66","severity":"high","count":1}
+```
+
+| Field | |
+|---|---|
+| `id` | unique for the event, 1–64 of letters, digits and `._:-`; the same one counts once |
+| `at` | at most 5 minutes off, or the event is ignored |
+| `type` | `captcha_abuse`, `login_failure`, `signup_abuse`, `invite_limit`, `account_anomaly`, `plan_violation` |
+| `client_ip` | the visitor: `CF-Connecting-IP` behind Cloudflare, otherwise the last address in `X-Forwarded-For` |
+| `severity` | `low`, `medium`, `high`: 1, 3 or 6 times the weight of `app`, so 2, 6 or 12 points |
+| `count` | 1–100, default 1 |
+
+There is no field for an account, a mail address or text, and an unknown field is refused (`400`).
+
+**Key.** Made per environment in the detection settings (**App events**) or with `berth waf
+event-key-create`; shown once, sealed with the organization's key. Every container the environment
+starts after that gets the newest one as `BERTH_SECURITY_EVENTS_KEY` (`<key id>.<secret>`), redacted
+in its logs. Two can be valid at a time. To rotate: create the second, redeploy, delete the first.
+A preview has its own keys and never gets production's. The nodes get the keys with the routes, over
+mTLS.
+
+**Signature.** `Berth-Signature: t=<unix>,k=<key id>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`.
+`reportSecurityEvents` of `@evumi/berth` does all of this.
+
+| Answer | |
+|---|---|
+| `202 {accepted, ignored}` | ignored: too old, a type that is off, or an address that is never judged |
+| `400 invalid`, `413 too_large` | not an event; over 16 KiB |
+| `401 bad_signature`, `401 stale_signature` | wrong key, changed body or another environment's key; `t` more than 5 minutes off or before this node's agent started |
+| `404` | detection is off or the environment has no key |
+| `429 rate_limited` | over 20 events a second per key (100 at once); send again with the same IDs |
+
+- **Scope.** The host names the environment and the key must be that environment's. A body cannot
+  name an organization, project or environment. The event scores there and nowhere else.
+- **Replay.** A node remembers the IDs of an environment (10,000) for as long as their signature is
+  valid, and refuses events when it has no room, rather than count one twice. Signatures from before
+  the agent started are refused, since it no longer knows their IDs.
+- **All nodes.** The node that takes an event passes it through the panel to the other ingress
+  nodes; each counts it once, also when it is replayed there. Without the panel, or on an older
+  agent, it counts only where it arrived.
+- **A stolen key** can raise the score of any address in one environment, up to 80 points. In
+  `enforce` that alone limits the address to `limit_rpm`; it turns into a ban only when the edge also
+  sees refused requests from that address. Delete the key to end it.
+
+A detection names the types of the events that counted, never their IDs. The call leaves the server
+and comes back through the public hostname, so a CDN's bot challenge in front of it can stop it.
+
+### Bans on several nodes
+
+The node that detects an attack bans at once, from memory; no request ever waits for the panel or
+the database. It reports the detection on the agent stream, and the panel checks it against the
+organization's own data and settings, stores it (`waf_detections`), sets its length from the client's
+earlier bans, and sends every ingress node the change (`SetWAFBans`).
+
+- The store is the truth. The panel remembers what each connection was told and sends the
+  difference, numbered; a node that is out of step says so and gets the full set. Lost, repeated and
+  late messages, a second panel and restarts all end at the same bans.
+- A node repeats a detection until the panel confirms it. A repeat changes nothing: not the score,
+  not the end of the ban.
+- Two nodes that catch the same client make one ban that names both.
+- A ban travels as the seconds it has left and every node ends it by itself. **A node without the
+  panel** keeps detecting, keeps its bans until they end, and bans for `ban_minutes` only. It never
+  extends a ban. After a restart it restores the bans that have not ended from its state directory.
+- A ban that ended while its node was cut off is stored as history and not brought back.
+- Lifting a ban, or changing the mode, the scope or the allow list, ends it on all connected nodes. A
+  disconnected node learns of it when it is back. A lifted ban does not count towards the next one.
+- **Older agents** (no `Hello.attack_detection`) detect and ban nothing. The WAF page and
+  `detection_warning` name them as not protected.
+
+Counting is per node: a client spread over many nodes needs more requests to reach a level.
+
+### Bounds and privacy
+
+A node keeps at most 32,768 clients (4,096 per environment), 10,000 bans (1,000 per
+organization) and 1,000 waiting reports (250 per organization). When an environment is full it
+evicts its own records, lowest and oldest first, never another tenant's. An idle client is forgotten
+after an hour. An attacker with thousands of addresses can push out slow clients of the *same*
+environment; `edge_detection_dropped_total` shows it.
+
+A detection holds the address, the host, scoped IDs, the level and **counts** by signal. No path,
+query, header, cookie, credential or body is stored or sent. Detections are deleted with the WAF
+events (`retention_days`). `edge_detection_*` metrics never have an address or a tenant as a label.
+Deleting the environment, service or project a ban started in deletes the ban too.
+
+### What it cannot see
+
+- **Requests that succeed.** Two sign-ups with throwaway mail and 200 answers on a chat endpoint look
+  like a customer. Only the application knows better, and it has to say so (above).
+- One refused request repeated: a client that only calls a paid model it has no plan for reaches
+  observe, no more.
+- Applications that answer 200 for everything, such as an SPA fallback: no status, no signal.
+- gRPC routes, which bypass the edge.
+- A CDN or proxy that is not in the visitor IP settings: its address stands for all its visitors and
+  could be banned. Configure it before you enforce.
+
+`internal/agent/edge/detect_test.go` and `detect_replay_test.go` replay synthetic visitors at one
+request every 22 seconds: a mixed scan with scanner files is banned at request 42 (15 minutes),
+without them at 77 (28 minutes), with only refused and unknown routes at 71 (26 minutes).
+
+### Turning it on
+
+1. Upgrade the panel, then the agents of the ingress nodes. All stay in `observe`.
+2. Check the visitor IP settings: **Recent detections** must show visitors, not a proxy.
+3. Watch for at least a week that includes your batch jobs and webhooks. Each entry marked "Observe
+   only" and "Banned" is someone `enforce` would have refused.
+4. Add known senders to `allow_ips` and webhook or health paths to `exempt_paths`; adjust scores.
+5. Choose `enforce` for previews first, then for one production project with `ban_scope`
+   `environment` and the default 15 minutes. The `waf_ban` alert tells you when it bans.
+6. Widen the scope only when that has been quiet.
+
+To go back, choose `observe`: every ban in force ends within seconds on connected nodes. `off` also
+stops the scoring.
 
 ## Edge Proof-of-Work Attack Mode
 
@@ -574,3 +772,18 @@ and REST `PUT`/`DELETE` got 200, and a login rate rule answered 429 with `Retry-
 ingress node, with events merged and counted. The CRS engine first failed with "invalid
 profile" because Coraza needs a writable temporary directory that the plugin's chroot lacks;
 `berth-waf` is now built with `-tags no_fs_access`.
+
+Attack detection, two real ingress nodes (2027-01-02, this branch, real certificates, synthetic
+traffic between our own machines): a scan, and sign-ups reported by the application, led to 429 and
+then to a ban; a ban made on one node held on the other within the second; another visitor and
+another project were served all along. Bans outlived a restart of both agents, a restart of the
+panel, and an agent restart while the panel was down; a release opened both nodes at once. CRS
+matches in log mode gave the signal. Signed events: a replay (also at the other node) counted once,
+a forged, changed or late one and one for another host were refused, a private address was ignored,
+and the key was redacted in the application's log. Ordinary traffic of twenty users behind one
+address (about 650 requests), an API client renewing its token, an MCP client, webhook deliveries,
+an SSE stream and two WebSockets were not refused in `enforce`. The first run of that traffic
+**was** banned, for 401 and 404 answers only; since then those signals alone only watch.
+
+Not verified: production traffic and its false positive rate, a real Cloudflare in front of the
+nodes, IPv6 clients on a real network, and load over a network.

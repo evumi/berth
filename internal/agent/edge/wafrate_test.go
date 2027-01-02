@@ -40,11 +40,11 @@ func TestWAFRateLimiterLimitAndWindowReset(t *testing.T) {
 	l := newWAFRateLimiter(clk.Now)
 	c := ip("203.0.113.5")
 	for i := 1; i <= 3; i++ {
-		if limited, _ := l.hit(1, 3, 10, c); limited {
+		if limited, _ := l.hit("", 1, 3, 10, c); limited {
 			t.Fatalf("request %d limited", i)
 		}
 	}
-	limited, retry := l.hit(1, 3, 10, c)
+	limited, retry := l.hit("", 1, 3, 10, c)
 	if !limited {
 		t.Fatal("4th request in the window not limited")
 	}
@@ -53,26 +53,26 @@ func TestWAFRateLimiterLimitAndWindowReset(t *testing.T) {
 	}
 	// Refused requests are not counted: the count stays at the limit however often it is hit.
 	for range 50 {
-		l.hit(1, 3, 10, c)
+		l.hit("", 1, 3, 10, c)
 	}
 	// One full window later the earlier window still weighs (3 of 3 admitted there), so the
 	// client is admitted again once enough of it has slid out, not at the boundary itself.
 	clk.Advance(10 * time.Second)
-	if limited, _ := l.hit(1, 3, 10, c); !limited {
+	if limited, _ := l.hit("", 1, 3, 10, c); !limited {
 		t.Fatal("the whole earlier window still counts at the boundary")
 	}
 	clk.Advance(4 * time.Second) // 40% in: 3*0.6 + 1 = 2.8 <= 3
-	if limited, _ := l.hit(1, 3, 10, c); limited {
+	if limited, _ := l.hit("", 1, 3, 10, c); limited {
 		t.Fatal("not admitted after part of the window slid out")
 	}
 	// Two windows of silence: a clean slate.
 	clk.Advance(30 * time.Second)
 	for i := 1; i <= 3; i++ {
-		if limited, _ := l.hit(1, 3, 10, c); limited {
+		if limited, _ := l.hit("", 1, 3, 10, c); limited {
 			t.Fatalf("request %d after a quiet period limited", i)
 		}
 	}
-	if limited, _ := l.hit(1, 3, 10, c); !limited {
+	if limited, _ := l.hit("", 1, 3, 10, c); !limited {
 		t.Fatal("limit not enforced again")
 	}
 }
@@ -86,10 +86,10 @@ func TestWAFRateLimiterRetryAfter(t *testing.T) {
 			l := newWAFRateLimiter(clk.Now)
 			c := ip("198.51.100.7")
 			for range tt.requests {
-				l.hit(1, tt.requests, tt.window, c)
+				l.hit("", 1, tt.requests, tt.window, c)
 			}
 			clk.Advance(time.Duration(tt.window) * time.Second / 3)
-			limited, retry := l.hit(1, tt.requests, tt.window, c)
+			limited, retry := l.hit("", 1, tt.requests, tt.window, c)
 			if !limited {
 				t.Fatal("not limited")
 			}
@@ -97,7 +97,7 @@ func TestWAFRateLimiterRetryAfter(t *testing.T) {
 				t.Fatalf("retry-after %d out of range", retry)
 			}
 			clk.Advance(time.Duration(retry) * time.Second)
-			if limited, _ := l.hit(1, tt.requests, tt.window, c); limited {
+			if limited, _ := l.hit("", 1, tt.requests, tt.window, c); limited {
 				t.Fatalf("still limited after the advised %d s", retry)
 			}
 		})
@@ -108,39 +108,39 @@ func TestWAFRateLimiterSeparateKeys(t *testing.T) {
 	clk := newFakeClock()
 	l := newWAFRateLimiter(clk.Now)
 	a, b := ip("203.0.113.1"), ip("203.0.113.2")
-	l.hit(1, 1, 60, a)
-	if limited, _ := l.hit(1, 1, 60, a); !limited {
+	l.hit("", 1, 1, 60, a)
+	if limited, _ := l.hit("", 1, 1, 60, a); !limited {
 		t.Fatal("a not limited")
 	}
-	if limited, _ := l.hit(1, 1, 60, b); limited {
+	if limited, _ := l.hit("", 1, 1, 60, b); limited {
 		t.Fatal("another client shares a's count")
 	}
-	if limited, _ := l.hit(2, 1, 60, a); limited {
+	if limited, _ := l.hit("", 2, 1, 60, a); limited {
 		t.Fatal("another rule shares the count")
 	}
 	// Editing the limit starts again: the count is under the old numbers.
-	if limited, _ := l.hit(1, 2, 60, a); limited {
+	if limited, _ := l.hit("", 1, 2, 60, a); limited {
 		t.Fatal("a changed limit kept the old count")
 	}
 	// IPv4-mapped IPv6 is the same client as its IPv4 address.
-	if limited, _ := l.hit(1, 1, 60, ip("::ffff:203.0.113.1")); !limited {
+	if limited, _ := l.hit("", 1, 1, 60, ip("::ffff:203.0.113.1")); !limited {
 		t.Fatal("mapped address counted separately")
 	}
 	// IPv6 clients are a /56: a rotated low half and another /64 of the same /56 are the same
 	// client (a /56 holder cannot multiply the limit by hopping /64s), another /56 is not.
-	l.hit(3, 1, 60, ip("2001:db8:1:200::1"))
-	if limited, _ := l.hit(3, 1, 60, ip("2001:db8:1:200:ffff::9")); !limited {
+	l.hit("", 3, 1, 60, ip("2001:db8:1:200::1"))
+	if limited, _ := l.hit("", 3, 1, 60, ip("2001:db8:1:200:ffff::9")); !limited {
 		t.Fatal("same /64 counted separately")
 	}
-	if limited, _ := l.hit(3, 1, 60, ip("2001:db8:1:2ff::1")); !limited {
+	if limited, _ := l.hit("", 3, 1, 60, ip("2001:db8:1:2ff::1")); !limited {
 		t.Fatal("another /64 of the same /56 counted separately")
 	}
-	if limited, _ := l.hit(3, 1, 60, ip("2001:db8:1:300::1")); limited {
+	if limited, _ := l.hit("", 3, 1, 60, ip("2001:db8:1:300::1")); limited {
 		t.Fatal("another /56 shares the count")
 	}
 	// No address, no limit: everyone would share one count.
 	for range 5 {
-		if limited, _ := l.hit(4, 1, 60, netip.Addr{}); limited {
+		if limited, _ := l.hit("", 4, 1, 60, netip.Addr{}); limited {
 			t.Fatal("unknown client limited")
 		}
 	}
@@ -153,7 +153,7 @@ func TestWAFRateLimiterEvictionBound(t *testing.T) {
 	fill := func(base, n int) {
 		for i := range n {
 			n := base + i
-			l.hit(1, 100, 60, netip.AddrFrom4([4]byte{10, byte(n >> 16), byte(n >> 8), byte(n)}))
+			l.hit("", 1, 100, 60, netip.AddrFrom4([4]byte{10, byte(n >> 16), byte(n >> 8), byte(n)}))
 		}
 	}
 	fill(0, capacity*2)
@@ -164,7 +164,7 @@ func TestWAFRateLimiterEvictionBound(t *testing.T) {
 		t.Fatal("no overflow counted past the bound")
 	}
 	// A client the table is full for is let through, not refused.
-	if limited, _ := l.hit(1, 1, 60, ip("192.0.2.1")); limited {
+	if limited, _ := l.hit("", 1, 1, 60, ip("192.0.2.1")); limited {
 		t.Fatal("a key with no room was limited")
 	}
 	// Expired records make room: after two quiet windows a shard purges them on demand.
@@ -191,10 +191,10 @@ func TestWAFRateLimiterConcurrent(t *testing.T) {
 			defer wg.Done()
 			for i := range perWorker {
 				// One shared client (the limit must hold exactly) and own clients (no cross talk).
-				if limited, _ := l.hit(1, limit, 60, ip("203.0.113.9")); !limited {
+				if limited, _ := l.hit("", 1, limit, 60, ip("203.0.113.9")); !limited {
 					admitted.Add(1)
 				}
-				if limited, _ := l.hit(2, 1000, 60, netip.AddrFrom4([4]byte{10, 0, byte(w), byte(i)})); limited {
+				if limited, _ := l.hit("", 2, 1000, 60, netip.AddrFrom4([4]byte{10, 0, byte(w), byte(i)})); limited {
 					t.Error("own client limited")
 				}
 			}

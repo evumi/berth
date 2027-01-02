@@ -7152,6 +7152,26 @@ of the same rule codes, client, host and action into one event with a `count`
 (`wafplugin.Manager.Event`), so a scanner cannot fill the queue or the organization's retained
 events. The web UI is a later work package (`docs/proposals/waf-rule-presets.md`).
 
+Rate counts belong to one environment (or to the host, where it has none): rule codes are numbered
+per project, so the code alone is no key. The hosts of an environment share a rule's count, and a
+route update keeps it.
+
+**Attack detection** ([WAF.md](WAF.md) "Attack detection") scores clients over time at the edge
+(`internal/agent/edge/detect.go`, `detect_bans.go`) and observes, limits or bans them for a while;
+observing is the default. Decisions never wait for the panel. Nodes report detections as
+`AgentMessage.waf_detections_json`; `internal/panel/waf/detections.go` validates them against
+the organization's data, stores them (`waf_detections`, migration 0133) and keeps every ingress node's
+bans equal to the stored ones with `SetWAFBans`: differences numbered per connection, the full set
+when a node is out of step, remaining seconds instead of an end time. `Hello.attack_detection` gates
+it per agent.
+
+Applications add one signal of their own: signed events to `/_berth/security-events`, taken by the
+edge before the preview gate and the WAF (`internal/agent/edge/appevents.go`). The keys
+(`waf_event_keys`, migration 0134, sealed with the org DEK) reach containers through
+`internal/panel/envsecrets` and nodes in `EdgeHost.waf_detection_json`. Accepted events travel in the
+detection report and back down to the other ingress nodes as `PanelMessage.waf_app_events_json`;
+every node counts an event ID once.
+
 
 ## Optional JavaScript extensions
 

@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
 )
 
 // The edge rate limiter for custom WAF rules that carry core.WAFRate. It is per node: each
@@ -30,10 +32,14 @@ const (
 	wafRateMaxKeys = 100_000
 )
 
-// wafRateKey is what is counted: one rule, one limit and one client. The limit and the window
-// are part of the key so that editing the rule starts a fresh count instead of reading the old
-// one under the new numbers.
+// wafRateKey is what is counted: one rule of one environment, one limit and one client. The scope
+// is there because rule codes are assigned per project, all from the same first number: without
+// it two projects' first rules would share one count, and so would production and a preview. A
+// code is never given to another rule of its project, so scope and code name one rule for good.
+// The limit and the window are part of the key so that editing the rule starts a fresh count
+// instead of reading the old one under the new numbers.
 type wafRateKey struct {
+	scope                  string // rateScope of the host; the limiters that are not WAF rules pass ""
 	code, requests, window int
 	client                 netip.Addr // IPv4 as is, IPv6 masked to its /56
 }
@@ -64,6 +70,17 @@ func newWAFRateLimiter(now func() time.Time) *wafRateLimiter {
 		l.shards[i].records = map[wafRateKey]*wafRateRecord{}
 	}
 	return l
+}
+
+// rateScope is whose counts a host's requests belong to: its environment. All the hosts and
+// services of one environment share a rule's count (a client does not get a second budget by
+// using the other hostname); production and every preview count apart. An environment belongs to
+// one project, so this separates projects too. A host without an environment counts alone.
+func rateScope(h *agentpb.EdgeHost, host string) string {
+	if h.GetEnvId() == "" {
+		return h.GetOrgId() + "\x00host\x00" + host
+	}
+	return h.GetOrgId() + "\x00" + h.GetEnvId()
 }
 
 // wafRateIPv6Bits is the IPv6 prefix a client is counted under. Providers hand a subscriber a
@@ -104,11 +121,11 @@ func (l *wafRateLimiter) Keys() int {
 // hit counts one request of client against a rule's limit and reports whether it is over it,
 // with the seconds after which a retry can succeed. An invalid client is never limited: with no
 // address to tell clients apart, one shared count would let a single caller lock out the rest.
-func (l *wafRateLimiter) hit(code, requests, windowSeconds int, ip netip.Addr) (limited bool, retryAfter int) {
+func (l *wafRateLimiter) hit(scope string, code, requests, windowSeconds int, ip netip.Addr) (limited bool, retryAfter int) {
 	if !ip.IsValid() || requests < 1 || windowSeconds < 1 {
 		return false, 0
 	}
-	key := wafRateKey{code: code, requests: requests, window: windowSeconds, client: wafRateClient(ip)}
+	key := wafRateKey{scope: scope, code: code, requests: requests, window: windowSeconds, client: wafRateClient(ip)}
 	sh := &l.shards[maphash.Comparable(l.seed, key)%wafRateShards]
 	now := l.now()
 	window := int64(windowSeconds) * int64(time.Second)

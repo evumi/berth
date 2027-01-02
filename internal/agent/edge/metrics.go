@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // LatencyBucketBoundsMS are the 24 log-spaced upper bounds (in milliseconds) of the edge's
@@ -573,6 +574,7 @@ func (s *Server) writeMetrics(w io.Writer) {
 	fmt.Fprintln(w, "# HELP edge_analytics_events_refused_total Analytics beacons refused because forwarding was at its limit.")
 	fmt.Fprintln(w, "# TYPE edge_analytics_events_refused_total counter")
 	fmt.Fprintf(w, "edge_analytics_events_refused_total{limit=\"host\"} %d\nedge_analytics_events_refused_total{limit=\"edge\"} %d\n", refused.Host, refused.Edge)
+	s.detect.writeMetrics(w)
 	wq := s.WAFQueue()
 	fmt.Fprintln(w, "# HELP edge_waf_in_flight Requests currently executing inside the WAF engine.")
 	fmt.Fprintln(w, "# TYPE edge_waf_in_flight gauge")
@@ -625,4 +627,34 @@ func (s *Server) writeMetrics(w io.Writer) {
 	fmt.Fprintln(w, "# HELP edge_pow_auto_triggered_total Times Attack Mode PoW auto-engaged due to host RPS spike.")
 	fmt.Fprintln(w, "# TYPE edge_pow_auto_triggered_total counter")
 	fmt.Fprintf(w, "edge_pow_auto_triggered_total %d\n", ps.AutoTriggered)
+}
+
+// writeMetrics exports attack detection. By signal and level only: a client, a host or a project
+// in a label would let an attacker choose how many series there are.
+func (d *detector) writeMetrics(w io.Writer) {
+	metric := func(name, kind, help string) {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
+	}
+	metric("edge_detection_signals_total", "counter", "Requests that gave an attack detection signal.")
+	for i, spec := range detSpecs[:detRoutes] {
+		fmt.Fprintf(w, "edge_detection_signals_total{signal=%q} %d\n", spec.Kind, d.signals[i].Load())
+	}
+	metric("edge_detection_levels_total", "counter", "Clients that reached a detection level; mode observe refuses nothing.")
+	for i, mode := range [...]string{core.WAFDetectEnforce, core.WAFDetectObserve} {
+		for _, level := range [...]string{core.WAFLevelObserve, core.WAFLevelLimit, core.WAFLevelBan} {
+			fmt.Fprintf(w, "edge_detection_levels_total{mode=%q,level=%q} %d\n", mode, level, d.levels[i][core.WAFLevelRank(level)].Load())
+		}
+	}
+	metric("edge_detection_refused_total", "counter", "Requests refused by attack detection.")
+	fmt.Fprintf(w, "edge_detection_refused_total{action=\"limit\"} %d\nedge_detection_refused_total{action=\"ban\"} %d\n", d.limited.Load(), d.refused.Load())
+	metric("edge_detection_clients", "gauge", "Clients attack detection keeps a record of.")
+	fmt.Fprintf(w, "edge_detection_clients %d\n", d.tracked())
+	metric("edge_detection_bans", "gauge", "Temporary bans this node holds.")
+	fmt.Fprintf(w, "edge_detection_bans %d\n", d.bans.n.Load())
+	metric("edge_detection_dropped_total", "counter", "What did not fit: client records, bans and reports.")
+	fmt.Fprintf(w, "edge_detection_dropped_total{what=\"client\"} %d\nedge_detection_dropped_total{what=\"ban\"} %d\nedge_detection_dropped_total{what=\"report\"} %d\nedge_detection_dropped_total{what=\"event\"} %d\n", d.overflow.Load(), d.bans.full.Load(), d.reports.dropped.Load(), d.events.dropped.Load())
+	metric("edge_detection_app_events_total", "counter", "Security events applications reported, by what became of them; refused counts requests.")
+	for i, result := range appEventResults {
+		fmt.Fprintf(w, "edge_detection_app_events_total{result=%q} %d\n", result, d.events.results[i].Load())
+	}
 }

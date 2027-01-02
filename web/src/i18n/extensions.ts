@@ -1,3 +1,4 @@
+import { wafDetectionEn, wafDetectionEs, wafDetectionJa, wafDetectionZh } from './waf-detection'
 import { wafRulesEn, wafRulesEs, wafRulesJa, wafRulesZh } from './waf-rules'
 
 // Copy for the optional firewall and JavaScript extensions. Field names and example code stay
@@ -374,6 +375,7 @@ export const extensionsZh = {
       older: '更早',
     },
     rules: wafRulesZh,
+    detection: wafDetectionZh,
   },
 }
 
@@ -749,6 +751,7 @@ export const extensionsEn: typeof extensionsZh = {
       older: 'Older',
     },
     rules: wafRulesEn,
+    detection: wafDetectionEn,
   },
 }
 
@@ -1124,6 +1127,7 @@ export const extensionsJa: typeof extensionsZh = {
       older: 'さらに前',
     },
     rules: wafRulesJa,
+    detection: wafDetectionJa,
   },
 }
 
@@ -1499,5 +1503,6 @@ export const extensionsEs: typeof extensionsZh = {
       older: 'Anteriores',
     },
     rules: wafRulesEs,
+    detection: wafDetectionEs,
   },
 }

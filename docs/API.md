@@ -3354,7 +3354,7 @@ of a subject that already settled are dropped. Edits do not notify, so live and 
 update the card, while failed and reminders (when subscribed) also send a one-line reply to it. The card's message id is kept per channel and subject for 30 days (ids only); a card that
 can no longer be edited (deleted, too old) is replaced by a new one, which later states edit.
 
-Events (`events` empty = all 41): `deployment.failed`, `deployment.live`, `deployment.release_control`
+Events (`events` empty = all 42): `deployment.failed`, `deployment.live`, `deployment.release_control`
 (a production release met its release policy, see "Release controls"; the phase is one of
 awaiting approval, approved, rejected, timed out, overridden by an owner, or a push not deployed
 because of a freeze; webhook bodies carry it as `phase`: `awaiting`, `approved`, `rejected`,
@@ -3366,7 +3366,7 @@ connections"), `node.offline` (to the platform admins' org and
 every org with instances on the node), `backup.failed`, `database.pitr_lag`, and the alert rule events below
 (`container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`,
 `service.cpu_high`, `service.memory_high`, `service.autoscale_blocked`, `service.autoscale_at_max`,
-`node.disk_high`, `node.unreachable`, `node.flapping`, `service.edge_no_backend`, `uptime.down`, `service.otel_error_rate`, `service.otel_p95_latency`,
+`node.disk_high`, `node.unreachable`, `node.flapping`, `service.edge_no_backend`, `service.waf_ban`, `uptime.down`, `service.otel_error_rate`, `service.otel_p95_latency`,
 `service.otel_dropped`, `service.error_new`, `service.error_spike`,
 `storage.member_offline`, `storage.no_quorum`, `storage.no_leader`,
 `storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification`,
@@ -3404,6 +3404,7 @@ Viewers read; owners change rules; members and owners manage monitors.
 | `edge_no_backend` | `service.edge_no_backend` | – (an ingress node has no usable backend for the service while the panel sees healthy instances; `value` is the seconds it lasted) | 15–3600 (30), multiples of 15 | on |
 | `uptime` | `uptime.down` | – (the monitor's `failures_before_alert` consecutive failures) | – | on |
 | `http_5xx` | `service.http_errors` | percent of 5xx responses at the ingress, 0.1–100 (5); needs `min_requests` (1–1000000, 100) in the window | 60–3600 (300) | off |
+| `waf_ban` | `service.waf_ban` | addresses under an automatic ban for the service in one environment, 1–1000 (1); the notice carries the number, never an address; bans expire by themselves | – | on |
 | `cpu` / `memory` | `service.cpu_high` / `service.memory_high` | percent of the instance's limit, 1–100 (90), every minute of the window | 120–7200 (600) | off |
 | `autoscale_blocked` | `service.autoscale_blocked` | – (autoscaling blocked by org quota or cluster capacity) | 60–3600 (300) | on |
 | `autoscale_at_max` | `service.autoscale_at_max` | – (autoscaled service pinned at `max` replicas) | 60–7200 (900) | on |
@@ -5018,7 +5019,8 @@ saved before it existed) widens two CRS allow-lists for REST APIs in block mode:
 `application/octet-stream`, `text/plain`, `application/x-ndjson`, `application/vnd.api+json`,
 `application/merge-patch+json`, `application/json-patch+json` and `application/graphql` (rule
 920420). `TRACE`, `CONNECT` and every other rule stay enforced; the lists are fixed, never
-caller text. Stats are retained matching-event totals, not throughput.
+caller text. Stats are retained matching-event totals, not throughput; `blocked_requests` and
+`logged_requests` add up the `count` of merged events.
 Platform `client_ip.mode` uses `cloudflare` for automatic direct/Cloudflare detection, or
 `custom` with an explicit header and trusted CIDRs. Legacy `direct` input and stored values
 normalize to `cloudflare`; the default is automatic. Custom mode remains independent.
@@ -5075,6 +5077,45 @@ over the limit: `block` answers `429` (`WAF_RATE_LIMITED`) with `Retry-After`, `
 the event stands for, present only when more than one (the node merges the same rules, client,
 host and action within 10 seconds); `at`, `request_id` and `method` are the first request's.
 
+### Attack detection
+
+Contract and levels: [WAF.md](WAF.md) "Attack detection".
+
+`settings.production.detection` and `settings.previews.detection` are always filled in answers:
+`{mode: "off|observe|enforce", ban_scope: "environment|project|organization", observe_score,
+limit_score, ban_score, limit_rpm, ban_minutes, repeat_ban_minutes, max_ban_minutes, min_signals,
+min_error_percent, weights: {signal: 0–50}, allow_ips, exempt_paths, app_events_off}`. `PUT .../waf` merges them like
+every setting (`{"production":{"detection":{"mode":"enforce"}}}`); a field that is absent or 0 (a
+weight aside) takes its stored value or default. `422` names the field as `detection.<field>`. Only an
+owner may change `ban_scope` to `organization` (`403`). Detection can be changed while the platform
+WAF is off. `detection_warning` is present when a connected ingress node's agent is too old.
+
+| Method | Path | Result |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/waf/detections` | `{items: [detection], next_before?, nodes: [{node, state}]}`, newest first. Filters `env`, `level` (`observe\|limit\|ban`), `active=1` (bans in force), `before`, `limit` 1–200 (50). `projects:read` |
+| POST | `/orgs/{org}/projects/{project}/waf/detections/{detection}/release` | `200` detection, with `pending_nodes` when ingress nodes have not confirmed. `409` not in force, `403` a ban of the whole organization and not an owner. `projects:write` plus member/owner |
+| GET | `/orgs/{org}/projects/{project}/waf/event-keys` | `{items: [{id, environment_id, created_by?, created_at}]}`, newest first, never the value. `projects:read` |
+| POST | `/orgs/{org}/projects/{project}/waf/event-keys` | `{environment_id}` → `201` key with `key`, the value, this once. `409` when the environment has two. `projects:write` plus member/owner |
+| DELETE | `/orgs/{org}/projects/{project}/waf/event-keys/{key}` | `204`; events signed with it are refused from the next route update. `projects:write` plus member/owner |
+
+Applications send events to `POST /_berth/security-events` on their own hostname, not to the panel
+([WAF.md](WAF.md) "Events from the application").
+
+Detection: `{id, org_id, project_id, environment_id, service_id, host, nodes, client, level, shadow,
+scope, scope_id, score, window_minutes, requests, signals: [{kind, count, points, types?}], strike?, blocked,
+started_at, updated_at, expires_at?, released_at?, released_by?}`. `types` are the event types behind an `app`
+signal. `client` is an IPv4 address or an IPv6 /64; `shadow` means the environment only observed; `blocked` counts the requests the ban
+refused. A ban of the whole organization is listed in every project; where it started in another one
+the item has `foreign: true` and no project, environment, service, host, nodes or signals. Node
+`state`: `ok`, `syncing` (has not confirmed the current bans), `offline`, `unsupported`.
+
+Audit: `project.waf.detection_release` (`detection`, `client`, `scope`, `strike`, `pending_nodes`);
+`project.waf.event_key_create` and `project.waf.event_key_delete` (`key`, `environment`);
+`project.waf.update` gains each environment's `detection` mode and `detection` in `changed`.
+
+Agent stream: `Hello.attack_detection`, `EdgeHost.waf_detection_json`, `AgentMessage.waf_detections_json`
+(up), `PanelMessage.waf_bans` (down, `SetWAFBans`) and `PanelMessage.waf_app_events_json` (down: events
+other nodes accepted).
 
 ## Optional JavaScript extensions
 

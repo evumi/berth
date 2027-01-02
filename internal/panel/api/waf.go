@@ -107,6 +107,11 @@ func (s *server) powWarning(ctx context.Context, v core.WAFSettings) string {
 // projectWAFView is the project's WAF response: settings, the platform's limits, the effective
 // profile per environment kind, and what the rules page needs to explain itself.
 func (s *server) projectWAFView(ctx context.Context, v core.WAFSettings, p core.WAFPlatform) map[string]any {
+	// The form edits the policy in force, also where nobody has set one yet.
+	for _, e := range []*core.WAFEnvironment{&v.Production, &v.Previews} {
+		d := e.Detection.Normalized()
+		e.Detection = &d
+	}
 	out := map[string]any{"settings": v, "platform_enabled": p.Enabled, "max_paranoia": p.MaxParanoia, "allow_block_mode": p.AllowBlockMode,
 		"effective":             map[string]any{"production": core.EffectiveWAF(p, v, core.EnvProduction, nil), "previews": core.EffectiveWAF(p, v, core.EnvPreview, nil)},
 		"effective_attack_mode": map[string]any{"production": core.EffectiveAttackMode(v, core.EnvProduction), "previews": core.EffectiveAttackMode(v, core.EnvPreview)},
@@ -118,6 +123,9 @@ func (s *server) projectWAFView(ctx context.Context, v core.WAFSettings, p core.
 	}
 	if w := s.powWarning(ctx, v); w != "" {
 		out["pow_warning"] = w
+	}
+	if w := s.detectionWarning(ctx, v); w != "" {
+		out["detection_warning"] = w
 	}
 	return out
 }
@@ -146,6 +154,7 @@ func wafEnvSummary(e core.WAFEnvironment) map[string]any {
 		"mode":        e.Mode,
 		"paranoia":    e.Paranoia,
 		"attack_mode": e.AttackMode != nil && e.AttackMode.Enabled,
+		"detection":   e.Detection.Normalized().Mode,
 	}
 }
 func wafChanged(old, v core.WAFSettings) []string {
@@ -160,6 +169,7 @@ func wafChanged(old, v core.WAFSettings) []string {
 		a, b any
 	}{{"production", old.Production, v.Production}, {"previews", old.Previews, v.Previews},
 		{"attack_mode", [2]*core.WAFAttackMode{old.Production.AttackMode, old.Previews.AttackMode}, [2]*core.WAFAttackMode{v.Production.AttackMode, v.Previews.AttackMode}},
+		{"detection", [2]core.WAFDetectionPolicy{old.Production.Detection.Normalized(), old.Previews.Detection.Normalized()}, [2]core.WAFDetectionPolicy{v.Production.Detection.Normalized(), v.Previews.Detection.Normalized()}},
 		{"anomaly_threshold", old.AnomalyThreshold, v.AnomalyThreshold},
 		{"body_limit_kb", old.BodyLimitKB, v.BodyLimitKB}, {"allow_repo_config", old.AllowRepoConfig, v.AllowRepoConfig},
 		{"exclusions", old.Exclusions, v.Exclusions}, {"rules", old.Rules, v.Rules}, {"api_compat", old.APICompat, v.APICompat}} {
@@ -234,6 +244,9 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		} else {
 			next.Rules, next.NextRuleCode = cur.Rules, cur.NextRuleCode
 		}
+		if err := applyDetection(*cur, &next, membership(r).Role); err != nil {
+			return err
+		}
 		if err := next.Validate(); err != nil {
 			return invalid("settings", err.Error())
 		}
@@ -255,7 +268,7 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		if err := next.CheckProfileSize(); err != nil {
 			return invalid("settings", err.Error())
 		}
-		if !p.Enabled && (next.Production.Enabled || next.Previews.Enabled) {
+		if !p.Enabled && (next.Production.Enabled || next.Previews.Enabled) && !onlyDetectionChanged(*cur, next) {
 			return conflict("the platform WAF is disabled")
 		}
 		if next.APICompat && !cur.APICompat && !core.WAFAPICompatSupported {
@@ -288,6 +301,9 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, os, "project.waf.update", "project:"+id, map[string]any{"production": wafEnvSummary(v.Production), "previews": wafEnvSummary(v.Previews),
 		"api_compat": v.APICompat, "rules": len(v.Rules), "changed": wafChanged(before, *v)})
+	if det, err := s.detector(); err == nil {
+		det.KickDetections()
+	}
 	view := s.projectWAFView(r.Context(), *v, p)
 	if s.d.Routes != nil {
 		if e = s.d.Routes.RefreshRoutes(r.Context()); e != nil {

@@ -6,6 +6,7 @@ package alerts
 import (
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -23,9 +24,11 @@ const (
 	KindNodeDisk         = "node_disk"
 	// Connectivity kinds (connectivity.go). node_offline and node_flapping watch the nodes'
 	// control connections; edge_no_backend watches what the ingress nodes can reach.
-	KindNodeOffline    = "node_offline"
-	KindNodeFlapping   = "node_flapping"
-	KindEdgeNoBackend  = "edge_no_backend"
+	KindNodeOffline   = "node_offline"
+	KindNodeFlapping  = "node_flapping"
+	KindEdgeNoBackend = "edge_no_backend"
+	// waf_ban watches the edge's automatic bans (waf.go).
+	KindWAFBan         = "waf_ban"
 	KindUptime         = "uptime"
 	KindOTelErrorRate  = "otel_error_rate"
 	KindOTelP95Latency = "otel_p95_latency"
@@ -80,7 +83,9 @@ var specs = map[string]spec{
 	// Threshold: unclean disconnects within the window.
 	KindNodeFlapping: {event: notify.NodeFlapping, tMin: 2, tMax: 100, tDefault: 3, integer: true, wMin: 600, wMax: 7 * 86400, wDefault: 86400, enabled: true, platform: true},
 	// The window is how long an ingress node must have had no usable backend for the service.
-	KindEdgeNoBackend:  {event: notify.EdgeNoBackend, wMin: 15, wMax: 3600, wDefault: 30, wStep: 15, enabled: true, serviceScoped: true},
+	KindEdgeNoBackend: {event: notify.EdgeNoBackend, wMin: 15, wMax: 3600, wDefault: 30, wStep: 15, enabled: true, serviceScoped: true},
+	// Threshold: addresses banned at once. Bans exist only where enforcement was turned on.
+	KindWAFBan:         {event: notify.WAFBan, tMin: 1, tMax: core.WAFMaxOrgBans, tDefault: 1, integer: true, enabled: true, serviceScoped: true},
 	KindUptime:         {event: notify.UptimeDown, enabled: true, serviceScoped: true},
 	KindOTelErrorRate:  {event: notify.OTelErrorRate, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
 	KindOTelP95Latency: {event: notify.OTelP95Latency, tMin: 50, tMax: 60000, tDefault: 1000, unit: "ms", wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
@@ -106,7 +111,7 @@ var specs = map[string]spec{
 }
 
 // Kinds lists the rule kinds in display order.
-var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindEdgeNoBackend, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike, KindNodeDisk, KindNodeOffline, KindNodeFlapping,
+var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindEdgeNoBackend, KindUptime, KindHTTP5xx, KindWAFBan, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike, KindNodeDisk, KindNodeOffline, KindNodeFlapping,
 	KindMeshControlDown, KindMeshVersionConflict, KindMeshCertExpiring, KindMeshAPIKeyExpiring, KindMeshUpgradeFailed,
 	KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification}
 
