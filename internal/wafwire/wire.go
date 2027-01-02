@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -22,7 +24,23 @@ const MaxMessage = 4 << 20
 // Concurrency is how many concurrent Coraza inspections the engine runs for a given CPU
 // budget (cpu_limit / GOMAXPROCS). Both berth-waf and the agent's admission size themselves
 // from this helper so they agree without an extra round trip.
-func Concurrency(cpu int) int { return min(max(cpu*4, 4), 64) }
+//
+// Inspecting is pure CPU work: more of them at once finish no sooner, they only share the CPU and
+// reach their deadlines together (four 3 KiB bodies on one CPU: none finished in time with four
+// slots, two thirds with one). One more than there are CPUs keeps a small request from waiting
+// for a large one; the edge leaves that one to small bodies.
+func Concurrency(cpu int) int { return min(max(cpu, 1)+1, 64) }
+
+// BudgetHeader tells the engine how many milliseconds the caller will wait, so that a request
+// waits for a slot and then answers "engine_wait" instead of being given up in silence. A header
+// and not a field: an engine of an older release refuses fields it does not know.
+const BudgetHeader = "X-Berth-Budget-Ms"
+
+// Timing is how long a request waited for a slot of the engine and how long its rules ran.
+type Timing struct {
+	WaitUS int64 `json:"wait_us"`
+	RunUS  int64 `json:"run_us"`
+}
 
 // ResponseTransactions is how many inspected requests the engine keeps while their responses
 // are awaited (response_headers), for a plugin memory budget in MiB. The engine sizes itself
@@ -74,7 +92,30 @@ type Release struct {
 type Verdict struct {
 	Action  string          `json:"action"`
 	Matches []core.WAFMatch `json:"matches"`
+	Timing  *Timing         `json:"timing,omitempty"`
 }
+
+// Outcome names what a failed call to the engine means (core.WAFOutcome*). The engine says it in
+// the body of its answer; without one, ctx tells a caller that left from a budget that ended.
+func Outcome(ctx context.Context, err error) string {
+	if err == nil {
+		return core.WAFOutcomeOK
+	}
+	if o, ok := errors.AsType[interface {
+		error
+		WAFOutcome() string
+	}](err); ok {
+		return o.WAFOutcome()
+	}
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return core.WAFOutcomeCanceled
+	case ctx.Err() != nil:
+		return core.WAFOutcomeEngineRun
+	}
+	return core.WAFOutcomeRPC
+}
+
 // StatusError is returned by Client.Call when the plugin responded with a non-200 status: the
 // process is reachable and answered, it just rejected the request. Callers use this to tell
 // "the process is fine, the request/data was bad" apart from a transport-level failure (process
@@ -84,7 +125,18 @@ type StatusError struct {
 	Body string
 }
 
-func (e *StatusError) Error() string { return fmt.Sprintf("WAF plugin responded %d: %s", e.Code, e.Body) }
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("WAF plugin responded %d: %s", e.Code, e.Body)
+}
+
+// WAFOutcome is the reason the engine gave.
+func (e *StatusError) WAFOutcome() string {
+	switch o := strings.TrimSpace(e.Body); o {
+	case core.WAFOutcomeEngineWait, core.WAFOutcomeEngineRun, core.WAFOutcomeProfile, core.WAFOutcomeCanceled:
+		return o
+	}
+	return core.WAFOutcomeError
+}
 
 type Client struct{ HTTP *http.Client }
 
@@ -113,6 +165,11 @@ func (c *Client) Call(ctx context.Context, path string, in, out any) error {
 		return err
 	}
 	r.Header.Set("Content-Type", "application/json")
+	if d, ok := ctx.Deadline(); ok {
+		// A little less than there is, so that the engine's answer arrives before the end.
+		left := time.Until(d)
+		r.Header.Set(BudgetHeader, strconv.FormatFloat(float64(left-min(3*time.Millisecond, left/10))/1e6, 'f', 1, 64))
+	}
 	resp, err := c.HTTP.Do(r)
 	if err != nil {
 		return errors.New("WAF plugin unavailable")

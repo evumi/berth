@@ -161,6 +161,13 @@ func (r *Refresher) wafRate(nodeID string) bool {
 	return ok && c.WAFRateLimit(nodeID)
 }
 
+// wafAPIRoutes reports whether the node's agent understands API routes, exact exclusion paths and
+// gateway keys; unknown counts as "no".
+func (r *Refresher) wafAPIRoutes(nodeID string) bool {
+	c, ok := r.wafCaps.(interface{ WAFAPIRoutes(string) bool })
+	return ok && c.WAFAPIRoutes(nodeID)
+}
+
 // SetOnPush installs a callback run before every route push (placement-aware DNS follows the
 // same instance changes). It must not block.
 func (r *Refresher) SetOnPush(f func()) {
@@ -626,7 +633,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	// whose agent serves the panel relay theirs (Options.PanelRelay). One version covers them
 	// all, so it changes when any does.
 	type variant struct {
-		remote, noEdge, relay, noWAF, noWAFRules, noWAFRate, noMoe, noEdgeStorage, noStaticEdge bool
+		remote, noEdge, relay, noWAF, noWAFRules, noWAFRate, noWAFAPIRoutes, noMoe, noEdgeStorage, noStaticEdge bool
 		noStaticWaiting                                                                         bool
 		tag                                                                                     string
 	}
@@ -646,7 +653,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	var remoteBase Options
 	var remoteReady bool
 	for _, n := range every {
-		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), noWAFRules: !r.wafRules(n.ID), noWAFRate: !r.wafRate(n.ID), noEdgeStorage: !r.edgeStorage(n.ID), noStaticEdge: !r.staticEdge(n.ID), noStaticWaiting: !r.staticWaiting(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
+		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), noWAFRules: !r.wafRules(n.ID), noWAFRate: !r.wafRate(n.ID), noWAFAPIRoutes: !r.wafAPIRoutes(n.ID), noEdgeStorage: !r.edgeStorage(n.ID), noStaticEdge: !r.staticEdge(n.ID), noStaticWaiting: !r.staticWaiting(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
 		of[n.ID] = v
 		if _, ok := renders[v]; ok {
 			continue
@@ -663,6 +670,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		o.NoWAF = v.noWAF
 		o.NoWAFRules = v.noWAFRules
 		o.NoWAFRate = v.noWAFRate
+		o.NoWAFAPIRoutes = v.noWAFAPIRoutes
 		o.NoEdgeStorage = v.noEdgeStorage
 		o.NoStaticEdge = v.noStaticEdge
 		o.NoStaticWaiting = v.noStaticWaiting

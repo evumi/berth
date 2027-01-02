@@ -1186,6 +1186,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		AttackDetection:         true,
 		WafIpBlocks:             true,
 		WafScanGroups:           true,
+		WafApiRoutes:            true,
 		FeatureFlags:            true,
 		StaticEdge:              true,
 		StaticWaiting:           true,
@@ -1434,6 +1435,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			// the plugin process, so which profiles are over it is reported from there.
 			if srv := a.edge.server(); srv != nil {
 				status.DroppedProfiles = srv.DroppedWAFProfiles()
+				status.Health = srv.WAFHealth()
 			}
 			hb.WafStatusJson, _ = json.Marshal(status)
 			if events := a.waf.Events(); len(events) > 0 {

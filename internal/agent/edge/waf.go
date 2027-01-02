@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -174,167 +176,58 @@ type WAFQueueStats struct {
 	InFlight, Capacity, Queued int64
 	RejectedFull               uint64
 	RejectedTimeout            uint64
+	RejectedCanceled           uint64 // the client left while its request waited
 	RejectedBuffering          uint64
 }
 
 // WAFQueue returns the current request-phase WAF admission counters (also on /_berth/metrics).
 func (s *Server) WAFQueue() WAFQueueStats {
 	return WAFQueueStats{
-		InFlight:        s.wafInFlight.Load(),
-		Capacity:        s.wafSlotLimit(),
-		Queued:          s.wafQueued.Load(),
-		RejectedFull:    s.wafQueueFull.Load(),
-		RejectedTimeout: s.wafQueueTimeout.Load(),
+		InFlight:         s.wafSlots.inFlight.Load(),
+		Capacity:         s.wafSlotLimit(),
+		Queued:           s.wafSlots.queued.Load() + s.wafLarge.queued.Load(),
+		RejectedFull:     s.wafSlots.full.Load() + s.wafLarge.full.Load(),
+		RejectedTimeout:  s.wafSlots.timeout.Load() + s.wafLarge.timeout.Load(),
+		RejectedCanceled: s.wafSlots.canceled.Load() + s.wafLarge.canceled.Load(),
 
 		RejectedBuffering: s.wafBufferingRefused.Load(),
 	}
 }
 
 func (s *Server) setWAFCapacity(c int64) {
-	if c < 1 {
-		c = 1
-	}
-	s.wafSlotMu.Lock()
-	s.wafCapacity.Store(c)
-	s.wakeWAFWaitersLocked(s.wafSlotLimit())
-	s.wafSlotMu.Unlock()
+	s.wafCapacity.Store(max(c, 1))
+	s.wafSlots.wake()
+	s.wafLarge.wake()
 }
 
-// wakeWAFWaitersLocked wakes queued waiters in FIFO order up to cap via atomic CAS on
-// wafInFlight. Caller holds wafSlotMu.
-func (s *Server) wakeWAFWaitersLocked(cap int64) {
-	for len(s.wafWaiters) > 0 {
-		cur := s.wafInFlight.Load()
-		if cur >= cap {
-			break
-		}
-		if !s.wafInFlight.CompareAndSwap(cur, cur+1) {
-			continue
-		}
-		ch := s.wafWaiters[0]
-		s.wafWaiters[0] = nil
-		s.wafWaiters = s.wafWaiters[1:]
-		s.wafQueued.Add(-1)
-		close(ch)
-	}
-	if len(s.wafWaiters) == 0 {
-		s.wafWaiters = nil
-	}
-}
+// wafLargeBody is the inspected size from which a body counts as large. It takes some fifty
+// milliseconds of CPU.
+const wafLargeBody = 4 << 10
 
-// acquireWAFSlot reserves one of the node's wafCapacity engine slots. The uncontended common
-// path is lock-free via atomic CAS on wafInFlight; saturated bursts queue in FIFO order
-// (bounded by wafQueueMax and ctx's deadline).
-func (s *Server) acquireWAFSlot(ctx context.Context) bool {
-	if ctx.Err() != nil {
-		s.wafQueueTimeout.Add(1)
-		return false
-	}
-	cap := s.wafSlotLimit()
-	for {
-		if s.wafQueued.Load() > 0 {
-			break
-		}
-		cur := s.wafInFlight.Load()
-		if cur >= cap {
-			break
-		}
-		if s.wafInFlight.CompareAndSwap(cur, cur+1) {
-			return true
-		}
-	}
+// wafLargeLimit is how many large bodies are inspected at once: all places but one, so small
+// requests pass next to them instead of waiting behind them.
+func (s *Server) wafLargeLimit() int64 { return max(s.wafSlotLimit()-1, 1) }
 
-	s.wafSlotMu.Lock()
-	cap = s.wafSlotLimit()
-	s.wakeWAFWaitersLocked(cap)
-	if len(s.wafWaiters) == 0 {
-		for {
-			cur := s.wafInFlight.Load()
-			if cur >= cap {
-				break
-			}
-			if s.wafInFlight.CompareAndSwap(cur, cur+1) {
-				s.wafSlotMu.Unlock()
-				return true
-			}
+// acquireWAFSlot reserves one of the engine's slots for a request with body inspected bytes. It
+// returns how to give it back, or why there is none (core.WAFOutcome*).
+func (s *Server) acquireWAFSlot(ctx context.Context, body int) (release func(), refused string) {
+	if body < wafLargeBody {
+		if refused = s.wafSlots.acquire(ctx); refused != "" {
+			return nil, refused
 		}
+		return s.wafSlots.release, ""
 	}
-	if len(s.wafWaiters) >= wafQueueMax {
-		s.wafSlotMu.Unlock()
-		s.wafQueueFull.Add(1)
-		return false
+	if refused = s.wafLarge.acquire(ctx); refused != "" {
+		return nil, refused
 	}
-	ch := make(chan struct{})
-	s.wafWaiters = append(s.wafWaiters, ch)
-	s.wafQueued.Add(1)
-	// Dekker handshake: re-check capacity after publishing wafQueued so a concurrent fast-path
-	// release cannot leave this waiter stranded.
-	s.wakeWAFWaitersLocked(cap)
-	s.wafSlotMu.Unlock()
-
-	select {
-	case <-ch:
-		return true
-	case <-ctx.Done():
-		s.wafSlotMu.Lock()
-		select {
-		case <-ch:
-			// releaseWAFSlot already transferred ownership of an active slot to us; pass it on.
-			s.releaseWAFSlotLocked()
-		default:
-			for i, w := range s.wafWaiters {
-				if w == ch {
-					copy(s.wafWaiters[i:], s.wafWaiters[i+1:])
-					s.wafWaiters[len(s.wafWaiters)-1] = nil
-					s.wafWaiters = s.wafWaiters[:len(s.wafWaiters)-1]
-					s.wafQueued.Add(-1)
-					break
-				}
-			}
-			if len(s.wafWaiters) == 0 {
-				s.wafWaiters = nil
-			}
-		}
-		s.wafSlotMu.Unlock()
-		s.wafQueueTimeout.Add(1)
-		return false
+	if refused = s.wafSlots.acquire(ctx); refused != "" {
+		s.wafLarge.release()
+		return nil, refused
 	}
-}
-
-func (s *Server) releaseWAFSlot() {
-	if s.wafQueued.Load() == 0 {
-		for {
-			cur := s.wafInFlight.Load()
-			if cur <= 0 {
-				return
-			}
-			if s.wafInFlight.CompareAndSwap(cur, cur-1) {
-				// Dekker re-check: if a waiter enqueued just before our CAS, wake it now.
-				if s.wafQueued.Load() > 0 {
-					s.wafSlotMu.Lock()
-					s.wakeWAFWaitersLocked(s.wafSlotLimit())
-					s.wafSlotMu.Unlock()
-				}
-				return
-			}
-		}
-	}
-	s.wafSlotMu.Lock()
-	s.releaseWAFSlotLocked()
-	s.wafSlotMu.Unlock()
-}
-
-func (s *Server) releaseWAFSlotLocked() {
-	for {
-		cur := s.wafInFlight.Load()
-		if cur <= 0 {
-			break
-		}
-		if s.wafInFlight.CompareAndSwap(cur, cur-1) {
-			break
-		}
-	}
-	s.wakeWAFWaitersLocked(s.wafSlotLimit())
+	return func() {
+		s.wafSlots.release()
+		s.wafLarge.release()
+	}, ""
 }
 
 // wafNeedsHeaderStrip reports (with 0 allocations) whether h contains any Berth gate cookie
@@ -427,14 +320,32 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if p == nil || e.cfg.GetWake() {
 		return true
 	}
-	unavailable := func() bool {
+	// Every way out below that did not end in a custom rule's block goes through sample once.
+	clientAddr, trustedCF := resolveAddr(r, &e.wafIP)
+	source, peer := clientSource(r, e, clientAddr, trustedCF)
+	sample := wafSample{outcome: core.WAFOutcomeOK, source: source}
+	if st := reqStateOf(r); st != nil {
+		sample.gateway = st.gatewayResult
+	}
+	record := func() {
+		s.wafHealth.add(healthKey{e.cfg.GetOrgId(), e.cfg.GetEnvId(), e.cfg.GetServiceId()}, sample, s.cfg.Now())
+	}
+	unavailable := func(outcome string) bool {
+		if r.Context().Err() != nil {
+			outcome = core.WAFOutcomeCanceled // whatever failed, it failed because of that
+		}
+		sample.outcome = outcome
+		// A client that left got neither an answer nor an uninspected way in.
+		gone := outcome == core.WAFOutcomeCanceled
+		sample.passed, sample.refused = !gone && !p.FailClosed, !gone && p.FailClosed
+		record()
 		if !p.FailClosed {
 			return true
 		}
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFUnavailable, RequestID: rid})
 		return false
 	}
-	clientAddr, trustedCF := resolveAddr(r, &e.wafIP)
+	origin := wafOrigin{source: source, peer: peer}
 	clientIP := ""
 	if clientAddr.IsValid() {
 		clientIP = clientAddr.String()
@@ -450,7 +361,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 			st.det.rateLimited = res.overRate
 		}
 		if res.blocked {
-			s.wafRuleEvent(r, e, rid, clientIP, "block", ruleCodes, nil)
+			s.wafRuleEvent(r, e, rid, clientIP, "block", ruleCodes, nil, origin)
 			if res.retryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(res.retryAfter))
 				errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFRateLimited, RequestID: rid})
@@ -461,9 +372,10 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		}
 	}
 	if s.cfg.WAF == nil {
-		return unavailable()
+		return unavailable(core.WAFOutcomeNoEngine)
 	}
-	if p.ClientIP.Mode == "cloudflare" && !trustedCF {
+	// A verified gateway's own headers are as good as its signature.
+	if p.ClientIP.Mode == "cloudflare" && !trustedCF && source != core.WAFSourceGateway {
 		r.Header.Del("CF-Connecting-IP")
 		invalidateClientIPCache(r)
 	}
@@ -490,7 +402,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		// slow uploads cannot leave every other request of the node uninspected.
 		org := e.cfg.GetOrgId()
 		if !s.beginWAFBuffering(org) {
-			return unavailable()
+			return unavailable(core.WAFOutcomeBufferFull)
 		}
 		// Buffering the body prefix gets its own generous, bounded deadline so a slow upload
 		// cannot hold the buffer forever, but also cannot eat into the inspection timeout below:
@@ -498,7 +410,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		controller := http.NewResponseController(w)
 		if err := controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			s.endWAFBuffering(org)
-			return unavailable()
+			return unavailable(core.WAFOutcomeError)
 		}
 		saved, err := readBoundedBody(r.Body, int64(p.BodyLimitKB*1024), r.ContentLength)
 		_ = controller.SetReadDeadline(time.Time{})
@@ -506,6 +418,11 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		original := r.Body
 		r.Body = &replayedBody{Reader: io.MultiReader(bytes.NewReader(saved), original), Closer: original}
 		if err != nil {
+			sample.outcome, sample.body, sample.refused = core.WAFOutcomeBodyTimeout, len(saved), true
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				sample.outcome, sample.refused = core.WAFOutcomeCanceled, false // the upload broke off
+			}
+			record()
 			http.Error(w, "request body unavailable", http.StatusRequestTimeout)
 			return false
 		}
@@ -519,13 +436,18 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	budget := wafInspectBudget(p.TimeoutMS, len(req.Body))
 	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
+	sample.body, sample.timed = len(req.Body), true
+	began := time.Now()
 	// Capacity is kept aligned with the plugin's advertised slot count (see Apply). Bursts
 	// above capacity wait briefly in a bounded FIFO queue up to the inspection budget instead
 	// of immediately rejecting or silently bypassing under fail-open.
-	if !s.acquireWAFSlot(ctx) {
-		return unavailable()
+	release, refused := s.acquireWAFSlot(ctx, len(req.Body))
+	sample.wait = time.Since(began)
+	sample.total = sample.wait
+	if refused != "" {
+		return unavailable(refused)
 	}
-	defer s.releaseWAFSlot()
+	defer release()
 	state := wafResponseOf(r)
 	if state != nil {
 		// The engine keeps this request's transaction until its response headers arrive, and
@@ -543,7 +465,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 			}
 			if p.FailClosed {
 				// Refused before the application sees the request, not after it has run.
-				return unavailable()
+				return unavailable(core.WAFOutcomeQueueFull)
 			}
 			// Fail-open: the request is still inspected and its verdict enforced; only its
 			// response goes uninspected (state.ready stays false), and that is counted above.
@@ -554,9 +476,21 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		}
 	}
 	v, err := s.cfg.WAF.Inspect(ctx, req)
-	if err != nil {
-		return unavailable()
+	sample.total = time.Since(began)
+	if v.Timing != nil {
+		sample.wait += time.Duration(v.Timing.WaitUS) * time.Microsecond
+		sample.run, sample.ran = time.Duration(v.Timing.RunUS)*time.Microsecond, true
 	}
+	if err != nil {
+		outcome := wafwire.Outcome(ctx, err)
+		if outcome == core.WAFOutcomeEngineRun {
+			if c, ok := s.cfg.WAF.(wafReloader); ok && c.Reloading(began) {
+				outcome = core.WAFOutcomeReload
+			}
+		}
+		return unavailable(outcome)
+	}
+	record()
 	if state != nil {
 		state.ready = true
 	}
@@ -576,7 +510,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	}
 	if v.Action == "log" || v.Action == "block" {
 		// Paths and parameter names may themselves carry secrets; only fixed rule IDs leave the node.
-		s.wafRuleEvent(r, e, rid, clientIP, v.Action, ruleCodes, v.Matches)
+		s.wafRuleEvent(r, e, rid, clientIP, v.Action, ruleCodes, v.Matches, origin)
 	}
 	if v.Action == "block" && p.Block {
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})
@@ -585,10 +519,14 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	return true
 }
 
+// wafReloader is an optional capability of the WAF: whether the engine compiled rules at some time
+// since began. It does so with the CPU the inspections need.
+type wafReloader interface{ Reloading(began time.Time) bool }
+
 // beginWAFBuffering admits one more request of org to receive its body prefix.
 func (s *Server) beginWAFBuffering(org string) bool {
-	s.wafSlotMu.Lock()
-	defer s.wafSlotMu.Unlock()
+	s.wafBufferMu.Lock()
+	defer s.wafBufferMu.Unlock()
 	if s.wafBuffering.Load() >= wafBufferingMax || s.wafBufferingOrgs[org] >= wafBufferingOrgMax {
 		s.wafBufferingRefused.Add(1)
 		return false
@@ -602,8 +540,8 @@ func (s *Server) beginWAFBuffering(org string) bool {
 }
 
 func (s *Server) endWAFBuffering(org string) {
-	s.wafSlotMu.Lock()
-	defer s.wafSlotMu.Unlock()
+	s.wafBufferMu.Lock()
+	defer s.wafBufferMu.Unlock()
 	if s.wafBufferingOrgs[org]--; s.wafBufferingOrgs[org] <= 0 {
 		delete(s.wafBufferingOrgs, org)
 	}
@@ -634,8 +572,8 @@ func (s *Server) evalWAFRules(r *http.Request, e *hostEntry, clientAddr netip.Ad
 }
 
 // wafRuleEvent reports a request's WAF hits as one event: the custom rules' codes first, then
-// the engine's matches. Only fixed rule codes leave the node.
-func (s *Server) wafRuleEvent(r *http.Request, e *hostEntry, rid, clientIP, action string, codes []int, engine []core.WAFMatch) {
+// the engine's matches. Of the request itself only the fields of wafOrigin.fill leave the node.
+func (s *Server) wafRuleEvent(r *http.Request, e *hostEntry, rid, clientIP, action string, codes []int, engine []core.WAFMatch, origin wafOrigin) {
 	if action == "block" && len(engine) == 0 {
 		// Blocked by a rule alone: the engine never saw the request, so count it here.
 		s.countWAFRuleHit("block")
@@ -651,7 +589,68 @@ func (s *Server) wafRuleEvent(r *http.Request, e *hostEntry, rid, clientIP, acti
 	if len(matches) > 32 {
 		matches = matches[:32]
 	}
-	s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: methodName(r.Method), ClientIP: clientIP, Action: action, Matches: matches})
+	ev := core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: methodName(r.Method), ClientIP: clientIP, Action: action, Matches: matches}
+	origin.fill(&ev, r)
+	s.cfg.WAF.Event(ev)
+}
+
+// wafOrigin is where a request came from.
+type wafOrigin struct {
+	source string
+	peer   netip.Addr
+}
+
+// fill adds what an event says about the request besides the rules: never its path, query, header
+// values or body, which may carry secrets, but the path's shape, the media type and the IDs that
+// find it in the application's log.
+func (o wafOrigin) fill(ev *core.WAFEvent, r *http.Request) {
+	ev.Source = o.source
+	if o.peer.IsValid() {
+		ev.PeerIP = o.peer.String()
+	}
+	ev.Route = routeTemplate(r.URL.Path)
+	ev.ContentType = core.WAFMediaType(r.Header.Get("Content-Type"))
+	ev.ClientRequestID = core.WAFCorrelationID(r.Header.Get("X-Request-Id"))
+	ev.TraceID = core.WAFTraceID(r.Header.Get("Traceparent"))
+}
+
+// routeWord is a path segment that reads like a route's name: letters, with a few digits at the
+// end (v2, oauth2), a dot in front (.env) or an extension.
+var routeWord = regexp.MustCompile(`^\.?[A-Za-z][A-Za-z_-]{0,23}[0-9]{0,2}(\.[A-Za-z][A-Za-z0-9]{0,4})?$`)
+
+// routeTemplate is a path with every segment that is not such a word replaced by ":id", and no
+// more than six of them.
+func routeTemplate(p string) string {
+	var b strings.Builder
+	p = strings.Trim(p, "/")
+	for n := 0; p != ""; n++ {
+		if n == 6 {
+			b.WriteString("/...")
+			break
+		}
+		seg, rest, _ := strings.Cut(p, "/")
+		p = strings.TrimLeft(rest, "/")
+		if len(seg) > 32 || !routeWord.MatchString(seg) || mixedCase(seg) {
+			seg = ":id"
+		}
+		b.WriteString("/" + seg)
+	}
+	if b.Len() == 0 {
+		return "/"
+	}
+	return b.String()
+}
+
+// mixedCase: a name changes from small to capital letters once or twice (getUserName), a token
+// all the time.
+func mixedCase(s string) bool {
+	n := 0
+	for i := 1; i < len(s); i++ {
+		if s[i-1] >= 'a' && s[i-1] <= 'z' && s[i] >= 'A' && s[i] <= 'Z' {
+			n++
+		}
+	}
+	return n > 2
 }
 
 type replayedBody struct {
@@ -761,7 +760,11 @@ func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hos
 	state.taken = true
 	if v.Action == "log" || v.Action == "block" {
 		ip, _ := resolveClientIP(r, &e.wafIP)
-		s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: methodName(r.Method), ClientIP: ip, Action: v.Action, Matches: v.Matches})
+		client, cf := resolveAddr(r, &e.wafIP)
+		source, peer := clientSource(r, e, client, cf)
+		ev := core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: methodName(r.Method), ClientIP: ip, Action: v.Action, Matches: v.Matches}
+		wafOrigin{source: source, peer: peer}.fill(&ev, r)
+		s.cfg.WAF.Event(ev)
 	}
 	if v.Action == "block" && p.Block {
 		return errWAFBlocked

@@ -1332,6 +1332,8 @@ type Hello struct {
 	WafIpBlocks bool `protobuf:"varint,478,opt,name=waf_ip_blocks,json=wafIpBlocks,proto3" json:"waf_ip_blocks,omitempty"`
 	// Takes PanelMessage.waf_sightings_json.
 	WafScanGroups bool `protobuf:"varint,479,opt,name=waf_scan_groups,json=wafScanGroups,proto3" json:"waf_scan_groups,omitempty"`
+	// Understands WAF profiles with api_routes and path_match, and EdgeHost.waf_gateway_json.
+	WafApiRoutes  bool `protobuf:"varint,480,opt,name=waf_api_routes,json=wafApiRoutes,proto3" json:"waf_api_routes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2083,6 +2085,13 @@ func (x *Hello) GetWafIpBlocks() bool {
 func (x *Hello) GetWafScanGroups() bool {
 	if x != nil {
 		return x.WafScanGroups
+	}
+	return false
+}
+
+func (x *Hello) GetWafApiRoutes() bool {
+	if x != nil {
+		return x.WafApiRoutes
 	}
 	return false
 }
@@ -13962,6 +13971,9 @@ type EdgeHost struct {
 	// Attack detection profile (core.WAFDetectionProfile JSON). Unset: detection is off. An older
 	// agent ignores it and detects nothing (Hello.attack_detection).
 	WafDetectionJson []byte `protobuf:"bytes,24,opt,name=waf_detection_json,json=wafDetectionJson,proto3" json:"waf_detection_json,omitempty"`
+	// Keys a trusted gateway in front of the service signs the visitor's address with
+	// (core.WAFGatewayProfile JSON). An older agent ignores it and sees the gateway's address.
+	WafGatewayJson []byte `protobuf:"bytes,25,opt,name=waf_gateway_json,json=wafGatewayJson,proto3" json:"waf_gateway_json,omitempty"`
 	// Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
 	OtelRumJson []byte `protobuf:"bytes,18,opt,name=otel_rum_json,json=otelRumJson,proto3" json:"otel_rum_json,omitempty"`
 	// Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
@@ -14161,6 +14173,13 @@ func (x *EdgeHost) GetFlagsJson() []byte {
 func (x *EdgeHost) GetWafDetectionJson() []byte {
 	if x != nil {
 		return x.WafDetectionJson
+	}
+	return nil
+}
+
+func (x *EdgeHost) GetWafGatewayJson() []byte {
+	if x != nil {
+		return x.WafGatewayJson
 	}
 	return nil
 }
@@ -25759,7 +25778,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutput\x120\n" +
 	"\x13waf_detections_json\x18\n" +
 	" \x01(\fH\x00R\x11wafDetectionsJsonB\x05\n" +
-	"\x03msg\"\xab!\n" +
+	"\x03msg\"\xd2!\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -25876,7 +25895,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fsandbox_startup\x18\xdc\x03 \x01(\bR\x0esandboxStartup\x12*\n" +
 	"\x10attack_detection\x18\xdd\x03 \x01(\bR\x0fattackDetection\x12#\n" +
 	"\rwaf_ip_blocks\x18\xde\x03 \x01(\bR\vwafIpBlocks\x12'\n" +
-	"\x0fwaf_scan_groups\x18\xdf\x03 \x01(\bR\rwafScanGroups\"s\n" +
+	"\x0fwaf_scan_groups\x18\xdf\x03 \x01(\bR\rwafScanGroups\x12%\n" +
+	"\x0ewaf_api_routes\x18\xe0\x03 \x01(\bR\fwafApiRoutes\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -26990,7 +27010,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\tEdgePurge\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x16\n" +
-	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\xb9\b\n" +
+	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\xe3\b\n" +
 	"\bEdgeHost\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x15\n" +
 	"\x06org_id\x18\x02 \x01(\tR\x05orgId\x12\x15\n" +
@@ -27020,7 +27040,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\tauto_wake\x18\x16 \x01(\bR\bautoWake\x12\x1d\n" +
 	"\n" +
 	"flags_json\x18\x17 \x01(\fR\tflagsJson\x12,\n" +
-	"\x12waf_detection_json\x18\x18 \x01(\fR\x10wafDetectionJson\x12\"\n" +
+	"\x12waf_detection_json\x18\x18 \x01(\fR\x10wafDetectionJson\x12(\n" +
+	"\x10waf_gateway_json\x18\x19 \x01(\fR\x0ewafGatewayJson\x12\"\n" +
 	"\rotel_rum_json\x18\x12 \x01(\fR\votelRumJson\x12:\n" +
 	"\tredirects\x18\x13 \x03(\v2\x1c.berth.agent.v1.EdgeRedirectR\tredirects\x126\n" +
 	"\astorage\x18\xdc\x01 \x01(\v2\x1b.berth.agent.v1.EdgeStorageR\astorage\x123\n" +

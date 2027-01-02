@@ -133,6 +133,8 @@ type reqState struct {
 	hasWAFResp bool
 	idRW       identityResponseWriter
 	det        detRequest
+	// gatewayResult is 1 + the gateway* result of a signed request, 0 without a signature.
+	gatewayResult uint8
 
 	e         *hostEntry
 	v         *visitor
@@ -221,7 +223,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// r.WithContext + context.WithValue allocations entirely.
 	var st *reqState
 	if e.storage != nil || e.static == nil || e.waf != nil ||
-		e.cfg.GetProtected() || e.attackMode != nil || e.detect != nil || s.detect.bans.blocks.n.Load() > 0 ||
+		e.cfg.GetProtected() || e.attackMode != nil || e.detect != nil || e.gateway != nil || s.detect.bans.blocks.n.Load() > 0 ||
 		(e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "") ||
 		(e.static != nil && len(e.static.proxies) > 0) {
 		st = acquireReqState()
@@ -229,6 +231,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), reqStateKey{}, st))
 	}
 
+	s.admitGateway(r, e, st)
 	if !s.admitAddress(w, r, e, rid) {
 		return
 	}
@@ -1027,6 +1030,9 @@ func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) 
 func (s *Server) clientIP(r *http.Request, e *hostEntry) (client netip.Addr, cloudflare, ok bool) {
 	policy := e.clientPolicy()
 	cache := clientIPCacheOf(r)
+	if cache != nil && cache.gateway.IsValid() {
+		return cache.gateway, false, true
+	}
 	if cache != nil && cache.edgeDone && cache.edgePolicy == policy {
 		return cache.edgeAddr, cache.edgeCF, cache.edgeOK
 	}

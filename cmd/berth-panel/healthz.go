@@ -165,6 +165,10 @@ func (c relayCaps) WAFRules(nodeID string) bool {
 	return c.reg.Capabilities(nodeID).WAFRules
 }
 
+func (c relayCaps) WAFAPIRoutes(nodeID string) bool {
+	return c.reg.Capabilities(nodeID).WAFAPIRoutes
+}
+
 func (c relayCaps) WAFRateLimit(nodeID string) bool {
 	return c.reg.Capabilities(nodeID).WAFRateLimit
 }

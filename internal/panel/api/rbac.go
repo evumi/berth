@@ -711,6 +711,30 @@ func (o scopedOrg) DeleteWAFEventKey(ctx context.Context, projectID, id string) 
 	return o.OrgStore.DeleteWAFEventKey(ctx, projectID, id)
 }
 
+func (o scopedOrg) WAFGatewayKeys(ctx context.Context, projectID string) ([]store.WAFGatewayKey, error) {
+	if !o.allow(projectID) {
+		return nil, o.projectNotFound(projectID)
+	}
+	return o.OrgStore.WAFGatewayKeys(ctx, projectID)
+}
+
+func (o scopedOrg) CreateWAFGatewayKey(ctx context.Context, k *store.WAFGatewayKey) error {
+	if _, err := o.Environment(ctx, k.EnvironmentID); err != nil {
+		return err
+	}
+	if _, err := o.Service(ctx, k.ServiceID); err != nil {
+		return err
+	}
+	return o.OrgStore.CreateWAFGatewayKey(ctx, k)
+}
+
+func (o scopedOrg) DeleteWAFGatewayKey(ctx context.Context, projectID, id string) (*store.WAFGatewayKey, error) {
+	if !o.allow(projectID) {
+		return nil, o.projectNotFound(projectID)
+	}
+	return o.OrgStore.DeleteWAFGatewayKey(ctx, projectID, id)
+}
+
 func (o scopedOrg) ReleaseWAFDetection(ctx context.Context, id, by string, at time.Time) (*core.WAFDetection, error) {
 	if _, err := o.WAFDetection(ctx, id); err != nil {
 		return nil, err

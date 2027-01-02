@@ -114,6 +114,7 @@ func (f *detFixture) send(c call) *httptest.ResponseRecorder {
 		f.t.Fatal(err)
 	}
 	r.URL = u
+	r.RequestURI = u.RequestURI()
 	r.RemoteAddr = "127.0.0.1:40000"
 	r.Header.Set("Accept", "application/json")
 	for k, v := range c.hdr {

@@ -381,6 +381,8 @@ message Hello {
   bool waf_ip_blocks = 478;
   // Takes PanelMessage.waf_sightings_json.
   bool waf_scan_groups = 479;
+  // Understands WAF profiles with api_routes and path_match, and EdgeHost.waf_gateway_json.
+  bool waf_api_routes = 480;
 }
 
 message RunningJob {
@@ -2013,6 +2015,9 @@ message EdgeHost {
   // Attack detection profile (core.WAFDetectionProfile JSON). Unset: detection is off. An older
   // agent ignores it and detects nothing (Hello.attack_detection).
   bytes waf_detection_json = 24;
+  // Keys a trusted gateway in front of the service signs the visitor's address with
+  // (core.WAFGatewayProfile JSON). An older agent ignores it and sees the gateway's address.
+  bytes waf_gateway_json = 25;
   // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
   bytes otel_rum_json = 18;
   // Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/wafwire"
 )
 
 func hit(at time.Time, client, host, action string, rules ...int) core.WAFEvent {
@@ -78,6 +79,44 @@ func TestEventsMergeKeys(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	})
+}
+
+// Protocol hits stay apart by route, so the routes to allow can be read off them; attacks over
+// many paths are one event that says so.
+func TestEventsMergeRoutes(t *testing.T) {
+	for _, c := range []struct {
+		rule   int
+		events int
+		route  string
+	}{{920420, 2, "/api/event"}, {942100, 1, "*"}} {
+		m := New(context.Background(), Config{DataDir: t.TempDir(), Version: "v1.0.0"})
+		e := hit(time.Now(), "203.0.113.5", "app.example.com", "log", c.rule)
+		e.Route, e.ContentType = "/api/event", "text/plain"
+		m.Event(e)
+		e.Route = "/api/other"
+		m.Event(e)
+		if got := m.Events(); len(got) != c.events || got[0].Route != c.route || got[0].ContentType != "text/plain" {
+			t.Errorf("rule %d: %+v", c.rule, got)
+		}
+		m.Close()
+	}
+}
+
+// A client that left and a budget that ended are neither each other nor the engine's failure.
+func TestFailuresAreCountedForWhatTheyAre(t *testing.T) {
+	m := New(context.Background(), Config{DataDir: t.TempDir(), Version: "v1.0.0"})
+	defer m.Close()
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	late, cancel2 := context.WithTimeout(context.Background(), -time.Second)
+	defer cancel2()
+	m.countFailure(gone, gone.Err())
+	m.countFailure(late, late.Err())
+	m.countFailure(context.Background(), &wafwire.StatusError{Code: 503, Body: core.WAFOutcomeEngineWait})
+	m.countFailure(context.Background(), &wafwire.StatusError{Code: 400, Body: "bad request"})
+	if s := m.Status(); *s.Canceled != 1 || s.Timeouts != 2 || s.Failures != 1 {
+		t.Fatalf("%+v canceled %d", s, *s.Canceled)
+	}
 }
 
 func TestEventsMergeWindow(t *testing.T) {

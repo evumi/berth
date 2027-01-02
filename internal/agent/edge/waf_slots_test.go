@@ -73,8 +73,8 @@ func TestSlowBodiesDoNotHoldInspectionSlots(t *testing.T) {
 	for srv.wafBuffering.Load() < 4 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if srv.wafBuffering.Load() != 4 || srv.wafInFlight.Load() != 0 {
-		t.Fatalf("buffering %d, holding inspection slots %d", srv.wafBuffering.Load(), srv.wafInFlight.Load())
+	if srv.wafBuffering.Load() != 4 || srv.wafSlots.inFlight.Load() != 0 {
+		t.Fatalf("buffering %d, holding inspection slots %d", srv.wafBuffering.Load(), srv.wafSlots.inFlight.Load())
 	}
 	// Another request is inspected as if they were not there.
 	rec := httptest.NewRecorder()
@@ -91,8 +91,8 @@ func TestSlowBodiesDoNotHoldInspectionSlots(t *testing.T) {
 		_ = w.Close()
 	}
 	wg.Wait()
-	if srv.wafBuffering.Load() != 0 || srv.wafInFlight.Load() != 0 {
-		t.Fatalf("counters after the uploads ended: buffering %d, in flight %d", srv.wafBuffering.Load(), srv.wafInFlight.Load())
+	if srv.wafBuffering.Load() != 0 || srv.wafSlots.inFlight.Load() != 0 {
+		t.Fatalf("counters after the uploads ended: buffering %d, in flight %d", srv.wafBuffering.Load(), srv.wafSlots.inFlight.Load())
 	}
 }
 
@@ -233,8 +233,8 @@ func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
 	// Timeout rejection when the active slot stays busy past the request deadline.
 	tctx, tcancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
 	defer tcancel()
-	if srv.acquireWAFSlot(tctx) {
-		srv.releaseWAFSlot()
+	if release, refused := srv.acquireWAFSlot(tctx, 0); refused == "" {
+		release()
 		t.Fatal("expected acquireWAFSlot to time out while capacity 1 is occupied")
 	}
 
@@ -243,8 +243,8 @@ func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
 	var qWG sync.WaitGroup
 	for range wafQueueMax {
 		qWG.Go(func() {
-			if srv.acquireWAFSlot(qctx) {
-				srv.releaseWAFSlot()
+			if release, refused := srv.acquireWAFSlot(qctx, 0); refused == "" {
+				release()
 			}
 		})
 	}
@@ -259,8 +259,8 @@ func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
 		activeWG.Wait()
 		t.Fatalf("queued = %d, want %d", got, wafQueueMax)
 	}
-	if srv.acquireWAFSlot(context.Background()) {
-		srv.releaseWAFSlot()
+	if release, refused := srv.acquireWAFSlot(context.Background(), 0); refused == "" {
+		release()
 		t.Fatal("expected acquireWAFSlot to reject immediately when queue is full")
 	}
 

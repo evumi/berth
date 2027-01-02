@@ -13,7 +13,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"runtime"
 	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +53,15 @@ type Engine struct {
 	// maxPending bounds the transactions kept for response inspection. It follows the
 	// process's memory budget (wafwire.ResponseTransactions), as the agent's admission does.
 	maxPending int
+
+	waiting         atomic.Int64
+	abandoned       atomic.Int64
+	abandonedMu     sync.Mutex
+	abandonedTotal  uint64
+	abandonedTime   time.Duration
+	abandonedMax    time.Duration
+	configuring     atomic.Bool
+	lastConfigureMS atomic.Int64
 }
 
 // memoryBudgetMB is the Go memory limit in MiB (GOMEMLIMIT, which the agent sets from the
@@ -110,16 +122,92 @@ func compileKey(p core.WAFProfile) string {
 		ResponseHeaders, APICompat       bool
 		SSRF                             string
 		Exclusions                       []core.WAFExclusion
-	}{p.Paranoia, p.AnomalyThreshold, p.BodyLimitKB, p.ResponseHeaders, p.APICompat, p.SSRFMode(), p.Exclusions})
+		APIRoutes                        []core.WAFAPIRoute
+	}{p.Paranoia, p.AnomalyThreshold, p.BodyLimitKB, p.ResponseHeaders, p.APICompat, p.SSRFMode(), p.Exclusions, p.APIRoutes})
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
 
-// apiCompatDirective widens the CRS allow-lists in crs-setup (it must run before the rules are
-// included: rule 901 only fills these variables when they are unset). Both values are fixed
-// constants; TRACE and CONNECT stay refused, as do all other content types.
-const apiCompatDirective = `SecAction "id:10300,phase:1,pass,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |application/merge-patch+json| |application/json-patch+json| |application/vnd.api+json| |application/x-ndjson| |application/graphql| |application/octet-stream| |text/plain|'"
-`
+// allowMethods and allowTypes set the two CRS allow-lists that crs-setup leaves to rule 901, which only fills them
+// when they are unset: they must run before the rules are included.
+// The values come from fixed lists and validated media types.
+func allowMethods(ms []string) string {
+	return "setvar:'tx.allowed_methods=" + strings.Join(ms, " ") + "'"
+}
+func allowTypes(ts []string) string {
+	return "setvar:'tx.allowed_request_content_type=|" + strings.Join(ts, "| |") + "|'"
+}
+
+// pathPattern is the operand of an @rx on REQUEST_FILENAME, the decoded path. Coraza compiles
+// patterns with (?sm), where ^ and $ also match at a line break inside the path, so the ends are
+// \A and \z: /x%0A/api/event is not /api/event.
+//
+// Coraza's quoted-string unescaper only turns \" into "; it leaves \\ alone (seclang has no other
+// escape). So only the quote is escaped, never the backslashes of regexp.QuoteMeta.
+func pathPattern(match, path string) string {
+	pattern := `\A` + regexp.QuoteMeta(path)
+	switch match {
+	case core.WAFPathExact:
+		pattern += `\z`
+	case core.WAFPathSegment:
+		if path == "/" {
+			pattern = `\A/`
+		} else {
+			pattern += `(?:/|\z)`
+		}
+	}
+	return strings.ReplaceAll(pattern, `"`, `\"`)
+}
+
+// pathRules is a chain start that matches the path and the actions that go on its last link. A
+// path with dot segments or the like may be another route to the application, so "under this path"
+// does not hold for it.
+func pathRules(id int, match, path string) string {
+	if match == core.WAFPathSegment {
+		return fmt.Sprintf("SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,t:none,pass,nolog,chain\"\nSecRule REQUEST_FILENAME \"!@rx (?:\\.\\.|//|[\\\\;])\" \"t:none", pathPattern(match, path), id)
+	}
+	return fmt.Sprintf("SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,t:none,pass,nolog", pathPattern(match, path), id)
+}
+
+// apiRouteDirectives compile API routes: for a request of the route's path and method, and for its
+// content types, the allow-lists are wider. Two rules a route, ids 10400 and up.
+func apiRouteDirectives(p core.WAFProfile) string {
+	methods, types := core.WAFDefaultMethods, core.WAFDefaultTypes
+	if p.APICompat {
+		methods, types = core.WAFCompatMethods, core.WAFCompatTypes
+	}
+	with := func(base, more []string) []string {
+		out := slices.Clone(base)
+		for _, m := range more {
+			if !slices.Contains(out, m) {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	var b strings.Builder
+	for i, r := range p.APIRoutes {
+		method := fmt.Sprintf(",chain\"\nSecRule REQUEST_METHOD \"@rx \\A(?:%s)\\z\" \"t:none", strings.Join(r.Methods, "|"))
+		head := pathRules(10400+2*i, r.Match, r.Path)
+		b.WriteString(head + method + "," + allowMethods(with(methods, r.Methods)) + "\"\n")
+		if len(r.ContentTypes) == 0 {
+			continue
+		}
+		quoted := make([]string, len(r.ContentTypes))
+		for j, t := range r.ContentTypes {
+			quoted[j] = regexp.QuoteMeta(t)
+		}
+		actions := allowTypes(with(types, r.ContentTypes))
+		if r.Body == core.WAFBodyJSON {
+			actions += ",ctl:requestBodyProcessor=JSON"
+		}
+		head = pathRules(10401+2*i, r.Match, r.Path)
+		// One Content-Type only: with two, which of them the application reads is anyone's guess.
+		fmt.Fprintf(&b, "%s%s,chain\"\nSecRule &REQUEST_HEADERS:Content-Type \"@eq 1\" \"t:none,chain\"\nSecRule REQUEST_HEADERS:Content-Type \"@rx (?i)\\A(?:%s)[ \\t]*(?:;|\\z)\" \"t:none,%s\"\n",
+			head, method, strings.Join(quoted, "|"), actions)
+	}
+	return b.String()
+}
 
 var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 	if err := p.Validate(); err != nil {
@@ -147,8 +235,9 @@ SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:2,t:none,deny,status:400,no
 SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,pass,nolog,ctl:ruleRemoveById=200002"
 `, max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), p.Paranoia, p.Paranoia, p.AnomalyThreshold, argumentsLimit, RuleArgumentsLimit, RuleArgumentsLimit+1)
 	if p.APICompat {
-		directives.WriteString(apiCompatDirective)
+		fmt.Fprintf(&directives, "SecAction \"id:10300,phase:1,pass,nolog,%s,%s\"\n", allowMethods(core.WAFCompatMethods), allowTypes(core.WAFCompatTypes))
 	}
+	directives.WriteString(apiRouteDirectives(p))
 	for i, x := range p.Exclusions {
 		action := fmt.Sprintf("ctl:ruleRemoveById=%d", x.RuleID)
 		if x.Target != "" {
@@ -157,15 +246,8 @@ SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,
 		if x.PathPrefix == "" {
 			fmt.Fprintf(&directives, "SecAction \"id:%d,phase:1,pass,nolog,%s\"\n", 10001+i, action)
 		} else {
-			// Match the decoded URI path boundary, rather than interpolating an operator supplied by a tenant.
-			// Coraza's quoted-string unescaper only turns \" into "; it leaves \\ alone (seclang
-			// has no other escape). So the pattern must only escape the quote delimiter, never
-			// double backslashes, or every metacharacter regexp.QuoteMeta backslash-escapes
-			// (., (, ), etc.) ends up as a literal backslash in the compiled @rx and the
-			// exclusion never matches.
-			pattern := "^" + regexp.QuoteMeta(x.PathPrefix)
-			pattern = strings.ReplaceAll(pattern, `"`, `\"`)
-			fmt.Fprintf(&directives, "SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,pass,nolog,%s\"\n", pattern, 10001+i, action)
+			head := pathRules(10001+i, x.PathMatch, x.PathPrefix)
+			directives.WriteString(head + "," + action + "\"\n")
 		}
 	}
 	directives.WriteString(ssrfDirectives(p.SSRFMode()))
@@ -188,6 +270,12 @@ func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) ([]core.WA
 	}
 	e.configure.Lock()
 	defer e.configure.Unlock()
+	start := time.Now()
+	e.configuring.Store(true)
+	defer func() {
+		e.configuring.Store(false)
+		e.lastConfigureMS.Store(time.Since(start).Milliseconds())
+	}()
 	next := profiles{}
 	old := *e.tab.Load()
 	// Compiled rule sets by compileKey, from the previous table and from this call, so a profile
@@ -238,11 +326,30 @@ func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) ([]core.WA
 	return failed, nil
 }
 
-// acquire reserves an engine slot. When every slot is busy it waits, bounded by ctx's deadline,
-// instead of rejecting instantly: a short burst above the configured concurrency (edge may admit
-// more concurrent inspections than the engine has slots for) should queue briefly rather than
-// fail the request. A context with no deadline has nothing to bound the wait by, so it is
-// treated the same as an instantly full queue. The caller must release the slot via <-e.slots.
+// outcomeError is a failure the caller is told the reason of (core.WAFOutcome*).
+type outcomeError struct{ outcome, text string }
+
+func (e *outcomeError) Error() string      { return e.text }
+func (e *outcomeError) WAFOutcome() string { return e.outcome }
+
+var (
+	errBusy    = &outcomeError{core.WAFOutcomeEngineWait, "WAF busy"}
+	errProfile = &outcomeError{core.WAFOutcomeProfile, "unknown WAF profile"}
+)
+
+// ended is why an inspection whose context is done has no verdict.
+func ended(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return &outcomeError{core.WAFOutcomeCanceled, "WAF caller gone"}
+	}
+	return &outcomeError{core.WAFOutcomeEngineRun, "WAF inspection out of time"}
+}
+
+// acquire reserves an engine slot. When every slot is busy it waits, until ctx's deadline at the
+// latest: the edge admits no more than there are slots, but an inspection given up by its caller
+// keeps its slot until Coraza returns. A context with no deadline has nothing to bound the wait
+// by, so it is treated the same as an instantly full queue. The caller must release the slot via
+// <-e.slots.
 func (e *Engine) acquire(ctx context.Context) error {
 	select {
 	case e.slots <- struct{}{}:
@@ -250,27 +357,74 @@ func (e *Engine) acquire(ctx context.Context) error {
 	default:
 	}
 	if _, ok := ctx.Deadline(); !ok {
-		return errors.New("WAF busy")
+		return errBusy
 	}
+	e.waiting.Add(1)
+	defer e.waiting.Add(-1)
 	select {
 	case e.slots <- struct{}{}:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ended(ctx)
+		}
+		return errBusy
 	}
 }
+
+// watch notes how long a slot is still held after the caller is gone. The returned function ends
+// it, before the slot is released.
+func (e *Engine) watch(ctx context.Context) func() {
+	var mu sync.Mutex
+	var since time.Time
+	done := false
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !done {
+			since = time.Now()
+			e.abandoned.Add(1)
+		}
+	})
+	return func() {
+		stop()
+		mu.Lock()
+		defer mu.Unlock()
+		done = true
+		if since.IsZero() {
+			return
+		}
+		held := time.Since(since)
+		e.abandoned.Add(-1)
+		e.abandonedMu.Lock()
+		e.abandonedTotal++
+		e.abandonedTime += held
+		e.abandonedMax = max(e.abandonedMax, held)
+		e.abandonedMu.Unlock()
+	}
+}
+
 func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdict, error) {
 	// There is no unbounded queue. The slot remains held even after the caller cancels, until Coraza returns.
+	arrived := time.Now()
 	if err := e.acquire(ctx); err != nil {
 		return wafwire.Verdict{}, err
 	}
 	defer func() { <-e.slots }()
+	defer e.watch(ctx)()
+	started := time.Now()
+	out, err := e.inspect(ctx, r)
+	out.Timing = &wafwire.Timing{WaitUS: started.Sub(arrived).Microseconds(), RunUS: time.Since(started).Microseconds()}
+	return out, err
+}
+
+func (e *Engine) inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdict, error) {
 	if ctx.Err() != nil {
-		return wafwire.Verdict{}, ctx.Err()
+		return wafwire.Verdict{}, ended(ctx)
 	}
 	v, ok := (*e.tab.Load())[r.ProfileID]
 	if !ok {
-		return wafwire.Verdict{}, errors.New("unknown WAF profile")
+		return wafwire.Verdict{}, errProfile
 	}
 	if len(r.Body) > v.profile.BodyLimitKB*1024 {
 		return wafwire.Verdict{}, errOverLimit // the edge cuts bodies at the limit: a caller's bug
@@ -310,6 +464,11 @@ func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 		tx.AddRequestHeader(truncatedHeader, "1")
 	}
 	interruption := tx.ProcessRequestHeaders()
+	if ctx.Err() != nil {
+		// Between the phases is the only place to stop: the body costs the most, and nobody waits
+		// for the verdict any more.
+		return wafwire.Verdict{}, ended(ctx)
+	}
 	if interruption == nil {
 		if len(r.Body) > 0 {
 			var err error
@@ -327,8 +486,8 @@ func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 		}
 	}
 	out := verdict(tx, v.profile, interruption)
-	if ctx.Err() != nil {
-		return wafwire.Verdict{}, ctx.Err()
+	if errors.Is(ctx.Err(), context.Canceled) { // a verdict just after the budget may still arrive in time
+		return wafwire.Verdict{}, ended(ctx)
 	}
 	if v.profile.ResponseHeaders && r.Transaction != "" && out.Action != "block" {
 		if len(r.Transaction) != 64 {
@@ -446,13 +605,14 @@ func (e *Engine) InspectResponse(ctx context.Context, r wafwire.Response) (wafwi
 		return wafwire.Verdict{}, err
 	}
 	defer func() { <-e.slots }()
+	defer e.watch(ctx)()
 	v, ok := e.take(r.Transaction, r.ProfileID)
 	if !ok {
 		return wafwire.Verdict{}, errors.New("WAF response transaction unavailable")
 	}
 	defer v.tx.Close()
 	if ctx.Err() != nil {
-		return wafwire.Verdict{}, ctx.Err()
+		return wafwire.Verdict{}, ended(ctx)
 	}
 	if r.Status < 100 || r.Status > 599 || len(r.Headers) > 100 {
 		return wafwire.Verdict{}, errors.New("invalid response")
@@ -470,6 +630,7 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
 		write(w, wafwire.Hello{Protocol: wafwire.Protocol, Version: e.version})
 	})
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) { write(w, e.Stats()) })
 	mux.HandleFunc("POST /configure", func(w http.ResponseWriter, r *http.Request) {
 		var req wafwire.Configure
 		if !decode(w, r, &req) {
@@ -489,9 +650,11 @@ func (e *Engine) Handler() http.Handler {
 		if !decode(w, r, &req) {
 			return
 		}
-		v, err := e.InspectResponse(r.Context(), req)
+		ctx, cancel := callerContext(r)
+		defer cancel()
+		v, err := e.InspectResponse(ctx, req)
 		if err != nil {
-			http.Error(w, "inspection unavailable", 503)
+			refuse(w, err)
 			return
 		}
 		write(w, v)
@@ -509,15 +672,53 @@ func (e *Engine) Handler() http.Handler {
 		if !decode(w, r, &req) {
 			return
 		}
-		v, err := e.Inspect(r.Context(), req)
+		ctx, cancel := callerContext(r)
+		defer cancel()
+		v, err := e.Inspect(ctx, req)
 		if err != nil {
-			http.Error(w, "inspection unavailable", 503)
+			refuse(w, err)
 			return
 		}
 		write(w, v)
 	})
 	return mux
 }
+
+// waitWithoutBudget bounds the wait for a slot for an agent of an older release, which does not say
+// how long it will wait; its leaving ends the wait. It is the client's own limit (wafwire.NewClient).
+const waitWithoutBudget = 30 * time.Second
+
+// callerContext ends when the caller leaves or its budget is over.
+func callerContext(r *http.Request) (context.Context, context.CancelFunc) {
+	budget := waitWithoutBudget
+	if ms, err := strconv.ParseFloat(r.Header.Get(wafwire.BudgetHeader), 64); err == nil && ms > 0 && ms < 60_000 {
+		budget = time.Duration(ms * float64(time.Millisecond))
+	}
+	return context.WithTimeout(r.Context(), budget)
+}
+
+func refuse(w http.ResponseWriter, err error) {
+	reason := core.WAFOutcomeError
+	if o, ok := errors.AsType[*outcomeError](err); ok {
+		reason = o.outcome
+	}
+	http.Error(w, reason, http.StatusServiceUnavailable)
+}
+
+// Stats is the engine's account of itself: numbers only.
+func (e *Engine) Stats() core.WAFEngineStats {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	out := core.WAFEngineStats{Slots: cap(e.slots), InUse: len(e.slots), Waiting: int(e.waiting.Load()), Abandoned: int(e.abandoned.Load()),
+		Profiles: len(*e.tab.Load()), Configuring: e.configuring.Load(), LastConfigureMS: float64(e.lastConfigureMS.Load()),
+		Goroutines: runtime.NumGoroutine(), HeapBytes: ms.HeapAlloc, GCCycles: ms.NumGC, GCPauseMS: float64(ms.PauseTotalNs) / 1e6, GCCPUPercent: ms.GCCPUFraction * 100,
+		CPUSeconds: cpuTime().Seconds()}
+	e.abandonedMu.Lock()
+	defer e.abandonedMu.Unlock()
+	out.AbandonedTotal, out.AbandonedMS, out.AbandonedMaxMS = e.abandonedTotal, float64(e.abandonedTime)/1e6, float64(e.abandonedMax)/1e6
+	return out
+}
+
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, wafwire.MaxMessage))
 	d.DisallowUnknownFields()

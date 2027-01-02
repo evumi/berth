@@ -511,6 +511,8 @@ type Capabilities struct {
 	WAFIPBlocks bool
 	// WAFScanGroups: takes PanelMessage.waf_sightings_json.
 	WAFScanGroups bool
+	// WAFAPIRoutes: understands api_routes, path_match and gateway keys.
+	WAFAPIRoutes bool
 	// FeatureFlags: serves /v1/flags on the config listener and /_berth/flags on Berth Edge.
 	FeatureFlags bool
 	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
@@ -1544,6 +1546,12 @@ func hasUDPExternalPort(ports []*agentpb.ExternalPort) bool {
 		}
 	}
 	return false
+}
+
+// SupportsWAFAPIRoutes reports whether the node understands API routes, exact exclusion paths and
+// gateway keys.
+func (r *Registry) SupportsWAFAPIRoutes(nodeID string) bool {
+	return r.Capabilities(nodeID).WAFAPIRoutes
 }
 
 // SupportsWAFScanGroups reports whether the node counts the clients other nodes saw.

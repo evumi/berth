@@ -67,6 +67,8 @@ type EdgeHost struct {
 	// Detection is not fail-closed and does not make a host need the edge: where the edge does
 	// not serve the host, its clients are not judged.
 	Detection *core.WAFDetectionProfile
+	// Gateway is who may name the visitor for a proxy of the customer's own; nil trusts nobody.
+	Gateway *core.WAFGatewayProfile
 	// Analytics is set for production domains of services bound to Evumi in host mode. It is
 	// not fail-closed: a host without an edge still serves its app, just without the script.
 	Analytics *core.AnalyticsProfile

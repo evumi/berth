@@ -92,6 +92,9 @@ type Options struct {
 	// rules that carry a rate. Those are not sent; a fail-closed profile that carries one gets
 	// the static 503, for the same reason as NoWAFRules.
 	NoWAFRate bool
+	// NoWAFAPIRoutes: the agent does not understand exact exclusion paths, API routes and gateway
+	// keys. It gets the profile without them: it would read the first as wider than they are.
+	NoWAFAPIRoutes bool
 	// NoEdgeStorage: the agent does not serve EdgeHost.storage (Hello.edge_storage), so a public
 	// bucket's domain keeps going to the panel's anonymous storage proxy on this node.
 	NoEdgeStorage bool
@@ -1057,6 +1060,10 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 						}
 						prof = &c
 					}
+					if opt.NoWAFAPIRoutes && prof.NeedsPathMatch() {
+						c := prof.WithoutPathMatch()
+						prof = &c
+					}
 					h.WafProfileJson, _ = json.Marshal(prof)
 				}
 				if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
@@ -1064,6 +1071,9 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 				}
 				if eh.Detection != nil {
 					h.WafDetectionJson, _ = json.Marshal(eh.Detection)
+				}
+				if eh.Gateway != nil && !opt.NoWAFAPIRoutes {
+					h.WafGatewayJson, _ = json.Marshal(eh.Gateway)
 				}
 				if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 					h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
@@ -1155,6 +1165,10 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 					}
 					prof = &c
 				}
+				if opt.NoWAFAPIRoutes && prof.NeedsPathMatch() {
+					c := prof.WithoutPathMatch()
+					prof = &c
+				}
 				h.WafProfileJson, _ = json.Marshal(prof)
 			}
 			if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
@@ -1162,6 +1176,9 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			}
 			if eh.Detection != nil {
 				h.WafDetectionJson, _ = json.Marshal(eh.Detection)
+			}
+			if eh.Gateway != nil && !opt.NoWAFAPIRoutes {
+				h.WafGatewayJson, _ = json.Marshal(eh.Gateway)
 			}
 			if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 				h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}

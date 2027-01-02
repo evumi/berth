@@ -73,6 +73,8 @@ type NodeStatus struct {
 	// RateUnsupported: the node's agent evaluates rules but does not count requests, so rules
 	// with a rate are not sent to it and do not apply there.
 	RateUnsupported bool `json:"rate_unsupported,omitempty"`
+	// Timings is the last hour of all services of the node together.
+	Timings *core.WAFHealthSummary `json:"timings,omitempty"`
 }
 
 // ruleCaps is an optional capability of Agents: whether a node's connected agent evaluates
@@ -319,7 +321,16 @@ func (m *Manager) View(ctx context.Context) (*View, error) {
 			}
 		}
 		m.mu.Unlock()
-		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, WAFPluginStatus: status, RulesUnsupported: m.c.Agents != nil && m.rulesUnsupported(n.ID), RateUnsupported: m.c.Agents != nil && m.rateUnsupported(n.ID)})
+		var timings *core.WAFHealthSummary
+		if len(status.Health) > 0 {
+			var h core.WAFHealth
+			for _, r := range status.Health {
+				h.Merge(r.WAFHealth)
+			}
+			sum := h.Summary()
+			timings, status.Health = &sum, nil
+		}
+		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, WAFPluginStatus: status, Timings: timings, RulesUnsupported: m.c.Agents != nil && m.rulesUnsupported(n.ID), RateUnsupported: m.c.Agents != nil && m.rateUnsupported(n.ID)})
 	}
 	return v, nil
 }
@@ -642,6 +653,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	repos := map[[3]string]*core.WAFRepo{}
 	blocks := blockCover{m: m, orgs: map[string][]core.WAFIPBlock{}}
 	keys := eventKeys{m: m, projects: map[[2]string]map[string][]core.WAFEventKey{}}
+	gateways := gatewayKeys{m: m, projects: map[[2]string]map[[2]string][]core.WAFEventKey{}}
 	for _, d := range domains {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
@@ -691,7 +703,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 					repos[rk] = repo
 				}
 			}
-			profile = core.EffectiveWAF(p, *s, env.Kind, repo)
+			profile = core.EffectiveServiceWAF(p, *s, env.Kind, d.ServiceID, repo)
 		}
 		// Edge PoW Attack Mode runs natively inside Berth Edge even when Coraza WAF is off.
 		attackMode := core.EffectiveAttackMode(*s, env.Kind)
@@ -710,6 +722,9 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 			}
 		}
 		h.Detection = detection
+		if h.Gateway, err = gateways.of(ctx, os, env, d.ServiceID); err != nil {
+			return nil, err
+		}
 		if profile != nil {
 			h.WAF = profile
 		}
@@ -776,7 +791,7 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 		if si == nil || !si.hosts[e.Host] {
 			continue
 		}
-		if len(e.RequestID) > 64 || len(e.Method) > 16 || len(e.ClientIP) > 64 || len(e.Host) > 253 || len(e.Matches) > 32 || (e.Action != "log" && e.Action != "block") {
+		if len(e.RequestID) > 64 || len(e.Method) > 16 || len(e.ClientIP) > 64 || len(e.Host) > 253 || len(e.Matches) > 32 || (e.Action != "log" && e.Action != "block") || !e.ValidOrigin() {
 			continue
 		}
 		// A node reports how many requests a merged event stands for; the value is bounded, not

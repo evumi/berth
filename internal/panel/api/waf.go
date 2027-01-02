@@ -10,6 +10,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/telemetry"
 	"github.com/evumi/berth/internal/panel/waf"
 	"github.com/go-chi/chi/v5"
@@ -121,6 +122,9 @@ func (s *server) projectWAFView(ctx context.Context, v core.WAFSettings, p core.
 	if w := s.rulesWarning(ctx, v.Rules); w != "" {
 		out["rules_warning"] = w
 	}
+	if w := s.apiRoutesWarning(ctx, v); w != "" {
+		out["api_routes_warning"] = w
+	}
 	if w := s.powWarning(ctx, v); w != "" {
 		out["pow_warning"] = w
 	}
@@ -173,7 +177,7 @@ func wafChanged(old, v core.WAFSettings) []string {
 		{"detection", [2]core.WAFDetectionPolicy{old.Production.Detection.Normalized(), old.Previews.Detection.Normalized()}, [2]core.WAFDetectionPolicy{v.Production.Detection.Normalized(), v.Previews.Detection.Normalized()}},
 		{"anomaly_threshold", old.AnomalyThreshold, v.AnomalyThreshold},
 		{"body_limit_kb", old.BodyLimitKB, v.BodyLimitKB}, {"allow_repo_config", old.AllowRepoConfig, v.AllowRepoConfig},
-		{"exclusions", old.Exclusions, v.Exclusions}, {"rules", old.Rules, v.Rules}, {"api_compat", old.APICompat, v.APICompat}} {
+		{"exclusions", old.Exclusions, v.Exclusions}, {"rules", old.Rules, v.Rules}, {"api_compat", old.APICompat, v.APICompat}, {"api_routes", old.APIRoutes, v.APIRoutes}} {
 		if !same(c.a, c.b) {
 			out = append(out, c.name)
 		}
@@ -220,10 +224,24 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, hasRules := keys["rules"]
+	_, hasRoutes := keys["api_routes"]
 	p, e := s.d.WAF.Settings(r.Context())
 	if e != nil {
 		s.writeError(w, r, e)
 		return
+	}
+	if hasRoutes {
+		var in struct {
+			APIRoutes []core.WAFAPIRoute `json:"api_routes"`
+		}
+		cur, err := os.WAFSettings(r.Context(), id)
+		if err == nil && json.Unmarshal(body, &in) == nil { // a malformed list is refused below
+			err = s.checkAPIRouteServices(r.Context(), os, id, cur.APIRoutes, in.APIRoutes)
+		}
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
 	}
 	var before core.WAFSettings
 	v, e := os.UpdateWAFSettings(r.Context(), id, func(cur *core.WAFSettings) error {
@@ -237,8 +255,17 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		if hasRules {
 			next.Rules = nil // elements are decoded fresh, not over the stored ones
 		}
+		if hasRoutes {
+			next.APIRoutes = nil
+		}
 		if err := json.Unmarshal(body, &next); err != nil {
 			return invalid("", "malformed JSON body")
+		}
+		if hasRoutes {
+			next.APIRoutes = reconcileAPIRoutes(cur.APIRoutes, next.APIRoutes)
+		}
+		for i := range next.Exclusions {
+			next.Exclusions[i] = normalizeExclusion(next.Exclusions[i])
 		}
 		if hasRules {
 			next.Rules, next.NextRuleCode = reconcileRules(*cur, next.Rules)
@@ -301,7 +328,7 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, os, "project.waf.update", "project:"+id, map[string]any{"production": wafEnvSummary(v.Production), "previews": wafEnvSummary(v.Previews),
-		"api_compat": v.APICompat, "rules": len(v.Rules), "changed": wafChanged(before, *v)})
+		"api_compat": v.APICompat, "api_routes": len(v.APIRoutes), "rules": len(v.Rules), "changed": wafChanged(before, *v)})
 	if det, err := s.detector(); err == nil {
 		det.KickDetections()
 	}
@@ -313,6 +340,19 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, view)
 }
+// normalizeExclusion takes "prefix" for the literal prefix that no path_match is.
+func normalizeExclusion(x core.WAFExclusion) core.WAFExclusion {
+	switch x.PathMatch {
+	case "prefix":
+		x.PathMatch = ""
+	case core.WAFPathExact, core.WAFPathSegment:
+		if p, ok := core.NormalizeWAFPath(x.PathPrefix); ok {
+			x.PathPrefix = p
+		}
+	}
+	return x
+}
+
 func (s *server) addWAFExclusion(w http.ResponseWriter, r *http.Request) {
 	if !s.wafAvailable(w, r) {
 		return
@@ -329,6 +369,7 @@ func (s *server) addWAFExclusion(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, e)
 		return
 	}
+	x = normalizeExclusion(x)
 	x.ID = ids.New("wfx_")
 	v.Exclusions = append(v.Exclusions, x)
 	if e = v.Validate(); e != nil {
@@ -376,6 +417,45 @@ func (s *server) deleteWAFExclusion(w http.ResponseWriter, r *http.Request) {
 	s.routesChanged(r.Context())
 	w.WriteHeader(204)
 }
+// wafEvents reads events from wherever this installation keeps them.
+func (s *server) wafEvents(ctx context.Context, os store.OrgStore, f core.WAFEventFilter) (es []core.WAFEvent, err error) {
+	if _, err := os.Project(ctx, f.ProjectID); err != nil {
+		return nil, err
+	}
+	defer func() {
+		for i := range es {
+			es[i].Kind = core.WAFEventKind(es[i].Matches)
+		}
+	}()
+	if s.d.Telemetry == nil || s.d.Telemetry.TelemetryStore() == nil {
+		return os.WAFEvents(ctx, f)
+	}
+	if f.EnvironmentID != "" {
+		if env, err := os.Environment(ctx, f.EnvironmentID); err != nil || env.ProjectID != f.ProjectID {
+			return nil, core.ErrNotFound
+		}
+	}
+	if f.ServiceID != "" {
+		if svc, err := os.Service(ctx, f.ServiceID); err != nil || svc.ProjectID != f.ProjectID {
+			return nil, core.ErrNotFound
+		}
+	}
+	org, err := os.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if telemetry.ValidateOrgSlug(org.Slug) != nil {
+		return nil, nil
+	}
+	es, err = s.d.Telemetry.TelemetryStore().WAFEvents(ctx, os.OrgID(), org.Slug, f)
+	if err == nil && !s.d.Telemetry.IsMigrated() && len(es) == 0 {
+		if legacy, lerr := os.WAFEvents(ctx, f); lerr == nil {
+			es = legacy
+		}
+	}
+	return es, err
+}
+
 func (s *server) getWAFEvents(w http.ResponseWriter, r *http.Request) {
 	if !s.wafAvailable(w, r) {
 		return
@@ -400,44 +480,7 @@ func (s *server) getWAFEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f := core.WAFEventFilter{ProjectID: chi.URLParam(r, "project"), EnvironmentID: q.Get("env"), ServiceID: q.Get("service"), Action: q.Get("action"), RequestID: q.Get("request_id"), Before: q.Get("before"), RuleID: rule, Limit: limit}
-	var (
-		es []core.WAFEvent
-		e  error
-	)
-	os := s.org(r)
-	if _, err := os.Project(r.Context(), f.ProjectID); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
-		if f.EnvironmentID != "" {
-			if env, err := os.Environment(r.Context(), f.EnvironmentID); err != nil || env.ProjectID != f.ProjectID {
-				s.writeError(w, r, core.ErrNotFound)
-				return
-			}
-		}
-		if f.ServiceID != "" {
-			if svc, err := os.Service(r.Context(), f.ServiceID); err != nil || svc.ProjectID != f.ProjectID {
-				s.writeError(w, r, core.ErrNotFound)
-				return
-			}
-		}
-		org, oerr := os.Get(r.Context())
-		if oerr != nil {
-			s.writeError(w, r, oerr)
-			return
-		}
-		if telemetry.ValidateOrgSlug(org.Slug) == nil {
-			es, e = s.d.Telemetry.TelemetryStore().WAFEvents(r.Context(), os.OrgID(), org.Slug, f)
-			if e == nil && !s.d.Telemetry.IsMigrated() && len(es) == 0 {
-				if legacy, lerr := os.WAFEvents(r.Context(), f); lerr == nil {
-					es = legacy
-				}
-			}
-		}
-	} else {
-		es, e = os.WAFEvents(r.Context(), f)
-	}
+	es, e := s.wafEvents(r.Context(), s.org(r), f)
 	if e != nil {
 		s.writeError(w, r, e)
 		return

@@ -476,6 +476,7 @@ type OrgStore interface {
 	// PruneWAFDetections deletes detections last updated before the cutoff, except bans in force.
 	PruneWAFDetections(ctx context.Context, before time.Time) error
 	WAFEventKeyStore
+	WAFGatewayKeyStore
 	WAFIPBlockStore
 
 	HTTPSStore
