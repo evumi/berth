@@ -406,11 +406,13 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 	}
 	var obs []observation
 	var cpuMem []*target
+	banned, bannedErr := m.wafBanned(ctx, os, in)
 	for _, t := range targets {
 		for _, kind := range []string{KindCrashLoop, KindOOM, KindHealthCheck} {
 			obs = append(obs, m.observeService(kind, resolve(rules, kind, t), t, in))
 		}
 		obs = append(obs, m.observeEdge(resolve(rules, KindEdgeNoBackend, t), t, in))
+		obs = append(obs, observeWAFBan(resolve(rules, KindWAFBan, t), t, banned, bannedErr))
 		if in.http[t.serviceID+"|"+t.envID] {
 			obs = append(obs, m.observeHTTP(ctx, os, resolve(rules, KindHTTP5xx, t), t, in.now))
 		}
@@ -1270,7 +1272,7 @@ func (m *Manager) notify(ctx context.Context, os store.OrgStore, orgID string, o
 	}
 	e.Reopens = inc.Ack.Reopens
 	switch o.kind {
-	case KindCrashLoop:
+	case KindCrashLoop, KindWAFBan:
 		e.Count = int(o.value)
 	case KindNodeDisk, KindNodeOffline:
 		e.Node = o.t.name

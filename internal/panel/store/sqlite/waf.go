@@ -237,11 +237,22 @@ func (s *orgStore) PruneWAFEvents(ctx context.Context, before time.Time) error {
 		s.org, s.org, cutoffID, pruneChunk)
 }
 
+// wafStatsQuery counts events and the requests they merged (one event stands for at least one).
+func wafStatsQuery(pg bool) string {
+	n := `max(coalesce(json_extract(CAST(event AS TEXT),'$.count'),1),1)`
+	if pg {
+		n = `greatest(coalesce((convert_from(event,'UTF8')::jsonb->>'count')::bigint,1),1)`
+	}
+	return `SELECT count(*),coalesce(sum(CASE WHEN action='block' THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN action='log' THEN 1 ELSE 0 END),0),
+		CAST(coalesce(sum(CASE WHEN action='block' THEN ` + n + ` ELSE 0 END),0) AS BIGINT),CAST(coalesce(sum(CASE WHEN action='log' THEN ` + n + ` ELSE 0 END),0) AS BIGINT)
+		FROM waf_events WHERE org_id = ? AND project_id = ?`
+}
+
 func (s *orgStore) WAFStats(ctx context.Context, project string) (core.WAFStats, error) {
 	var v core.WAFStats
 	if _, err := s.Project(ctx, project); err != nil {
 		return v, err
 	}
-	err := s.d.q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(CASE WHEN action='block' THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN action='log' THEN 1 ELSE 0 END),0) FROM waf_events WHERE org_id = ? AND project_id = ?`, s.org, project).Scan(&v.Total, &v.Blocked, &v.Logged)
+	err := s.d.q.QueryRowContext(ctx, wafStatsQuery(s.d.pg), s.org, project).Scan(&v.Total, &v.Blocked, &v.Logged, &v.BlockedRequests, &v.LoggedRequests)
 	return v, err
 }

@@ -190,6 +190,7 @@ type Manager struct {
 	rangeAttempt time.Time
 	wake         chan struct{}
 	ingest       chan batch
+	det          detections
 }
 type batch struct {
 	node string
@@ -209,7 +210,7 @@ func New(c Config) *Manager {
 	if c.BundledDir == "" && c.DataDir != "" {
 		c.BundledDir = filepath.Join(c.DataDir, "plugins", "bundled")
 	}
-	m := &Manager{c: c, nodeErrors: map[string]string{}, rulesOnly: map[string]bool{}, installed: map[string]string{}, ranges: defaultRanges(), wake: make(chan struct{}, 1), ingest: make(chan batch, 32)}
+	m := &Manager{c: c, nodeErrors: map[string]string{}, rulesOnly: map[string]bool{}, installed: map[string]string{}, ranges: defaultRanges(), wake: make(chan struct{}, 1), ingest: make(chan batch, 32), det: newDetections()}
 	if b, e := c.Store.System().SystemSetting(context.Background(), "waf.cloudflare"); e == nil {
 		var r Ranges
 		if json.Unmarshal(b, &r) == nil && validRanges(r.CIDRs) {
@@ -274,6 +275,7 @@ func (m *Manager) OnHello(node string) {
 	delete(m.installed, node)
 	m.mu.Unlock()
 	m.Kick()
+	m.det.hello(node)
 }
 func (m *Manager) View(ctx context.Context) (*View, error) {
 	p, err := m.Settings(ctx)
@@ -331,6 +333,12 @@ func (m *Manager) Run(ctx context.Context) {
 				m.ingestEvents(ctx, b)
 			}
 		}
+	}()
+	bansDone := make(chan struct{})
+	defer func() { <-bansDone }()
+	go func() {
+		defer close(bansDone)
+		m.runDetections(ctx)
 	}()
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
@@ -682,10 +690,12 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		}
 		// Edge PoW Attack Mode runs natively inside Berth Edge even when Coraza WAF is off.
 		attackMode := core.EffectiveAttackMode(*s, env.Kind)
-		if profile == nil && attackMode == nil {
-			continue
+		detection := core.EffectiveWAFDetection(*s, env.Kind, env.ProjectID)
+		h, served := out.Hosts[d.ID]
+		if profile == nil && attackMode == nil && (detection == nil || !served) {
+			continue // detection alone never puts a domain behind the edge
 		}
-		h := out.Hosts[d.ID]
+		h.Detection = detection
 		if profile != nil {
 			h.WAF = profile
 		}

@@ -223,6 +223,76 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal("cross-tenant event pruned")
 			}
 		},
+		"PutWAFDetection": func(t *testing.T) {
+			// Neither a detection naming A's objects nor one taking over A's ID.
+			notFound(t, sb.PutWAFDetection(ctx, wafDetectionFor(a, "wfd_new", a.org.ID)))
+			notFound(t, sb.PutWAFDetection(ctx, wafDetectionFor(a, "wfd_new", b.org.ID)))
+			keep := putWAFBan(t, db, a, "wfd_put")
+			notFound(t, sb.PutWAFDetection(ctx, wafDetectionFor(b, keep.ID, b.org.ID)))
+			got, e := db.Org(a.org.ID).WAFDetection(ctx, keep.ID)
+			must(t, e)
+			if got.ProjectID != a.project.ID {
+				t.Fatalf("A's detection was taken over: %+v", got)
+			}
+		},
+		"WAFDetection": func(t *testing.T) {
+			_, e := sb.WAFDetection(ctx, putWAFBan(t, db, a, "wfd_get").ID)
+			notFound(t, e)
+		},
+		"WAFDetections": func(t *testing.T) {
+			// Even A's organization-wide ban stays in A.
+			d := wafDetectionFor(a, "wfd_list", a.org.ID)
+			d.Scope, d.ScopeID = core.WAFBanOrganization, a.org.ID
+			must(t, db.Org(a.org.ID).PutWAFDetection(ctx, d))
+			_, e := sb.WAFDetections(ctx, core.WAFDetectionFilter{ProjectID: a.project.ID})
+			notFound(t, e)
+			_, e = sb.WAFDetections(ctx, core.WAFDetectionFilter{ProjectID: b.project.ID, EnvironmentID: a.prod.ID})
+			notFound(t, e)
+			l, e := sb.WAFDetections(ctx, core.WAFDetectionFilter{ProjectID: b.project.ID, Limit: 200})
+			must(t, e)
+			noA(t, l)
+		},
+		"WAFBans": func(t *testing.T) {
+			putWAFBan(t, db, a, "wfd_bans")
+			l, e := sb.WAFBans(ctx, time.Now(), 1000)
+			must(t, e)
+			noA(t, l)
+		},
+		"WAFClientBans": func(t *testing.T) {
+			d := putWAFBan(t, db, a, "wfd_client")
+			l, e := sb.WAFClientBans(ctx, d.ScopeID, d.Client, time.Time{})
+			must(t, e)
+			if len(l) != 0 {
+				t.Fatalf("listed A's bans: %+v", l)
+			}
+		},
+		"AddWAFDetectionHits": func(t *testing.T) {
+			d := putWAFBan(t, db, a, "wfd_hits")
+			notFound(t, sb.AddWAFDetectionHits(ctx, d.ID, 5))
+			got, e := db.Org(a.org.ID).WAFDetection(ctx, d.ID)
+			must(t, e)
+			if got.Blocked != 0 {
+				t.Fatal("A's count changed")
+			}
+		},
+		"ReleaseWAFDetection": func(t *testing.T) {
+			d := putWAFBan(t, db, a, "wfd_release")
+			_, e := sb.ReleaseWAFDetection(ctx, d.ID, b.user.ID, time.Now())
+			notFound(t, e)
+			got, e := db.Org(a.org.ID).WAFDetection(ctx, d.ID)
+			must(t, e)
+			if got.ReleasedAt != nil {
+				t.Fatal("A's ban released")
+			}
+		},
+		"PruneWAFDetections": func(t *testing.T) {
+			d := wafDetectionFor(a, "wfd_prune", a.org.ID)
+			d.Level, d.ExpiresAt = core.WAFLevelObserve, nil
+			must(t, db.Org(a.org.ID).PutWAFDetection(ctx, d))
+			must(t, sb.PruneWAFDetections(ctx, time.Now().Add(time.Hour)))
+			_, e := db.Org(a.org.ID).WAFDetection(ctx, d.ID)
+			must(t, e)
+		},
 		"CreateInvitation": func(t *testing.T) {
 			i := &core.Invitation{ID: "inv_bravo", OrgID: a.org.ID, Email: "bravo@example.com", Role: core.RoleViewer, TokenHash: []byte("bravo-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 			must(t, sb.CreateInvitation(ctx, i))

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -590,6 +591,66 @@ func (o scopedOrg) WAFEvents(ctx context.Context, f core.WAFEventFilter) ([]core
 		return nil, o.projectNotFound(f.ProjectID)
 	}
 	return o.OrgStore.WAFEvents(ctx, f)
+}
+
+func (o scopedOrg) PutWAFDetection(ctx context.Context, d core.WAFDetection) error {
+	if !o.allow(d.ProjectID) {
+		return o.projectNotFound(d.ProjectID)
+	}
+	// The ID must not name a detection of a project the caller cannot see.
+	if old, err := o.OrgStore.WAFDetection(ctx, d.ID); err == nil && !o.allow(old.ProjectID) {
+		return fmt.Errorf("WAF detection %s: %w", d.ID, core.ErrNotFound)
+	} else if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return err
+	}
+	return o.OrgStore.PutWAFDetection(ctx, d)
+}
+
+func (o scopedOrg) WAFDetection(ctx context.Context, id string) (*core.WAFDetection, error) {
+	d, err := o.OrgStore.WAFDetection(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !o.allow(d.ProjectID) {
+		return nil, fmt.Errorf("WAF detection %s: %w", id, core.ErrNotFound)
+	}
+	return d, nil
+}
+
+func (o scopedOrg) WAFDetections(ctx context.Context, f core.WAFDetectionFilter) ([]core.WAFDetection, error) {
+	if !o.allow(f.ProjectID) {
+		return nil, o.projectNotFound(f.ProjectID)
+	}
+	return o.OrgStore.WAFDetections(ctx, f)
+}
+
+func (o scopedOrg) allowedDetections(all []core.WAFDetection, err error) ([]core.WAFDetection, error) {
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(d core.WAFDetection) bool { return !o.allow(d.ProjectID) }), nil
+}
+
+func (o scopedOrg) WAFBans(ctx context.Context, now time.Time, limit int) ([]core.WAFDetection, error) {
+	return o.allowedDetections(o.OrgStore.WAFBans(ctx, now, limit))
+}
+
+func (o scopedOrg) WAFClientBans(ctx context.Context, scopeID, client string, since time.Time) ([]core.WAFDetection, error) {
+	return o.allowedDetections(o.OrgStore.WAFClientBans(ctx, scopeID, client, since))
+}
+
+func (o scopedOrg) AddWAFDetectionHits(ctx context.Context, id string, n int64) error {
+	if _, err := o.WAFDetection(ctx, id); err != nil {
+		return err
+	}
+	return o.OrgStore.AddWAFDetectionHits(ctx, id, n)
+}
+
+func (o scopedOrg) ReleaseWAFDetection(ctx context.Context, id, by string, at time.Time) (*core.WAFDetection, error) {
+	if _, err := o.WAFDetection(ctx, id); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.ReleaseWAFDetection(ctx, id, by, at)
 }
 
 func (o scopedOrg) Environments(ctx context.Context, projectID string) ([]core.Environment, error) {

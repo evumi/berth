@@ -48,11 +48,13 @@ const (
 	NodeFlapping    = "node.flapping"
 	EdgeNoBackend   = "service.edge_no_backend"
 	UptimeDown      = "uptime.down"
-	OTelErrorRate   = "service.otel_error_rate"
-	OTelP95Latency  = "service.otel_p95_latency"
-	OTelDropped     = "service.otel_dropped"
-	ErrorNew        = "service.error_new"
-	ErrorSpike      = "service.error_spike"
+	// WAFBan: addresses are under an automatic ban for a service. It carries only their number.
+	WAFBan         = "service.waf_ban"
+	OTelErrorRate  = "service.otel_error_rate"
+	OTelP95Latency = "service.otel_p95_latency"
+	OTelDropped    = "service.otel_dropped"
+	ErrorNew       = "service.error_new"
+	ErrorSpike     = "service.error_spike"
 	// Object storage cluster alerts (internal/panel/alerts, docs/proposals/multi-node-object-
 	// storage.md §5). Project names the cluster's project; the member ones also set Node.
 	StorageMemberOffline = "storage.member_offline"
@@ -84,7 +86,7 @@ const (
 // Kinds lists every event kind.
 var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ApprovalRequested, ApprovalApproved, ApprovalRejected,
 	ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
-	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, NodeUnreachable, NodeFlapping, EdgeNoBackend, UptimeDown, PitrLag,
+	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, NodeUnreachable, NodeFlapping, EdgeNoBackend, WAFBan, UptimeDown, PitrLag,
 	OTelErrorRate, OTelP95Latency, OTelDropped, ErrorNew, ErrorSpike,
 	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification,
 	MeshControlDown, MeshVersionConflict, MeshCertExpiring, MeshAPIKeyExpiring, MeshUpgradeFailed}
@@ -474,6 +476,23 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 			subject = fmt.Sprintf("Ingress cannot reach backend: %s (%s)", where, env)
 			firing = fmt.Sprintf("Ingress node %s has had no reachable backend for %s for %s and is answering 503 for %s (%d responses so far). The service's containers are healthy on their own node; check the mesh link between the two nodes.", e.Node, where, span(zh, e.Value), e.Hostname, e.Count)
 			resolved = fmt.Sprintf("Ingress node %s reaches a backend of %s again; %s is served normally (down for %s).", e.Node, where, e.Hostname, span(zh, e.Value))
+		}
+	case WAFBan:
+		n := int(e.Value)
+		if zh {
+			subject = fmt.Sprintf("攻击地址已被临时封禁：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境目前有 %d 个地址被临时封禁（阈值 %d 个）。封禁到期后自动解除。", where, env, n, int(e.Threshold))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境已没有被封禁的地址。", where, env)
+			if n > 0 {
+				resolved = fmt.Sprintf("服务 %s 在 %s 环境被封禁的地址已降到 %d 个，低于阈值。", where, env, n)
+			}
+		} else {
+			subject = fmt.Sprintf("Addresses temporarily banned: %s (%s)", where, env)
+			firing = fmt.Sprintf("Addresses temporarily banned from %s in %s: %d (threshold %d). Bans expire by themselves.", where, env, n, int(e.Threshold))
+			resolved = fmt.Sprintf("No address is banned from %s in %s any more.", where, env)
+			if n > 0 {
+				resolved = fmt.Sprintf("Banned addresses for %s in %s are down to %d, below the threshold.", where, env, n)
+			}
 		}
 	case StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		subject, firing, resolved = storageAlertText(zh, e, win)
