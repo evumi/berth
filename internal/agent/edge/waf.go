@@ -211,17 +211,18 @@ func (s *Server) wafLargeLimit() int64 { return max(s.wafSlotLimit()-1, 1) }
 
 // acquireWAFSlot reserves one of the engine's slots for a request with body inspected bytes. It
 // returns how to give it back, or why there is none (core.WAFOutcome*).
-func (s *Server) acquireWAFSlot(ctx context.Context, body int) (release func(), refused string) {
+func (s *Server) acquireWAFSlot(ctx context.Context, client netip.Addr, body int) (release func(), refused string) {
+	line := wafClient(client)
 	if body < wafLargeBody {
-		if refused = s.wafSlots.acquire(ctx); refused != "" {
+		if refused = s.wafSlots.acquire(ctx, line); refused != "" {
 			return nil, refused
 		}
 		return s.wafSlots.release, ""
 	}
-	if refused = s.wafLarge.acquire(ctx); refused != "" {
+	if refused = s.wafLarge.acquire(ctx, line); refused != "" {
 		return nil, refused
 	}
-	if refused = s.wafSlots.acquire(ctx); refused != "" {
+	if refused = s.wafSlots.acquire(ctx, line); refused != "" {
 		s.wafLarge.release()
 		return nil, refused
 	}
@@ -438,6 +439,23 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		}
 		req.Truncated = len(saved) > p.BodyLimitKB*1024
 		req.Body = saved[:min(len(saved), p.BodyLimitKB*1024)]
+		if req.Truncated {
+			sample.outcome = core.WAFOutcomePartial // unless it gets no inspection at all
+		}
+	}
+	var key wafRequestKey
+	remember := !p.ResponseHeaders && !clientAddr.IsLoopback()
+	if remember {
+		// Not with response inspection: the engine must know the request then.
+		key = wafKey(&req)
+		if v, ok := s.wafKnown.get(key, s.cfg.Now()); ok {
+			if c, ok := s.cfg.WAF.(wafVerdictCounter); ok {
+				c.CountKnownVerdict(v.Action)
+			}
+			sample.body = len(req.Body)
+			record()
+			return s.applyVerdict(w, r, e, rid, v, ruleCodes, clientIP, origin)
+		}
 	}
 	// The inspection timeout starts only now, so it budgets the slot wait + engine call alone
 	// rather than however long the client took to upload the body prefix above. Inspecting a
@@ -449,16 +467,17 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	sample.body, sample.timed = len(req.Body), true
 	began := time.Now()
 	// Capacity is kept aligned with the plugin's advertised slot count (see Apply). Bursts
-	// above capacity wait briefly in a bounded FIFO queue up to the inspection budget instead
+	// above capacity wait briefly in a bounded queue, client by client, up to the inspection budget instead
 	// of immediately rejecting or silently bypassing under fail-open.
-	release, refused := s.acquireWAFSlot(ctx, len(req.Body))
+	release, refused := s.acquireWAFSlot(ctx, clientAddr, len(req.Body))
 	sample.wait = time.Since(began)
 	sample.total = sample.wait
 	if refused != "" {
 		return unavailable(refused)
 	}
 	defer release()
-	if !s.wafCost.fits(len(req.Body), sample.wait, budget) {
+	org, size := e.cfg.GetOrgId(), len(req.Body)+headerBytes(uri, hdrs)
+	if !s.wafCost.fits(org, size, sample.wait, budget) {
 		// It would use the engine until its time is over and come to no verdict, and so would the
 		// next one in the queue: an overloaded engine was busy all the time and finished nothing.
 		return unavailable(core.WAFOutcomeQueueTimeout)
@@ -498,7 +517,11 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		sample.run, sample.ran = time.Duration(v.Timing.RunUS)*time.Microsecond, true
 	}
 	if err == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		s.wafCost.add(len(req.Body), time.Since(started))
+		took := time.Since(started)
+		if sample.ran {
+			took = sample.run // without the way there and the wait for a slot
+		}
+		s.wafCost.add(org, size, took)
 	}
 	if err != nil {
 		outcome := wafwire.Outcome(ctx, err)
@@ -513,6 +536,15 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if state != nil {
 		state.ready = true
 	}
+	if remember {
+		s.wafKnown.put(key, v, s.cfg.Now())
+	}
+	return s.applyVerdict(w, r, e, rid, v, ruleCodes, clientIP, origin)
+}
+
+// applyVerdict does what the engine's verdict means for the request: false when it was answered.
+func (s *Server) applyVerdict(w http.ResponseWriter, r *http.Request, e *hostEntry, rid string, v wafwire.Verdict, ruleCodes []int, clientIP string, origin wafOrigin) bool {
+	p := e.waf
 	if st := reqStateOf(r); st != nil && v.Action != "allow" {
 		// A match alone is not a signal: the request must be refused as well (signalOf), so a
 		// post that merely quotes SQL and succeeds never counts against its author.

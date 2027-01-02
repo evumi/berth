@@ -9,6 +9,7 @@ import {
   WAF_MAX_BLOCK_MINUTES, blockActive, blockReason, listActiveBlocks, ipv6Prefix64, wafBlocksAPI,
   type WAFBlockOwner, type WAFBlockScope, type WAFIPBlock, type WAFIPBlockInput,
 } from '@/lib/waf-ip-blocks'
+import type { WAFDetectionNode } from '@/lib/waf-detection'
 import { ErrorState } from './common'
 import { ConfirmDialog } from './confirm'
 import { useMe } from './shell'
@@ -38,6 +39,23 @@ export function useNodeList() {
     const names = ids.map(name)
     return names.every(Boolean) ? names.join(', ') : t.nodeCount(ids.length)
   }
+}
+
+/** What the nodes say about the list, by name. */
+export function NodeNotes({ nodes }: { nodes: WAFDetectionNode[] }) {
+  const t = useT().extensions.waf.detection.nodes
+  const nodeList = useNodeList()
+  const named = (state: WAFDetectionNode['state']) => nodeList(nodes.filter((n) => n.state === state).map((n) => n.node))
+  const notes = [
+    { state: 'unsupported', tone: 'danger', title: t.unsupportedTitle, body: t.unsupported },
+    { state: 'offline', tone: 'warn', title: t.offlineTitle, body: t.offline },
+    { state: 'partial', tone: 'danger', title: t.partialTitle, body: t.partial },
+    { state: 'routes', tone: 'warn', title: t.routesTitle, body: t.routes },
+    { state: 'unsaved', tone: 'warn', title: t.unsavedTitle, body: t.unsaved },
+    { state: 'unverified', tone: 'info', title: t.unverifiedTitle, body: t.unverified },
+    { state: 'syncing', tone: 'info', title: t.syncingTitle, body: t.syncing },
+  ] as const
+  return <>{notes.map((n) => { const names = named(n.state); return names && <Callout key={n.state} tone={n.tone}><span className="font-medium">{n.title(names)}</span>{t.sep}{n.body}</Callout> })}</>
 }
 
 /** The entries in force. The nodes say which of them can enforce them. */
@@ -96,6 +114,7 @@ function BlockForm({ owner, project, isOwner, prefill, onDone }: { owner: WAFBlo
       const notes = [
         b.pending_nodes?.length ? t.pending(nodeList(b.pending_nodes)) : '',
         b.unsupported_nodes?.length ? t.unsupported(nodeList(b.unsupported_nodes)) : '',
+        b.unverified_nodes?.length ? t.unverified(nodeList(b.unverified_nodes)) : '',
       ].filter(Boolean)
       toast([t.done(b.address), ...notes].join(' · '), b.unsupported_nodes?.length ? 'info' : undefined)
       void qc.invalidateQueries({ queryKey: ['waf-ip-blocks'] })
@@ -104,6 +123,7 @@ function BlockForm({ owner, project, isOwner, prefill, onDone }: { owner: WAFBlo
     onError: (e) => {
       if (e instanceof ApiError && (e.code === 'ip_block_confirm' || e.code === 'ip_block_refused')) setProblems({ refused: e.code === 'ip_block_refused', list: e.problems ?? [] })
       else if (e instanceof ApiError && e.status === 422 && e.field === 'address') setError(t.addressInvalid)
+      else if (e instanceof ApiError && e.code === 'ip_block_limit') setError(t.full)
       else if (e instanceof ApiError && e.status === 409) setError(t.exists)
       else toastError(T, e)
     },
@@ -341,7 +361,7 @@ export function EndedToggle({ ended, onChange }: { ended: boolean; onChange: (v:
 // ---------- the platform's own list ----------
 
 export function PlatformBlocks() {
-  const T = useT(), t = useBlockText(), d = T.extensions.waf.detection, nodeList = useNodeList()
+  const t = useBlockText()
   const active = useActiveBlocks(null)
   const [adding, setAdding] = React.useState(false)
   const [ended, setEnded] = React.useState(false)
@@ -350,7 +370,6 @@ export function PlatformBlocks() {
   const items = (active.data?.items ?? []).filter((b) => blockActive(b, now))
   const { rows, pager } = usePage(items, 5)
   const nodes = active.data?.nodes ?? []
-  const behind = nodeList(nodes.filter((n) => n.state === 'unsupported').map((n) => n.node))
   return <section className="flex flex-col gap-3" aria-label={t.platformTitle}>
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div className="min-w-0 flex-1">
@@ -359,7 +378,7 @@ export function PlatformBlocks() {
       </div>
       <Button type="button" variant="primary" size="sm" onClick={() => setAdding(true)}><Plus />{t.add}</Button>
     </div>
-    {behind && <Callout tone="danger"><span className="font-medium">{d.nodes.unsupportedTitle(behind)}</span>{d.nodes.sep}{d.nodes.unsupported}</Callout>}
+    <NodeNotes nodes={nodes} />
     {ended ? <EndedBlocks owner={null} row={manual.row} now={now} size={5} />
       : active.isPending ? <Skeleton className="h-40 w-full rounded" />
         : active.isError && !active.data ? <ErrorState error={active.error} onRetry={() => active.refetch()} />

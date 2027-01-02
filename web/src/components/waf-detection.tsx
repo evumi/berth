@@ -7,9 +7,9 @@ import { q as queries } from '@/lib/queries'
 import { wafAPI, type WAFProjectView } from '@/lib/waf'
 import {
   DETECTION_NUMBERS, WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_MAX_GROUP_CLIENTS, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, topSignals,
-  type DetectionForm, type DetectionNumber, type WAFScanGroup, type WAFDetection, type WAFDetectionFilters, type WAFDetectionLevel, type WAFDetectionMode, type WAFDetectionNode, type WAFDetectionPolicy, type WAFEventKey,
+  type DetectionForm, type DetectionNumber, type WAFScanGroup, type WAFDetection, type WAFDetectionFilters, type WAFDetectionLevel, type WAFDetectionMode, type WAFDetectionPolicy, type WAFEventKey,
 } from '@/lib/waf-detection'
-import { BlockDialog, BlockTable, EmptyList, EndedBlocks, EndedToggle, Facts, useActiveBlocks, useManualBlocks, useNodeList, useNow, usePage, useTimeLeft, type BlockPrefill, type BlockRow } from './waf-ip-blocks'
+import { BlockDialog, BlockTable, EmptyList, EndedBlocks, EndedToggle, Facts, NodeNotes, useActiveBlocks, useManualBlocks, useNodeList, useNow, usePage, useTimeLeft, type BlockPrefill, type BlockRow } from './waf-ip-blocks'
 import { blockActive, blockReason, type WAFIPBlock } from '@/lib/waf-ip-blocks'
 import { CopyButton, ErrorState, Segmented } from './common'
 import { visibleEnvs } from './preview'
@@ -53,18 +53,6 @@ export function WAFDetectionPanel({ org, project, view, writable }: { org: strin
     <NodeNotes nodes={nodes} />
     <Detections org={org} project={project} writable={writable} owner={owner} active={active} blocks={blocks} />
   </div>
-}
-
-function NodeNotes({ nodes }: { nodes: WAFDetectionNode[] }) {
-  const t = useT().extensions.waf.detection.nodes
-  const nodeList = useNodeList()
-  const named = (state: WAFDetectionNode['state']) => nodeList(nodes.filter((n) => n.state === state).map((n) => n.node))
-  const notes = [
-    { state: 'unsupported', tone: 'danger', title: t.unsupportedTitle, body: t.unsupported },
-    { state: 'offline', tone: 'warn', title: t.offlineTitle, body: t.offline },
-    { state: 'syncing', tone: 'info', title: t.syncingTitle, body: t.syncing },
-  ] as const
-  return <>{notes.map((n) => { const names = named(n.state); return names && <Callout key={n.state} tone={n.tone}><span className="font-medium">{n.title(names)}</span>{t.sep}{n.body}</Callout> })}</>
 }
 
 function useSaveDetection(org: string, project: string, kind: Kind) {
@@ -159,13 +147,14 @@ function PolicyDialog({ org, project, kind, policy, writable, owner, onSaved }: 
       <Segmented size="sm" aria-label={t.settingsTitle(t[kind])} className="self-start" value={group} onChange={setGroup}
         options={(['limits', 'weights', 'exceptions', 'events'] as const).map((g) => ({ value: g, label: t.settingsGroups[g] }))} />
       {group === 'limits' && <>
-        <Field label={t.banScope} htmlFor={id('ban_scope')} hint={owner ? undefined : t.ownerOnly} error={errorOf('ban_scope')}>
+        {/* A preview's bans never leave it, so there is nothing to choose. */}
+        {kind === 'production' && <Field label={t.banScope} htmlFor={id('ban_scope')} hint={owner ? undefined : t.ownerOnly} error={errorOf('ban_scope')}>
           <NativeSelect id={id('ban_scope')} value={form.ban_scope} disabled={!writable || (!owner && policy.ban_scope === 'organization')} onChange={(e) => update({ ban_scope: e.target.value as DetectionForm['ban_scope'] })}>
             <option value="environment">{t.scopes.environment}</option>
             <option value="project">{t.scopes.project}</option>
             <option value="organization" disabled={!owner}>{t.scopes.organization}</option>
           </NativeSelect>
-        </Field>
+        </Field>}
         {row(t.scores, <>{number('observe_score')}{number('limit_score')}{number('ban_score')}</>)}
         {row(t.durations, <>{number('ban_minutes')}{number('repeat_ban_minutes')}{number('max_ban_minutes')}</>)}
         <div className="flex flex-col gap-2">

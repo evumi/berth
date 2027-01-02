@@ -90,23 +90,40 @@ func (s *server) getWAFIPBlocks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// codeIPBlockLimit: the list, or what a node holds, is full.
+const codeIPBlockLimit = "ip_block_limit"
+
 type blockResult struct {
 	core.WAFIPBlock
-	// PendingNodes have not taken the change yet; UnsupportedNodes run an agent that cannot.
-	PendingNodes     []string `json:"pending_nodes,omitempty"`
-	UnsupportedNodes []string `json:"unsupported_nodes,omitempty"`
+	// InEffect: every ingress node confirmed the list and the routes with this entry.
+	InEffect bool `json:"in_effect"`
+	// PendingNodes have not taken the change yet, the list or the routes; UnsupportedNodes run an
+	// agent that cannot, UnverifiedNodes one that cannot say whether it did.
+	PendingNodes     []string            `json:"pending_nodes,omitempty"`
+	UnsupportedNodes []string            `json:"unsupported_nodes,omitempty"`
+	UnverifiedNodes  []string            `json:"unverified_nodes,omitempty"`
+	Nodes            []waf.DetectionNode `json:"nodes,omitempty"`
 }
 
 func viewBlockResult(b core.WAFIPBlock, nodes []waf.DetectionNode) blockResult {
-	out := blockResult{WAFIPBlock: b}
+	out := blockResult{WAFIPBlock: b, Nodes: nodes}
+	lifted := b.RemovedAt != nil
 	for _, n := range nodes {
 		switch n.State {
 		case waf.DetectionSyncing, waf.DetectionOffline:
 			out.PendingNodes = append(out.PendingNodes, n.Node)
+		case waf.DetectionRoutes, waf.DetectionPartial:
+			// A lifted entry needs neither the routes nor room.
+			if !lifted {
+				out.PendingNodes = append(out.PendingNodes, n.Node)
+			}
 		case waf.DetectionUnsupported:
 			out.UnsupportedNodes = append(out.UnsupportedNodes, n.Node)
+		case waf.DetectionUnverified:
+			out.UnverifiedNodes = append(out.UnverifiedNodes, n.Node)
 		}
 	}
+	out.InEffect = !lifted && len(out.PendingNodes)+len(out.UnsupportedNodes)+len(out.UnverifiedNodes) == 0 && len(nodes) > 0
 	return out
 }
 
@@ -208,8 +225,11 @@ func (s *server) createWAFIPBlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes, err := bl.AddBlock(r.Context(), o.st, b)
-	if errors.Is(err, core.ErrConflict) {
-		err = conflict("this address is blocked already in this scope, or the list is full")
+	var limit core.ErrWAFBlockLimit
+	if errors.As(err, &limit) {
+		err = &Error{Status: http.StatusConflict, Code: codeIPBlockLimit, Message: limit.Error(), Field: "address"}
+	} else if errors.Is(err, core.ErrConflict) {
+		err = conflict("this address is blocked already in this scope")
 	}
 	if err != nil {
 		s.writeError(w, r, err)
@@ -217,6 +237,11 @@ func (s *server) createWAFIPBlock(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditBlock(r, o, "ip_block_add", b, map[string]any{"permanent": b.ExpiresAt == nil, "expires_at": b.ExpiresAt, "reason": b.Reason, "confirmed": len(problems) > 0})
 	s.routesChanged(r.Context()) // a domain that bypassed the edge has to go through it now
+	// Only now: a node that has the list and not yet these routes still lets that domain's visitors
+	// past it.
+	if after, err := bl.BlockNodes(r.Context()); err == nil {
+		nodes = after
+	}
 	writeJSON(w, http.StatusCreated, viewBlockResult(*b, nodes))
 }
 

@@ -244,7 +244,7 @@ func TestConcurrentConvergeNeverRegresses(t *testing.T) {
 			t.Fatalf("%s did not end on %s", id, final)
 		}
 		for i := 1; i < len(p); i++ {
-			if versionSeq(p[i].Version) < versionSeq(p[i-1].Version) {
+			if VersionSeq(p[i].Version) < VersionSeq(p[i-1].Version) {
 				t.Fatalf("%s got %s after %s", id, p[i].Version, p[i-1].Version)
 			}
 		}

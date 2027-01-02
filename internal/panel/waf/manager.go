@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -196,6 +197,10 @@ type Manager struct {
 	wake         chan struct{}
 	ingest       chan batch
 	det          detections
+	// blocksAdded counts the entries of the IP block list, as a host that bypasses the edge may have
+	// to go through it for a new one. routed says which routes do that.
+	blocksAdded atomic.Uint64
+	routed      atomic.Pointer[blocksRouted]
 }
 type batch struct {
 	node string
@@ -630,6 +635,7 @@ func (m *Manager) Download(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, parts[1], st.ModTime(), f)
 }
 func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.EdgeInput, error) {
+	added := m.blocksAdded.Load()
 	out, err := m.c.Edge.EdgeInput(ctx, domains)
 	if err != nil {
 		return nil, err
@@ -742,6 +748,13 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 			h.AttackMode = attackMode
 		}
 		out.Hosts[d.ID] = h
+	}
+	next := out.Computed
+	out.Computed = func(version string) {
+		m.blocksComputed(added, version)
+		if next != nil {
+			next(version)
+		}
 	}
 	return out, nil
 }

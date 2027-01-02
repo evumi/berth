@@ -2,10 +2,11 @@ package core
 
 import "slices"
 
-// What becomes of a request's inspection. Everything but WAFOutcomeOK means the request had none
-// and followed its failure policy, unless its client was gone.
+// What becomes of a request's inspection. WAFOutcomePartial apart, everything but WAFOutcomeOK
+// means the request had none and followed its failure policy, unless its client was gone.
 const (
 	WAFOutcomeOK           = "ok"
+	WAFOutcomePartial      = "partial"         // its body is longer than the limit: nothing wrong with the part that was read
 	WAFOutcomeCanceled     = "client_canceled" // the client went away: nobody's fault, and no timeout
 	WAFOutcomeBufferFull   = "buffer_full"     // too many bodies being received at once
 	WAFOutcomeBodyTimeout  = "body_timeout"    // the client did not send its body in time
@@ -20,7 +21,7 @@ const (
 	WAFOutcomeNoEngine     = "no_engine"       // none is installed on the node
 )
 
-var wafOutcomes = []string{WAFOutcomeOK, WAFOutcomeCanceled, WAFOutcomeBufferFull, WAFOutcomeBodyTimeout, WAFOutcomeQueueFull, WAFOutcomeQueueTimeout,
+var wafOutcomes = []string{WAFOutcomeOK, WAFOutcomePartial, WAFOutcomeCanceled, WAFOutcomeBufferFull, WAFOutcomeBodyTimeout, WAFOutcomeQueueFull, WAFOutcomeQueueTimeout,
 	WAFOutcomeEngineWait, WAFOutcomeEngineRun, WAFOutcomeReload, WAFOutcomeRPC, WAFOutcomeProfile, WAFOutcomeError, WAFOutcomeNoEngine}
 
 // WAFOutcomes lists them in the order they are shown.

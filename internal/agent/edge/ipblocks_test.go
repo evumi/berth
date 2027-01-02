@@ -1,6 +1,9 @@
 package edge
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -136,14 +139,62 @@ func BenchmarkIPBlockMiss(b *testing.B) {
 	t.init()
 	for i := range 2000 {
 		p, _ := core.ParseWAFBlock("203.0." + string(rune('0'+i%10)) + ".0/24")
-		t.setBlock(blockKey{"env_a", p}, "org_a", "b", time.Time{})
+		t.setBlock(blockKey{"env_a", p}, "org_a", "b", time.Time{}, 0)
 	}
 	p, _ := core.ParseWAFBlock("198.51.100.1")
-	t.setBlock(blockKey{"env_a", p}, "org_a", "c", time.Time{})
+	t.setBlock(blockKey{"env_a", p}, "org_a", "c", time.Time{}, 0)
 	g := &hostGuard{org: "org_a", project: "prj_a", env: "env_a"}
 	a, now := p.Addr().Next(), time.Now()
 	b.ReportAllocs()
 	for b.Loop() {
 		t.checkBlock(g, a, now)
+	}
+}
+
+// A block acts before the WAF and the cache, and needs neither: the CRS mode, a plugin that is
+// down and an answer that is stored already make no difference. A host that comes later, or that
+// did not pass the edge before, meets the list with its first request.
+func TestIPBlockWithEveryWAFMode(t *testing.T) {
+	profile := func(mode string) []byte {
+		if mode == "" {
+			return nil
+		}
+		p, s := core.DefaultWAFPlatform(), core.DefaultWAFSettings()
+		p.Enabled, s.Production.Enabled, s.Production.Mode = true, true, mode
+		b, _ := json.Marshal(core.EffectiveWAF(p, s, core.EnvProduction, nil))
+		return b
+	}
+	for _, mode := range []string{"", "log", "block"} {
+		for _, down := range []bool{false, true} {
+			t.Run(fmt.Sprintf("mode %q, plugin down %v", mode, down), func(t *testing.T) {
+				app := publicApp("public, max-age=600")
+				cfg := Config{Transport: handlerTransport{app}, CacheDir: filepath.Join(t.TempDir(), "cache")}
+				if !down {
+					cfg.WAF = &fakeWAF{action: "allow"}
+				}
+				f := newDetFixture(t, cfg)
+				f.block(1, wireBlock("b", "prj_a", "org_a", attacker, 0))
+				f.apply(detHost{rateHost: hostA, project: "prj_a", mod: func(h *agentpb.EdgeHost) {
+					h.Deployment = &agentpb.EdgeDeployment{DeploymentId: "dep_1"}
+					h.WafProfileJson = profile(mode)
+				}})
+				get := func(client string) *httptest.ResponseRecorder {
+					return f.send(call{host: hostA.host, client: client, path: "/a.txt"})
+				}
+				if w := get(attacker); w.Code != 403 || app.count.Load() != 0 {
+					t.Fatalf("first request: %d, %d reached the application", w.Code, app.count.Load())
+				}
+				if w := get("198.51.100.9"); w.Code != 200 {
+					t.Fatalf("another visitor: %d", w.Code)
+				}
+				(&fixture{t: t, edge: f.srv}).settle()
+				if w := get("198.51.100.9"); w.Header().Get(CacheHeader) != "HIT" {
+					t.Fatalf("not from the cache: %q", w.Header().Get(CacheHeader))
+				}
+				if w := get(attacker); w.Code != 403 {
+					t.Fatalf("a stored answer: %d", w.Code)
+				}
+			})
+		}
 	}
 }

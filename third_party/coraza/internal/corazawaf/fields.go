@@ -25,6 +25,10 @@ type transformedFields struct {
 	failed bool // a transformation reported an error: the rule takes the usual way, which logs it
 }
 
+// The RULE collection is not filled: upstream writes the number, the severity and the expanded
+// message of every rule it looks at, also of those that do not match. No rule of Berth reads them
+// (wafengine.TestNoRuleReadsRULE), and it took a tenth of the time of an inspection.
+
 // fixedDuringPhase are the collections no rule or action changes while a phase is evaluated.
 func fixedDuringPhase(v variables.RuleVariable) bool {
 	switch v {

@@ -1,39 +1,43 @@
 package wafengine
 
 import (
-	"io/fs"
 	"math/rand"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"unicode"
 
-	coreruleset "github.com/corazawaf/coraza-coreruleset/v4"
+	"github.com/corazawaf/coraza/v3/experimental/plugins"
 )
 
-// crsPatterns are the patterns of every @rx rule in the core rule set.
+var compiledPatterns sync.Map
+
+func init() {
+	plugins.SetRxFilter(func(p string) func(string) bool {
+		compiledPatterns.Store(p, true)
+		return rxFilter(p)
+	})
+}
+
+// crsPatterns are the patterns of every @rx rule in the core rule set, as Coraza compiles them.
 func crsPatterns(t testing.TB) []string {
 	t.Helper()
-	op := regexp.MustCompile(`"!?@rx ((?:[^"\\]|\\.)*)"`)
-	seen := map[string]bool{}
+	p := testProfile()
+	p.Paranoia = 4
+	if _, err := compile(p); err != nil {
+		t.Fatal(err)
+	}
 	var out []string
-	err := fs.WalkDir(coreruleset.FS, ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".conf") {
-			return err
-		}
-		b, err := fs.ReadFile(coreruleset.FS, p)
-		for _, m := range op.FindAllStringSubmatch(string(b), -1) {
-			if x := "(?sm)" + strings.ReplaceAll(m[1], `\"`, `"`); !seen[x] && !strings.Contains(x, "%{") && !matchesBytes(x) {
-				seen[x] = true
-				out = append(out, x)
-			}
-		}
-		return err
+	compiledPatterns.Range(func(k, _ any) bool {
+		out = append(out, k.(string))
+		return true
 	})
-	if err != nil || len(out) < 150 {
-		t.Fatalf("%d patterns, %v", len(out), err)
+	slices.Sort(out)
+	if len(out) < 150 {
+		t.Fatalf("%d patterns", len(out))
 	}
 	return out
 }

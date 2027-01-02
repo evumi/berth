@@ -152,10 +152,12 @@ type conn struct {
 	// sendStuck: a send to the agent did not finish in time and the stream was cancelled for
 	// it (send). The agent stopped reading: a drop, though the panel ended the stream.
 	sendStuck atomic.Bool
-	mu        sync.Mutex // grpc streams forbid concurrent Send
-	stream    agentpb.AgentService_ConnectServer
-	done      chan struct{}
-	cancel    context.CancelFunc
+	// routesSent and routesConfirmed are versions of ApplyRoutes on this connection (Registry.mu).
+	routesSent, routesConfirmed string
+	mu                          sync.Mutex // grpc streams forbid concurrent Send
+	stream                      agentpb.AgentService_ConnectServer
+	done                        chan struct{}
+	cancel                      context.CancelFunc
 
 	// Panel endpoints the agent has (Hello, then each successful push).
 	pushMu      sync.Mutex
@@ -1018,6 +1020,7 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 				return nil, ErrSandboxesUnsupported
 			}
 		}
+		r.noteRoutes(c, cmd.GetRoutes(), nil)
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {
 				return nil, errors.New("database query delivery unknown")
@@ -1039,6 +1042,7 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		select {
 		case res := <-ch:
+			r.noteRoutes(c, cmd.GetRoutes(), res)
 			// The agent restarts a second after this answer, unless it already runs that
 			// version (then only its builder was replaced). One that does not close its stream
 			// first is told from a drop by this note (takeRestart).
@@ -1071,6 +1075,32 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 				"node", nodeID, "request_id", cmd.RequestId)
 		}
 	}
+}
+
+// noteRoutes keeps what RoutesConfirmed answers. res is nil when msg is about to be sent.
+func (r *Registry) noteRoutes(c *conn, msg *agentpb.ApplyRoutes, res *agentpb.CommandResult) {
+	if msg == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if res == nil {
+		c.routesSent = msg.GetVersion()
+	} else if rr := res.GetRoutes(); res.GetOk() && (rr == nil || rr.GetConfirmed() && rr.GetVersion() == msg.GetVersion()) {
+		c.routesConfirmed = msg.GetVersion()
+	}
+}
+
+// RoutesConfirmed returns the version of the routes the node confirmed on its connection, and
+// whether it is the last one it was sent.
+func (r *Registry) RoutesConfirmed(nodeID string) (version string, current bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil {
+		return "", false
+	}
+	return c.routesConfirmed, c.routesConfirmed != "" && c.routesConfirmed == c.routesSent
 }
 
 // waitConn returns the node's connection, waiting up to the grace period for one.

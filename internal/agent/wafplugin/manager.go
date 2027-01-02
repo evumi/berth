@@ -358,7 +358,7 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	m.status.RejectedProfiles = result.Failed
 	m.mu.Unlock()
 	if len(result.Failed) > 0 {
-		return fmt.Errorf("%d of %d WAF profiles rejected", len(result.Failed), len(ps))
+		return fmt.Errorf("%d of %d WAF profiles rejected: %s", len(result.Failed), len(ps), result.Failed[0].Reason)
 	}
 	return nil
 }
@@ -510,6 +510,12 @@ func (m *Manager) CountRuleHit(action string) {
 	case "log":
 		m.logged.Add(1)
 	}
+}
+
+// CountKnownVerdict counts a request whose verdict the edge remembered.
+func (m *Manager) CountKnownVerdict(action string) {
+	m.inspections.Add(1)
+	m.CountRuleHit(action)
 }
 
 // eventMergeWindow is how long a queued event keeps absorbing the same hit: a scanner sending

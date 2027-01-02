@@ -74,19 +74,23 @@ type WAFSignalSpec struct {
 	// WAFDetectionPolicy.MinErrorPercent: a busy API client always has a few.
 	Weak bool
 	// Context adds to a client's own strong signals and is none itself: it counts neither as a
-	// reason nor as one of the kinds a ban needs.
+	// reason nor as one of the kinds a ban needs, and it is not counted towards a ban at all.
 	Context bool
+	// Evidence is what an attack looks like and a crowd behind one address does not. Without enough
+	// of it (WAFBanEvidencePercent) nothing else bans, alone or added up.
+	Evidence bool
+	// Content evidence is a rule's opinion of a text, and can be wrong the same way every time.
+	Content bool
 }
 
 var wafSignalSpecs = []WAFSignalSpec{
-	{Kind: WAFSignalCRS, Weight: 12, Cap: 80},
-	{Kind: WAFSignalSSRF, Weight: 12, Cap: 80},
-	{Kind: WAFSignalProbe, Weight: 8, Cap: 80},
-	{Kind: WAFSignalMethod, Weight: 6, Cap: 30},
+	{Kind: WAFSignalCRS, Weight: 12, Cap: 80, Evidence: true, Content: true},
+	{Kind: WAFSignalSSRF, Weight: 12, Cap: 80, Evidence: true, Content: true},
+	{Kind: WAFSignalProbe, Weight: 8, Cap: 80, Evidence: true},
+	{Kind: WAFSignalMethod, Weight: 6, Cap: 30, Evidence: true},
 	{Kind: WAFSignalRateLimited, Weight: 2, Cap: 30},
 	{Kind: WAFSignalAuth, Weight: 2, Cap: 40, Weak: true},
 	{Kind: WAFSignalNotFound, Weight: 1, Cap: 30, Weak: true},
-	// Never enough for a ban: one needs a signal the edge saw itself, whatever the scores are.
 	{Kind: WAFSignalApp, Weight: 2, Cap: 80},
 	{Kind: WAFSignalRoutes, Weight: 2, Cap: 45, Weak: true},
 	{Kind: WAFSignalGroup, Weight: 15, Cap: 15, Context: true},
@@ -109,6 +113,19 @@ const WAFStrongPercent = 40
 // WAFDayStrongPercent is the same for the 24-hour window: much more goes wrong in a day behind one
 // address than in an hour.
 const WAFDayStrongPercent = 80
+
+// What a ban needs of evidence, besides its score: this share of the limit score, from at least so
+// many requests. Two webhooks that merely look like an attack are neither, whatever else goes
+// wrong behind the address they come from.
+const (
+	WAFBanEvidencePercent  = 50
+	WAFBanEvidenceRequests = 4
+	// Content evidence counts for a limit or a ban when it went for so many different things (a path and what was
+	// tried there), or was so much of everything the address sent: an application that posts the
+	// same text again and again, which a rule mistakes for SQL, is neither.
+	WAFBanTargets       = 3
+	WAFBanAttackPercent = 50
+)
 
 // Bounds of a detection policy.
 const (
@@ -300,14 +317,22 @@ type WAFDetectionProfile struct {
 	WAFDetectionPolicy
 }
 
+// WAFDetectionFor is the policy that applies to an environment kind. What happens in a preview
+// stays there: anybody with a pull request can make one answer as they like, so its bans never
+// cover another environment, whatever its settings say.
+func WAFDetectionFor(s WAFSettings, kind EnvKind) WAFDetectionPolicy {
+	if kind == EnvProduction {
+		return s.Production.Detection.Normalized()
+	}
+	p := s.Previews.Detection.Normalized()
+	p.BanScope = WAFBanEnvironment
+	return p
+}
+
 // EffectiveWAFDetection is the policy of an environment kind, whatever the WAF's own switches
 // say. Nil when it is off.
 func EffectiveWAFDetection(s WAFSettings, kind EnvKind, projectID string) *WAFDetectionProfile {
-	e := s.Previews
-	if kind == EnvProduction {
-		e = s.Production
-	}
-	p := e.Detection.Normalized()
+	p := WAFDetectionFor(s, kind)
 	if p.Mode == WAFDetectOff || p.Validate() != nil {
 		return nil
 	}
@@ -320,13 +345,9 @@ func EdgeWAFDetection(s WAFSettings, kind EnvKind, projectID string) *WAFDetecti
 	if p := EffectiveWAFDetection(s, kind, projectID); p != nil {
 		return p
 	}
-	e := s.Previews
-	if kind == EnvProduction {
-		e = s.Production
-	}
 	off := DefaultWAFDetection()
 	off.Mode = WAFDetectOff
-	for _, a := range e.Detection.Normalized().AllowIPs {
+	for _, a := range WAFDetectionFor(s, kind).AllowIPs {
 		if _, err := ParseIPOrPrefix(a); err == nil && len(off.AllowIPs) < WAFMaxAllowIPs {
 			off.AllowIPs = append(off.AllowIPs, a)
 		}
@@ -398,7 +419,10 @@ type WAFDetectionSignal struct {
 // WAFDetection is one episode of one client in one environment: it starts at the first level the
 // client reaches and is updated in place as it climbs. A detection that reached ban is the ban.
 type WAFDetection struct {
-	ID            string `json:"id"`
+	ID string `json:"id"`
+	// Rev grows with every change the node makes to the detection, so that an older state never
+	// replaces a newer one. 0: from an agent that does not count.
+	Rev           uint32 `json:"rev,omitempty"`
 	OrgID         string `json:"org_id"`
 	ProjectID     string `json:"project_id"`
 	EnvironmentID string `json:"environment_id"`
@@ -446,7 +470,7 @@ type WAFDetectionFilter struct {
 }
 
 // WAFDetectionReport is what a node sends up (AgentMessage.waf_detections_json). Detections are
-// repeated until the panel has answered for their ID; Hits are differences, sent once.
+// repeated until the panel has answered for their ID and Rev; Hits are differences, sent once.
 type WAFDetectionReport struct {
 	// SentAt is the node's clock when it sent this, which tells the panel how far it is off.
 	SentAt     time.Time      `json:"sent_at"`

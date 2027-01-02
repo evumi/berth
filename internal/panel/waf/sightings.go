@@ -40,7 +40,8 @@ func (m *Manager) supportsGroups(node string) bool {
 }
 
 // takeSightings checks what a node saw against the organization's data, and has the others told.
-func (m *Manager) takeSightings(ctx context.Context, from string, rs []core.WAFSighting) {
+// skew is how far the node's clock is behind.
+func (m *Manager) takeSightings(ctx context.Context, from string, rs []core.WAFSighting, skew time.Duration) {
 	if len(rs) == 0 {
 		return
 	}
@@ -48,7 +49,10 @@ func (m *Manager) takeSightings(ctx context.Context, from string, rs []core.WAFS
 	known := map[[3]string]bool{}
 	var pass []core.WAFSighting
 	for _, r := range rs {
-		if !r.Valid(now) {
+		if r.At = r.At.Add(skew).UTC(); r.At.After(now) {
+			r.At = now.UTC()
+		}
+		if !r.Valid(now) && !r.ValidTally(now) {
 			continue
 		}
 		k := [3]string{r.OrgID, r.ProjectID, r.EnvironmentID}
@@ -69,9 +73,15 @@ func (m *Manager) takeSightings(ctx context.Context, from string, rs []core.WAFS
 		d.groups = map[groupKey]map[string]sighting{}
 	}
 	for _, r := range pass {
+		if r.Class == core.WAFScanTally {
+			continue // only the nodes count those
+		}
 		k := groupKey{r.OrgID, r.ProjectID, r.Class}
 		g := d.groups[k]
 		if g == nil {
+			if len(d.groups) >= maxPanelGroups && now.Sub(d.swept) >= time.Minute {
+				d.sweepGroups()
+			}
 			if len(d.groups) >= maxPanelGroups {
 				continue
 			}
@@ -88,17 +98,32 @@ func (m *Manager) takeSightings(ctx context.Context, from string, rs []core.WAFS
 						oldest = c
 					}
 				}
+				if r.At.Before(g[oldest].At) {
+					continue // late news of somebody who would be the first to go
+				}
 				delete(g, oldest)
 			}
 		}
-		if s.WAFSighting = r; !slices.Contains(s.nodes, from) && len(s.nodes) < 64 {
+		// News may overtake each other: the times only ever spread.
+		if r.At.Before(s.first) {
+			s.first = r.At
+		}
+		if !ok || r.At.After(s.At) {
+			s.WAFSighting = r
+		}
+		if !slices.Contains(s.nodes, from) && len(s.nodes) < 64 {
 			s.nodes = append(slices.Clone(s.nodes), from)
 		}
 		g[r.Client] = s
 	}
 	for id, nb := range d.nodes {
 		if id != from && m.supportsGroups(id) {
-			nb.sightings = append(nb.sightings, pass...)
+			for _, r := range pass {
+				// Tallies wait for their node too, but leave room for the groups.
+				if r.Class != core.WAFScanTally || len(nb.sightings) < maxPendingSightings/2 {
+					nb.sightings = append(nb.sightings, r)
+				}
+			}
 			nb.sightings = nb.sightings[max(len(nb.sightings)-maxPendingSightings, 0):]
 		}
 	}
@@ -106,20 +131,32 @@ func (m *Manager) takeSightings(ctx context.Context, from string, rs []core.WAFS
 
 // sightings lists the last day's, and forgets what is older. The caller holds mu.
 func (d *detections) sightings() (out []core.WAFSighting) {
+	d.sweepGroups()
+	for _, g := range d.groups {
+		for _, s := range g {
+			if len(out) < maxPendingSightings {
+				out = append(out, s.WAFSighting)
+			}
+		}
+	}
+	return out
+}
+
+// sweepGroups forgets what is older than a day, so that it does not keep new groups out. The
+// caller holds mu.
+func (d *detections) sweepGroups() {
 	now := d.now()
+	d.swept = now
 	for k, g := range d.groups {
 		for c, s := range g {
 			if now.Sub(s.At) >= core.WAFGroupWindow {
 				delete(g, c)
-			} else if len(out) < maxPendingSightings {
-				out = append(out, s.WAFSighting)
 			}
 		}
 		if len(g) == 0 {
 			delete(d.groups, k)
 		}
 	}
-	return out
 }
 
 // pushSightings tells a node what it has not been told. The caller holds nb.send.
@@ -133,10 +170,19 @@ func (m *Manager) pushSightings(ctx context.Context, node string, nb *nodeBans) 
 			return
 		}
 		b, err := json.Marshal(rs)
+		for err == nil && len(b) > core.WAFMaxSightingBytes && len(rs) > 1 {
+			rs = rs[:len(rs)/2]
+			b, err = json.Marshal(rs)
+		}
 		if err == nil {
 			cctx, cancel := context.WithTimeout(ctx, banPushTimeout)
-			_, err = m.c.Agents.Send(cctx, node, &agentpb.PanelMessage{RequestId: ids.New("req_"), Cmd: &agentpb.PanelMessage_WafSightingsJson{WafSightingsJson: b}})
+			var res *agentpb.CommandResult
+			res, err = m.c.Agents.Send(cctx, node, &agentpb.PanelMessage{RequestId: ids.New("req_"), Cmd: &agentpb.PanelMessage_WafSightingsJson{WafSightingsJson: b}})
 			cancel()
+			if err == nil && !res.GetOk() {
+				// It will not take them another time either; the rest still goes.
+				slog.Warn("waf: a node refused sightings", "node", node, "count", len(rs), "err", res.GetError())
+			}
 		}
 		if err != nil {
 			slog.Debug("waf: sightings did not reach a node", "node", node, "err", err)

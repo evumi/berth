@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -148,16 +149,16 @@ func TestWAFOutcomesInTheQueue(t *testing.T) {
 func TestLargeBodiesLeaveAPlaceForSmallRequests(t *testing.T) {
 	f := &capacityWAF{capacity: 2, entered: make(chan struct{}, 8), release: make(chan struct{})}
 	srv, _, _ := wafHost(t, f, "closed")
-	big, refused := srv.acquireWAFSlot(context.Background(), wafLargeBody)
+	big, refused := srv.acquireWAFSlot(context.Background(), netip.Addr{}, wafLargeBody)
 	if refused != "" {
 		t.Fatal(refused)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, refused := srv.acquireWAFSlot(ctx, 100<<10); refused != core.WAFOutcomeQueueTimeout {
+	if _, refused := srv.acquireWAFSlot(ctx, netip.Addr{}, 100<<10); refused != core.WAFOutcomeQueueTimeout {
 		t.Fatalf("a second large body: %q", refused)
 	}
-	small, refused := srv.acquireWAFSlot(context.Background(), 200)
+	small, refused := srv.acquireWAFSlot(context.Background(), netip.Addr{}, 200)
 	if refused != "" {
 		t.Fatalf("a small request was kept out: %s", refused)
 	}

@@ -80,6 +80,10 @@ func (s *orgStore) PutWAFDetection(ctx context.Context, d core.WAFDetection) err
 		if old != nil && old.ReleasedAt != nil {
 			d.ReleasedAt, d.ReleasedBy = old.ReleasedAt, old.ReleasedBy
 		}
+		// Reports overtake each other, and there may be a second panel: the newer state stays.
+		if old != nil && d.Rev < old.Rev {
+			return nil
+		}
 		d.Blocked = 0
 		b, err := json.Marshal(d)
 		if err != nil {

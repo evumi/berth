@@ -1114,10 +1114,12 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if !running {
 			return &agentpb.CommandResult{Error: "the edge proxy is not running on this node"}
 		}
-		if err := e.SetBans(c.WafBans); err != nil {
-			return &agentpb.CommandResult{Error: err.Error()}
+		held, err := e.ApplyBans(c.WafBans)
+		res := &agentpb.CommandResult{Ok: err == nil, Result: &agentpb.CommandResult_WafBans{WafBans: held}}
+		if err != nil {
+			res.Error = err.Error()
 		}
-		return ok()
+		return res
 	case *agentpb.PanelMessage_WafAppEventsJson:
 		d.routeMu.Lock()
 		e, running := d.edge.(appEventApplier)

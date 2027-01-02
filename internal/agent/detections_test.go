@@ -93,7 +93,10 @@ type banEdge struct {
 	err error
 }
 
-func (b *banEdge) SetBans(m *agentpb.SetWAFBans) error { b.got = m; return b.err }
+func (b *banEdge) ApplyBans(m *agentpb.SetWAFBans) (*agentpb.WAFBansResult, error) {
+	b.got = m
+	return &agentpb.WAFBansResult{Seq: m.Seq, Refused: 3}, b.err
+}
 
 type appEventEdge struct {
 	EdgeApplier
@@ -121,7 +124,7 @@ func TestBanCommand(t *testing.T) {
 	}{"applied": {&banEdge{}, true}, "out of step": {&banEdge{err: edge.ErrBansOutOfSync}, false}, "no edge": {nil, false}} {
 		d := &dispatcher{edge: c.edge}
 		res := d.run(context.Background(), "r1", msg)
-		if res.GetOk() != c.ok || !c.ok && res.GetError() == "" {
+		if res.GetOk() != c.ok || !c.ok && res.GetError() == "" || c.edge != nil && res.GetWafBans().GetRefused() != 3 {
 			t.Errorf("%s: %+v", name, res)
 		}
 	}

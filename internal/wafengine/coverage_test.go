@@ -131,7 +131,7 @@ func TestAPICompat(t *testing.T) {
 			{name: "POST text/plain", method: "POST", uri: "/api/echo", body: "hello world", headers: map[string]string{"Content-Type": "text/plain"}, want: want},
 			{name: "POST octet-stream", method: "POST", uri: "/api/blob", body: "\x01\x02\x03abc", headers: map[string]string{"Content-Type": "application/octet-stream"}, want: want},
 			{name: "POST ndjson", method: "POST", uri: "/api/bulk", body: `{"a":1}`, headers: map[string]string{"Content-Type": "application/x-ndjson"}, want: want},
-			{name: "POST json:api with charset", method: "POST", uri: "/api/items", body: json, headers: map[string]string{"Content-Type": "application/vnd.api+json; charset=utf-8"}, want: want},
+			{name: "POST json:api with charset", method: "POST", uri: "/api/items", body: json, headers: map[string]string{"Content-Type": "application/vnd.api+json; charset=utf-8"}, want: "allow"}, // since CRS 4.30
 			{name: "PATCH merge-patch", method: "PATCH", uri: "/api/items/1", body: json, headers: map[string]string{"Content-Type": "application/merge-patch+json"}, want: want},
 		}
 	}

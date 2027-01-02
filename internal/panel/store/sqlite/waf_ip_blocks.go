@@ -131,7 +131,7 @@ func (s *orgStore) CreateWAFIPBlock(ctx context.Context, b *core.WAFIPBlock) err
 			return fmt.Errorf("%s is blocked already: %w", b.Address, core.ErrConflict)
 		}
 		if all >= core.WAFMaxOrgBlocks {
-			return fmt.Errorf("at most %d IP blocks can be in force: %w", core.WAFMaxOrgBlocks, core.ErrConflict)
+			return core.ErrWAFBlockLimit{Limit: core.WAFMaxOrgBlocks}
 		}
 		null := func(v string) any {
 			if v == "" {

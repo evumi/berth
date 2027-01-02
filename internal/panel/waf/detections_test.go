@@ -31,6 +31,9 @@ type testNode struct {
 	// noBlocks: one with it that does not know the IP block list yet.
 	noBlocks bool
 	noGroups bool // one that does not take what other nodes saw
+	// okOnly: an agent that answers ok to a ban list and nothing more, and knows no revisions.
+	okOnly bool
+	refuse uint32 // entries it says it has no room for
 	// loseAnswer applies a push and loses the answer; twice delivers it a second time.
 	loseAnswer, twice bool
 	pushes            []*agentpb.SetWAFBans
@@ -39,14 +42,15 @@ type testNode struct {
 }
 
 type world struct {
-	t     *testing.T
-	ctx   context.Context
-	db    store.Store
-	m     *Manager
-	mu    sync.Mutex
-	nowAt time.Time
-	nodes map[string]*testNode
-	v     int
+	onSightings func([]byte)
+	t           *testing.T
+	ctx         context.Context
+	db          store.Store
+	m           *Manager
+	mu          sync.Mutex
+	nowAt       time.Time
+	nodes       map[string]*testNode
+	v           int
 }
 
 func (w *world) now() time.Time { w.mu.Lock(); defer w.mu.Unlock(); return w.nowAt }
@@ -84,6 +88,9 @@ func (w *world) Send(_ context.Context, id string, m *agentpb.PanelMessage) (*ag
 	if b := m.GetWafSightingsJson(); b != nil {
 		w.mu.Lock()
 		n.sightings++
+		if w.onSightings != nil {
+			w.onSightings(b)
+		}
 		w.mu.Unlock()
 		if err := n.srv.ApplySightings(b); err != nil {
 			return &agentpb.CommandResult{Error: err.Error()}, nil
@@ -100,18 +107,30 @@ func (w *world) Send(_ context.Context, id string, m *agentpb.PanelMessage) (*ag
 	w.mu.Lock()
 	n.pushes = append(n.pushes, b)
 	w.mu.Unlock()
-	err := n.srv.SetBans(b)
+	if n.okOnly {
+		b = &agentpb.SetWAFBans{Epoch: b.Epoch, Base: b.Base, Seq: b.Seq, Full: b.Full, Bans: b.Bans, Confirmed: b.Confirmed}
+	}
+	held, err := n.srv.ApplyBans(b)
 	if n.twice && err == nil {
-		err = n.srv.SetBans(b)
+		held, err = n.srv.ApplyBans(b)
+	}
+	if n.okOnly {
+		held = nil
+	} else {
+		held.Refused += n.refuse
 	}
 	if n.loseAnswer {
 		n.loseAnswer = false
 		return nil, errors.New("stream ended")
 	}
-	if err != nil {
-		return &agentpb.CommandResult{Error: err.Error()}, nil
+	res := &agentpb.CommandResult{Ok: err == nil}
+	if held != nil {
+		res.Result = &agentpb.CommandResult_WafBans{WafBans: held}
 	}
-	return &agentpb.CommandResult{Ok: true}, nil
+	if err != nil {
+		res.Error = err.Error()
+	}
+	return res, nil
 }
 
 type appTransport struct{}
@@ -704,18 +723,19 @@ func TestNodeListIsStable(t *testing.T) {
 		d.bans[k] = core.WAFDetection{ID: k.client, Level: core.WAFLevelBan, ExpiresAt: &until}
 	}
 	nb := d.node("n")
-	first := d.nodeList(nb, now)
+	first, omitted := d.nodeList(nb, now)
 	for _, k := range first {
 		nb.sent[k] = sentBan{k.client, until}
 	}
 	d.bans[banKey{"aaa", "new"}] = core.WAFDetection{ID: "new", Level: core.WAFLevelBan, ExpiresAt: &until}
-	for _, k := range d.nodeList(nb, now) {
+	again, _ := d.nodeList(nb, now)
+	for _, k := range again {
 		if _, had := nb.sent[k]; !had {
 			t.Fatalf("%v replaces one the node has", k)
 		}
 	}
-	if len(first) != core.WAFMaxNodeBans {
-		t.Fatal(len(first))
+	if len(first) != core.WAFMaxNodeBans || omitted != 50 {
+		t.Fatal(len(first), omitted)
 	}
 }
 

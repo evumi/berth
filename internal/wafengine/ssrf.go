@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -37,12 +38,22 @@ const (
 	ssrfEncoded
 	ssrfScheme
 	ssrfCallback
+	ssrfInside // private, but not this computer's own address written plainly
 )
 
-var ssrfBits = map[string]int{"metadata": ssrfMetadata, "private": ssrfPrivate, "encoded": ssrfEncoded, "scheme": ssrfScheme, "callback": ssrfCallback}
+var ssrfBits = map[string]int{"metadata": ssrfMetadata, "private": ssrfPrivate, "encoded": ssrfEncoded, "scheme": ssrfScheme, "callback": ssrfCallback, "inside": ssrfInside}
 
-// ssrfDirectives are the rules, as they record or as they refuse. An OAuth redirect address is
-// for the visitor's own browser, and localhost is right there.
+// oauthEndpoint are the paths an OAuth server reads a redirect address on (RFC 6749, 7591, 8414).
+const oauthEndpoint = `(?i)^(?:/[a-z0-9._~-]+)*/(?:authorize|authorization|oauth2?/(?:auth|token|register|revoke|par)|connect/(?:token|register)|token|register)/?$`
+
+// oauthRedirects names exactly the fields these requests carry the address in.
+const oauthRedirects = `ARGS:/^(?:json\.)?redirect_uri(?:s\.[0-9]+)?$/`
+
+// ssrfDirectives are the rules, as they record or as they refuse. One thing is let through: a
+// command line tool signs in with http://localhost as its redirect address (RFC 8252), which the
+// visitor's own browser opens and no server does. Only there: on an OAuth endpoint, by GET or
+// POST, in the field for it, and only this computer's own address in its plain form. Another
+// service inside, or the same field on another path, is recorded like any URL.
 func ssrfDirectives(mode string) string {
 	action := "pass"
 	switch mode {
@@ -52,15 +63,14 @@ func ssrfDirectives(mode string) string {
 		action = "deny,status:403"
 	}
 	var b strings.Builder
+	fmt.Fprintf(&b, "SecRule %s \"@berthSSRF inside\" \"id:10905,phase:2,t:none,pass,nolog,setvar:tx.redirect_inside=1\"\n", oauthRedirects)
+	fmt.Fprintf(&b, "SecRule REQUEST_METHOD \"@rx ^(?:GET|POST)$\" \"id:10906,phase:2,t:none,pass,nolog,chain\"\nSecRule REQUEST_FILENAME \"@rx %s\" \"t:none,chain\"\nSecRule &TX:redirect_inside \"@eq 0\" \"t:none,ctl:ruleRemoveTargetById=%d;%s\"\n",
+		oauthEndpoint, core.WAFRuleSSRFPrivate, oauthRedirects)
 	for _, r := range []struct {
 		id   int
 		kind string
 	}{{core.WAFRuleSSRFMetadata, "metadata"}, {core.WAFRuleSSRFPrivate, "private"}, {core.WAFRuleSSRFEncoded, "encoded"}, {core.WAFRuleSSRFScheme, "scheme"}, {core.WAFRuleSSRFCallback, "callback"}} {
-		target := "ARGS"
-		if r.kind == "private" || r.kind == "encoded" {
-			target = "ARGS|!ARGS:/redirect_ur[il]/"
-		}
-		fmt.Fprintf(&b, "SecRule %s \"@berthSSRF %s\" \"id:%d,phase:2,t:none,%s,nolog,tag:'attack-ssrf'\"\n", target, r.kind, r.id, action)
+		fmt.Fprintf(&b, "SecRule ARGS \"@berthSSRF %s\" \"id:%d,phase:2,t:none,%s,nolog,tag:'attack-ssrf'\"\n", r.kind, r.id, action)
 	}
 	return b.String()
 }
@@ -113,12 +123,26 @@ func underDomain(host string, domains []string) bool {
 // ssrfKind says what a parameter's value is, when the whole value is a URL: text that merely
 // mentions one (a prompt, a post) is not.
 func ssrfKind(v string) int {
+	kind := readSSRF(v)
+	if kind&ssrfPrivate != 0 && (kind&ssrfEncoded != 0 || !plainLoopback.MatchString(v)) {
+		kind |= ssrfInside
+	}
+	return kind
+}
+
+var plainLoopback = regexp.MustCompile(`^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?(?:[/?][^\\]*)?$`)
+
+func readSSRF(v string) int {
 	if len(v) < 5 {
 		return 0
 	}
 	// The host is at the start; what follows may be as long as the attacker likes.
-	v = strings.ToValidUTF8(v[:min(len(v), 4096)], "")
+	full := v
+	v = strings.ToValidUTF8(v[:min(len(v), ssrfRead)], "")
 	kind := urlKind(v)
+	if kind == 0 && len(full) > ssrfRead && hostUnread(v) {
+		return ssrfEncoded // http://aaaa…@10.0.0.1/: no honest URL has a host this far in
+	}
 	if kind == 0 {
 		// http://x\@host: a browser's parser reads x, curl and others host.
 		if scheme, rest, ok := strings.Cut(v, "://"); ok {
@@ -131,6 +155,27 @@ func ssrfKind(v string) int {
 		}
 	}
 	return kind
+}
+
+const ssrfRead = 4096 // how much of a value is read
+
+// hostUnread reports that v, the start of a longer value, is a URL whose host has not ended yet.
+func hostUnread(v string) bool {
+	for range 2 {
+		if d, err := url.PathUnescape(v[:strings.LastIndexByte(v+"%", '%')]); err == nil && strings.Contains(v, "%") {
+			v = d
+		}
+	}
+	scheme, rest, ok := strings.Cut(strings.TrimLeft(v, " \t\r\n"), ":")
+	scheme = strings.ToLower(strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(scheme))
+	if !ok && !strings.HasPrefix(v, "//") || ok && scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ws" && scheme != "wss" && scheme != "url" {
+		return false
+	}
+	if !ok {
+		rest = v
+	}
+	rest = strings.TrimLeft(rest, "/\\")
+	return !strings.ContainsAny(rest, "/\\?# ")
 }
 
 func urlKind(v string) int {

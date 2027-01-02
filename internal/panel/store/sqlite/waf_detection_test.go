@@ -221,3 +221,27 @@ func TestWAFStatsRequests(t *testing.T) {
 		t.Fatalf("%+v, want %+v", stats, want)
 	}
 }
+
+// An older state of a detection never replaces a newer one, whoever writes it.
+func TestWAFDetectionRevisions(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "rev", 405)
+	s := db.Org(g.org.ID)
+	d := wafDetectionFor(g, "wfd_rev", g.org.ID)
+	d.Rev = 3
+	must(t, s.PutWAFDetection(ctx, d))
+	old := d
+	old.Rev, old.Level, old.ExpiresAt = 2, core.WAFLevelObserve, nil
+	must(t, s.PutWAFDetection(ctx, old))
+	got, err := s.WAFDetection(ctx, d.ID)
+	must(t, err)
+	if got.Level != core.WAFLevelBan || got.Rev != 3 || got.ExpiresAt == nil {
+		t.Fatalf("%+v", got)
+	}
+	d.Rev, d.Score = 4, 200
+	must(t, s.PutWAFDetection(ctx, d))
+	if got, err = s.WAFDetection(ctx, d.ID); err != nil || got.Score != 200 {
+		t.Fatalf("%+v, %v", got, err)
+	}
+}

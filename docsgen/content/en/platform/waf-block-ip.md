@@ -23,13 +23,14 @@ Find it under **Active bans** and select **Release**. Automatic bans are in the 
 ## Why an address is refused {#refused}
 
 - **Private addresses, Berth servers and CDN addresses:** blocking them would break your own site.
-- **Addresses on the allow list:** the allow list wins. Remove the address there first.
+- **Addresses on the allow list:** for a block of one environment or project the allow list wins. Remove the address there first. A block of the whole organization or platform applies anyway.
 - **Very wide ranges:** they shut out too many people. Use smaller ones.
 
 ## You still see them {#still-there}
 
 - Connections that are already open (WebSocket, SSE) stay open. The next one is refused.
 - A server is shown as **not protected**: its agent is too old and enforces blocks only after an update.
+- A server is shown as **partly in force** or **routes not updated**: the block does not fully apply there yet.
 - They changed address. [Automatic bans](/docs/platform/waf-detection) handle that better.
 
 A platform administrator can block an address for every organization under **Plugins → Firewall → Blocked IPs**.

@@ -28,13 +28,13 @@ const LE = [0, 1024, 4096, 16384, 65536, -1]
 const bodies = (counts: number[], timeouts: number[] = []): WAFBodyCount[] => LE.map((le, i) => ({ le, requests: counts[i] ?? 0, timeouts: timeouts[i] ?? 0 }))
 
 export const nodeTimings = (): WAFHealthSummary => ({
-  requests: 12_840, timeouts: 37, failed_open: 41, failed_closed: 0, outcomes: { ok: 12_731, client_canceled: 68, queue_timeout: 9, engine_run: 28, rpc: 4 },
+  requests: 12_840, timeouts: 37, failed_open: 41, failed_closed: 0, outcomes: { ok: 12_719, partial: 12, client_canceled: 68, queue_timeout: 9, engine_run: 28, rpc: 4 },
   wait_ms: { p50: 0.4, p95: 3.2, p99: 11 }, run_ms: { p50: 4.1, p95: 18, p99: 42 }, total_ms: { p50: 5.2, p95: 22, p99: 48 }, bodies: bodies([9000, 2400, 900, 430, 90, 20], [4, 3, 5, 9, 10, 6]),
 })
 export const engineStats = () => ({ slots: 4, in_use: 1, waiting: 0, abandoned: 1, abandoned_total: 12, abandoned_ms: 940, abandoned_max_ms: 310, profiles: 2, configuring: false, last_configure_ms: 820, goroutines: 31, heap_bytes: 71_303_168, gc_cycles: 210, gc_pause_ms: 14, gc_cpu_percent: 1.4, cpu_seconds: 512, cpu_percent: 23 })
 
 function health(project: string, empty: boolean): WAFHealthView {
-  const base = { window_minutes: 60, outcomes: ['ok', 'client_canceled', 'buffer_full', 'body_timeout', 'queue_full', 'queue_timeout', 'engine_wait', 'engine_run', 'reload', 'rpc', 'profile', 'engine_error', 'no_engine'] }
+  const base = { window_minutes: 60, outcomes: ['ok', 'partial', 'client_canceled', 'buffer_full', 'body_timeout', 'queue_full', 'queue_timeout', 'engine_wait', 'engine_run', 'reload', 'rpc', 'profile', 'engine_error', 'no_engine'] }
   if (empty || project !== 'prj_shop') return { ...base, items: [], nodes_without_timings: [] }
   const all = nodeTimings()
   const api: WAFHealthSummary = { ...all, requests: 3_120, timeouts: 2, failed_open: 0, failed_closed: 5, outcomes: { ok: 3_113, engine_wait: 2, body_timeout: 5 }, total_ms: { p50: 7.4, p95: 31, p99: 55 }, bodies: bodies([800, 1500, 600, 200, 20, 0], [0, 0, 1, 1, 0, 0]) }

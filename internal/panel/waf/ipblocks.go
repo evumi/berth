@@ -1,17 +1,21 @@
 package waf
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -48,9 +52,11 @@ func (m *Manager) blockHits(org string) func(context.Context, string, int64) err
 }
 
 // readBlocks reads every entry in force. One that covers a trusted proxy (added to the settings
-// after it) is left out: it would close the door to everybody behind that proxy.
-func (m *Manager) readBlocks(ctx context.Context, orgs []core.Org, trusted []string, now time.Time) (map[string]core.WAFIPBlock, error) {
-	out := map[string]core.WAFIPBlock{}
+// after it) is left out: it would close the door to everybody behind that proxy. AddBlock keeps the
+// list within what a node holds; should it be longer all the same, the platform's entries and then
+// the oldest stay, and omitted says how many do not.
+func (m *Manager) readBlocks(ctx context.Context, orgs []core.Org, trusted []string, now time.Time) (out map[string]core.WAFIPBlock, omitted int, err error) {
+	var all []core.WAFIPBlock
 	stores := []store.WAFIPBlockStore{m.c.Store.System().PlatformIPBlocks()}
 	for _, o := range orgs {
 		stores = append(stores, m.c.Store.Org(o.ID))
@@ -58,15 +64,28 @@ func (m *Manager) readBlocks(ctx context.Context, orgs []core.Org, trusted []str
 	for _, st := range stores {
 		bs, err := st.WAFIPBlocks(ctx, core.WAFIPBlockFilter{ActiveAt: now, Limit: core.WAFMaxOrgBlocks})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for _, b := range bs {
-			if p, err := core.ParseWAFBlock(b.Address); err == nil && !allowed(trusted, p) && len(out) < core.WAFMaxNodeBlocks {
-				out[b.ID] = b
+			if p, err := core.ParseWAFBlock(b.Address); err == nil && !allowed(trusted, p) {
+				all = append(all, b)
 			}
 		}
 	}
-	return out, nil
+	if omitted = max(len(all)-core.WAFMaxNodeBlocks, 0); omitted > 0 {
+		slices.SortFunc(all, func(a, b core.WAFIPBlock) int {
+			if (a.OrgID == "") != (b.OrgID == "") {
+				return strings.Compare(a.OrgID, b.OrgID)
+			}
+			return cmp.Compare(a.ID, b.ID) // an ID starts with the time
+		})
+		all = all[:core.WAFMaxNodeBlocks]
+	}
+	out = make(map[string]core.WAFIPBlock, len(all))
+	for _, b := range all {
+		out[b.ID] = b
+	}
+	return out, omitted, nil
 }
 
 // blockPush adds what changed in the block list to msg and returns what the node will hold. The
@@ -86,7 +105,8 @@ func (d *detections) blockPush(nb *nodeBans, msg *agentpb.SetWAFBans, now time.T
 			msg.Bans = append(msg.Bans, wire(b))
 		}
 	}
-	for id, b := range d.blocks {
+	for _, id := range slices.Sorted(maps.Keys(d.blocks)) {
+		b := d.blocks[id]
 		if !b.Active(now) {
 			continue
 		}
@@ -96,19 +116,66 @@ func (d *detections) blockPush(nb *nodeBans, msg *agentpb.SetWAFBans, now time.T
 		}
 		w := wire(b)
 		if w.Permanent = b.ExpiresAt == nil; !w.Permanent {
-			w.TtlSeconds = uint32((b.ExpiresAt.Sub(now) + time.Second - 1) / time.Second)
+			w.TtlSeconds, w.EndUnixMs = uint32((b.ExpiresAt.Sub(now)+time.Second-1)/time.Second), b.ExpiresAt.UnixMilli()
 		}
 		msg.Bans = append(msg.Bans, w)
 	}
 	return sent
 }
 
-// BlockNodes says for every ingress node whether the block list holds there.
+// routeStates is the registry's side: the routes a node confirmed, and whether they are the newest
+// it was sent.
+type routeStates interface {
+	RoutesConfirmed(nodeID string) (version string, current bool)
+}
+
+// blocksRouted: routes from version on cover the first added entries of the list.
+type blocksRouted struct {
+	added   uint64
+	version string
+}
+
+func (m *Manager) blocksComputed(added uint64, version string) {
+	for {
+		old := m.routed.Load()
+		if old != nil && old.added >= added || m.routed.CompareAndSwap(old, &blocksRouted{added, version}) {
+			return
+		}
+	}
+}
+
+// blocksCovered reports whether the routes of that version were computed with every entry. Not
+// "computed": they may not have been sent.
+func (m *Manager) blocksCovered(version string) bool {
+	added := m.blocksAdded.Load()
+	if added == 0 {
+		return true
+	}
+	r := m.routed.Load()
+	return r != nil && r.added >= added && routing.VersionSeq(version) >= routing.VersionSeq(r.version)
+}
+
+// BlockNodes says for every ingress node whether the block list holds there. The list alone is not
+// enough: a host that bypassed the edge is only covered once the node runs the routes that changed
+// it, so "ok" takes both.
 func (m *Manager) BlockNodes(ctx context.Context) ([]DetectionNode, error) {
 	nodes, err := m.DetectionNodes(ctx)
-	for i, n := range nodes {
-		if (n.State == DetectionOK || n.State == DetectionSyncing) && !m.supportsBlocks(n.Node) {
-			nodes[i].State = DetectionUnsupported
+	rs, known := m.c.Agents.(routeStates)
+	for i := range nodes {
+		n := &nodes[i]
+		if n.State == DetectionOffline || n.State == DetectionUnsupported {
+			continue
+		}
+		if !m.supportsBlocks(n.Node) {
+			*n = DetectionNode{Node: n.Node, State: DetectionUnsupported}
+			continue
+		}
+		if !known {
+			continue
+		}
+		var current bool
+		if n.RouteVersion, current = rs.RoutesConfirmed(n.Node); n.State == DetectionOK && !(current && m.blocksCovered(n.RouteVersion)) {
+			n.State = DetectionRoutes
 		}
 	}
 	return nodes, err
@@ -182,8 +249,8 @@ func (m *Manager) CheckBlock(ctx context.Context, b *core.WAFIPBlock, self netip
 	return out, nil
 }
 
-// allowLists are the allow lists of the environments b is for. An organization's block passes
-// over those of its projects: they open it again for themselves.
+// allowLists are the allow lists of the environments b is for. An organization's block has none: a
+// project's list does not open it.
 func (m *Manager) allowLists(ctx context.Context, b *core.WAFIPBlock) ([][]string, error) {
 	if b.ProjectID == "" {
 		return nil, nil
@@ -203,15 +270,41 @@ func (m *Manager) allowLists(ctx context.Context, b *core.WAFIPBlock) ([][]strin
 	return [][]string{detectionPolicy(s, env.Kind).AllowIPs}, nil
 }
 
-// AddBlock stores an entry and tells the nodes. nodes are their states afterwards.
+// roomForBlock refuses an entry that the nodes would not hold. The last WAFMaxOrgBlocks places are
+// the platform's: tenants cannot use up what protects everybody.
+func (m *Manager) roomForBlock(b *core.WAFIPBlock) error {
+	m.det.mu.Lock()
+	defer m.det.mu.Unlock()
+	limit := core.WAFMaxNodeBlocks
+	if b.OrgID != "" {
+		limit -= core.WAFMaxOrgBlocks
+	}
+	n := 0
+	for _, x := range m.det.blocks {
+		if x.Active(b.CreatedAt) && (x.OrgID != "" || b.OrgID == "") {
+			n++
+		}
+	}
+	if n >= limit {
+		return core.ErrWAFBlockLimit{Limit: limit, Platform: true}
+	}
+	return nil
+}
+
+// AddBlock stores an entry and tells the nodes. nodes are their states afterwards; the routes come
+// after that (BlockNodes).
 func (m *Manager) AddBlock(ctx context.Context, st store.WAFIPBlockStore, b *core.WAFIPBlock) ([]DetectionNode, error) {
 	b.ID = newBlockID(b.CreatedAt)
 	m.det.work.Lock()
-	err := st.CreateWAFIPBlock(ctx, b)
+	err := m.roomForBlock(b)
+	if err == nil {
+		err = st.CreateWAFIPBlock(ctx, b)
+	}
 	if err == nil {
 		m.det.mu.Lock()
 		m.det.blocks[b.ID] = *b
 		m.det.mu.Unlock()
+		m.blocksAdded.Add(1)
 	}
 	m.det.work.Unlock()
 	if err != nil {

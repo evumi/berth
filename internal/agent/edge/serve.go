@@ -257,21 +257,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Before everything that costs something: a banned client does not solve challenges, use the
+	// WAF or wake a sleeping service, and a flood of refusals is not one traffic event each (the
+	// detection counts them).
+	if e.detect != nil && !s.detectAdmit(w, r, e, &st.det, rid) {
+		return
+	}
 	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host, rid)
 	defer finishTraffic()
 	tw, _ := w.(*trafficResponseWriter)
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()
-	if e.detect != nil {
-		// Before everything that costs something: a banned client does not solve challenges, use
-		// the WAF or wake a sleeping service.
-		if !s.detectAdmit(w, r, e, &st.det, rid) {
-			return
-		}
-		if tw != nil {
-			judged := r
-			defer func() { s.detectFinish(judged, e, &st.det, tw.status) }()
-		}
+	if e.detect != nil && tw != nil {
+		judged := r
+		defer func() { s.detectFinish(judged, e, &st.det, tw.status) }()
 	}
 	if !s.checkAttackMode(w, r, t, e, host, secure, rid) {
 		return

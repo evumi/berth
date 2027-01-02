@@ -41,6 +41,7 @@ export type ErrorCode =
   | 'data_migration_required'
   | 'ip_block_confirm'
   | 'ip_block_refused'
+  | 'ip_block_limit'
   | 'release_frozen'
   | 'pitr_unsupported'
   | 'pitr_unavailable'
@@ -86,6 +87,7 @@ export const KNOWN_CODES = new Set<string>([
   'data_migration_required',
   'ip_block_confirm',
   'ip_block_refused',
+  'ip_block_limit',
   'release_frozen',
   'pitr_unsupported',
   'pitr_unavailable',

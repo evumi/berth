@@ -134,7 +134,14 @@ func (s *Server) ApplySightings(b []byte) error {
 	t, now := s.tab.Load(), s.cfg.Now()
 	for _, r := range rs {
 		e := t.hosts[strings.ToLower(r.Host)]
-		if e == nil || e.detect == nil || e.detect.org != r.OrgID || e.detect.ProjectID != r.ProjectID || !r.Valid(now) {
+		if e == nil || e.detect == nil || e.detect.org != r.OrgID || e.detect.ProjectID != r.ProjectID {
+			continue
+		}
+		if r.Class == core.WAFScanTally {
+			s.addTally(e, r, now)
+			continue
+		}
+		if !r.Valid(now) {
 			continue
 		}
 		if p, err := core.ParseWAFClient(r.Client); err == nil {

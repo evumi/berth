@@ -5095,7 +5095,7 @@ WAF is off. `detection_warning` is present when a connected ingress node's agent
 | GET | `/orgs/{org}/projects/{project}/waf/detections` | `{items: [detection], next_before?, nodes: [{node, state}], groups: [{class: files\|panels\|injection\|ssrf, clients, nodes, first_at, last_at}]}`, newest first. Filters `env`, `level` (`observe\|limit\|ban`), `active=1` (bans in force), `before`, `limit` 1–200 (50). `projects:read` |
 | POST | `/orgs/{org}/projects/{project}/waf/detections/{detection}/release` | `200` detection, with `pending_nodes` when ingress nodes have not confirmed. `409` not in force, `403` a ban of the whole organization and not an owner. `projects:write` plus member/owner |
 | GET | `/orgs/{org}/projects/{project}/waf/ip-blocks` | `{items: [{id, project_id?, environment_id?, scope, address, reason, created_by, created_at, expires_at?, removed_at?, removed_by?, blocked, last_hit_at?}], next_before?, nodes: [{node, state}]}`, newest first, with the organization's own. Filters `active=1`, `before`, `limit`. `projects:read` |
-| POST | `/orgs/{org}/projects/{project}/waf/ip-blocks` | `{address, scope: environment\|project\|organization, environment_id?, duration_minutes? (60) \| permanent?, reason?, confirm?}` → `201` block, with `pending_nodes` and `unsupported_nodes`. `409` `ip_block_confirm` or `ip_block_refused` with `error.problems: [{kind: proxy\|node\|allow_list\|self\|wide, hard, value?}]`; `409 conflict` blocked already or the list is full. `projects:write` plus member/owner; organization scope and `permanent` are an owner's |
+| POST | `/orgs/{org}/projects/{project}/waf/ip-blocks` | `{address, scope: environment\|project\|organization, environment_id?, duration_minutes? (60) \| permanent?, reason?, confirm?}` → `201` block, with `nodes` (as in the list), `pending_nodes`, `unsupported_nodes`, `unverified_nodes` and `in_effect`: true when every ingress node confirmed the list and the routes. `409` `ip_block_confirm` or `ip_block_refused` with `error.problems: [{kind: proxy\|node\|allow_list\|self\|wide, hard, value?}]`; `409 conflict` blocked already in this scope; `409 ip_block_limit` the list is full, the message names the limit. `projects:write` plus member/owner; organization scope and `permanent` are an owner's |
 | DELETE | `/orgs/{org}/projects/{project}/waf/ip-blocks/{block}` | `200` block, with `pending_nodes`. `409` not in force. `projects:write` plus member/owner |
 | GET, POST, DELETE | `/platform/waf/ip-blocks[/{block}]` | The platform's own list, for every domain: the same without `scope`. Platform administrators |
 | GET | `/orgs/{org}/projects/{project}/waf/event-keys` | `{items: [{id, environment_id, created_by?, created_at}]}`, newest first, never the value. `projects:read` |
@@ -5153,14 +5153,20 @@ started_at, updated_at, expires_at?, released_at?, released_by?}`. `types` are t
 signal. `client` is an IPv4 address or an IPv6 /64; `shadow` means the environment only observed; `blocked` counts the requests the ban
 refused. A ban of the whole organization is listed in every project; where it started in another one
 the item has `foreign: true` and no project, environment, service, host, nodes or signals. Node
-`state`: `ok`, `syncing` (has not confirmed the current bans), `offline`, `unsupported`.
+`state`: `ok` (holds the current list in full), `syncing` (has not confirmed it), `partial` (no room for
+`missing` entries), `unsaved` (enforced, not on disk), `unverified` (took it, and is too old to say
+whether in full), `offline`, `unsupported`; for `ip-blocks` also `routes` (has the list, has not confirmed
+the routes). A node also has `list_version` and `route_version`, the last it confirmed. A release's
+`pending_nodes` includes the unverified ones. `rev` of a detection grows with every change.
+`ban_scope` of previews is accepted and acts as `environment`.
 
 Audit: `project.waf.detection_release` (`detection`, `client`, `scope`, `strike`, `pending_nodes`);
 `project.waf.event_key_create` and `project.waf.event_key_delete` (`key`, `environment`);
 `project.waf.update` gains each environment's `detection` mode and `detection` in `changed`.
 
 Agent stream: `Hello.attack_detection`, `EdgeHost.waf_detection_json`, `AgentMessage.waf_detections_json`
-(up), `PanelMessage.waf_bans` (down, `SetWAFBans`) and `PanelMessage.waf_app_events_json` (down: events
+(up), `PanelMessage.waf_bans` (down, `SetWAFBans`, answered with
+`CommandResult.waf_bans`: what the node holds) and `PanelMessage.waf_app_events_json` (down: events
 other nodes accepted).
 
 ## Optional JavaScript extensions

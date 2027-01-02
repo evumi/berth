@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,19 +17,19 @@ import (
 func TestWAFCost(t *testing.T) {
 	const ms = time.Millisecond
 	var c wafCost
-	if !c.fits(3000, 100*ms, 110*ms) {
+	if !c.fits("a", 3000, 100*ms, 110*ms) {
 		t.Fatal("refused with nothing known")
 	}
 	for range 50 {
-		c.add(3000, 40*ms)
+		c.add("a", 3000, 40*ms)
 	}
-	if !c.fits(3000, 50*ms, 110*ms) || !c.fits(3000, 0, 20*ms) || !c.fits(300, 100*ms, 110*ms) {
-		t.Fatal("refused what fits, what did not wait, or another size")
+	if !c.fits("a", 3000, 50*ms, 110*ms) || !c.fits("a", 3000, 0, 20*ms) || !c.fits("a", 300, 100*ms, 110*ms) || !c.fits("b", 3000, 100*ms, 110*ms) {
+		t.Fatal("refused what fits, what did not wait, another size or another organization")
 	}
-	if c.fits(3000, 65*ms, 110*ms) {
+	if c.fits("a", 3000, 65*ms, 110*ms) {
 		t.Fatal("started what cannot finish")
 	}
-	c.add(5<<20, ms) // larger than any limit
+	c.add("a", 5<<20, ms) // larger than any limit
 }
 
 // An engine with one CPU and more work than it can do: it must go on finishing inspections. It
@@ -50,11 +51,12 @@ func TestOverloadedEngineKeepsFinishing(t *testing.T) {
 	srv, host, _ := wafHost(t, f, "closed")
 	body := strings.Repeat("x", 3000)
 	end := time.Now().Add(3 * time.Second)
+	var n atomic.Int64
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Go(func() {
+		wg.Go(func() { // no two requests alike: the edge would remember the verdict
 			for time.Now().Before(end) {
-				if !srv.inspectWAF(httptest.NewRecorder(), httptest.NewRequest("POST", "http://example.com/", strings.NewReader(body)), host, "r") {
+				if !srv.inspectWAF(httptest.NewRecorder(), httptest.NewRequest("POST", "http://example.com/?n="+strconv.FormatInt(n.Add(1), 10), strings.NewReader(body)), host, "r") {
 					time.Sleep(5 * time.Millisecond)
 				}
 			}

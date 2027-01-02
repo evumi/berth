@@ -62,7 +62,15 @@ export type WAFDetection = {
   pending_nodes?: string[]
 }
 
-export type WAFDetectionNode = { node: string; state: 'ok' | 'syncing' | 'offline' | 'unsupported' }
+export type WAFDetectionNode = {
+  node: string
+  /** partial: no room for all entries. unsaved: lost at a restart. unverified: an older agent that cannot say. routes: block list only, its routes are not confirmed. */
+  state: 'ok' | 'syncing' | 'offline' | 'unsupported' | 'partial' | 'unsaved' | 'unverified' | 'routes'
+  /** Entries the node does not hold (partial). */
+  missing?: number
+  list_version?: number
+  route_version?: string
+}
 /** Several addresses that went for the same kind of thing within a day: numbers only, nobody is blocked for it. */
 export type WAFScanGroup = { class: 'files' | 'panels' | 'injection' | 'ssrf'; clients: number; nodes: number; first_at: string; last_at: string }
 /** The most clients the panel remembers of one group. */

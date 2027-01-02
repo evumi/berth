@@ -26,6 +26,8 @@ type EdgeSource interface {
 
 // EdgeInput is the edge part of the route table.
 type EdgeInput struct {
+	// Computed, when set, is told the version of the routes this input became, before they are sent.
+	Computed func(version string)
 	// ClientIPPolicy is the platform policy; nil preserves older panel semantics.
 	ClientIPPolicy *core.WAFClientIP
 	NodeRegions    map[string]string

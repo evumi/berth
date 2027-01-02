@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -233,7 +234,7 @@ func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
 	// Timeout rejection when the active slot stays busy past the request deadline.
 	tctx, tcancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
 	defer tcancel()
-	if release, refused := srv.acquireWAFSlot(tctx, 0); refused == "" {
+	if release, refused := srv.acquireWAFSlot(tctx, netip.Addr{}, 0); refused == "" {
 		release()
 		t.Fatal("expected acquireWAFSlot to time out while capacity 1 is occupied")
 	}
@@ -243,7 +244,7 @@ func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
 	var qWG sync.WaitGroup
 	for range wafQueueMax {
 		qWG.Go(func() {
-			if release, refused := srv.acquireWAFSlot(qctx, 0); refused == "" {
+			if release, refused := srv.acquireWAFSlot(qctx, netip.Addr{}, 0); refused == "" {
 				release()
 			}
 		})
@@ -259,7 +260,7 @@ func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
 		activeWG.Wait()
 		t.Fatalf("queued = %d, want %d", got, wafQueueMax)
 	}
-	if release, refused := srv.acquireWAFSlot(context.Background(), 0); refused == "" {
+	if release, refused := srv.acquireWAFSlot(context.Background(), netip.Addr{}, 0); refused == "" {
 		release()
 		t.Fatal("expected acquireWAFSlot to reject immediately when queue is full")
 	}

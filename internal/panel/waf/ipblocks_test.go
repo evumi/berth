@@ -74,7 +74,7 @@ func TestIPBlockOutages(t *testing.T) {
 	a := w.db.Org("org_a")
 	w.nodes["n2"].up = false
 	id, nodes := w.block(a, inProject("app", badClient), time.Hour)
-	if !slices.Contains(nodes, DetectionNode{"n2", DetectionOffline}) {
+	if !slices.Contains(nodes, DetectionNode{Node: "n2", State: DetectionOffline}) {
 		t.Fatalf("an offline node is not reported: %+v", nodes)
 	}
 	w.want(false, "n2", "app.example")

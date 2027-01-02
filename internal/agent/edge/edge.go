@@ -165,6 +165,7 @@ type Server struct {
 	// large bodies from taking all of them.
 	wafSlots  wafGate
 	wafLarge  wafGate
+	wafKnown  wafVerdicts
 	wafCost   wafCost
 	wafHealth wafHealth
 	// wafBuffering counts requests receiving their body prefix for inspection (waf.go).

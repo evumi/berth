@@ -24,6 +24,9 @@ export type WAFIPBlock = {
   /** Answers of a create or a lift only. */
   pending_nodes?: string[]
   unsupported_nodes?: string[]
+  unverified_nodes?: string[]
+  /** Every ingress node confirmed the list and the routes. */
+  in_effect?: boolean
 }
 
 export type WAFIPBlockPage = { items: WAFIPBlock[]; next_before?: string; nodes: WAFDetectionNode[] }

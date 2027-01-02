@@ -60,7 +60,7 @@ func runDetections(ctx context.Context, source func() detectionSource, send func
 
 // banApplier is the edge's side of SetWAFBans.
 type banApplier interface {
-	SetBans(*agentpb.SetWAFBans) error
+	ApplyBans(*agentpb.SetWAFBans) (*agentpb.WAFBansResult, error)
 }
 
 // appEventApplier is the edge's side of waf_app_events_json.

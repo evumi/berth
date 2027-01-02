@@ -116,6 +116,7 @@ The shared address of Cloudflare Workers calling another zone is `2a06:98c0:3600
 | Code | Reason | Counts as timeout |
 |---|---|---|
 | `ok` | Inspected | |
+| `partial` | The body is over the limit: its start was inspected, then it was let through | |
 | `client_canceled` | Client left first | |
 | `buffer_full` | Too many bodies being received at once | |
 | `body_timeout` | Client sent its body too slowly | |
@@ -128,6 +129,20 @@ The shared address of Cloudflare Workers calling another zone is `2a06:98c0:3600
 | `profile` | The node has no rules for this host | |
 | `engine_error` | The engine refused the request | |
 | `no_engine` | No engine installed on the node | |
+
+## How much traffic it takes {#capacity}
+
+Measured on one ingress node with 6 vCPUs, 4 of them for the firewall:
+
+| Requests | A second |
+|---|---|
+| From a banned address | about 9,100 |
+| The same as one in the last minute | about 5,200 |
+| New page requests, fully inspected | about 2,400 |
+| 1 KB of JSON, fully inspected | about 1,190 |
+| 3 KB of JSON, fully inspected | about 640 |
+
+If that is not enough, give the plugin more CPU first, then add ingress nodes. An attack of 100,000 requests a second belongs at a CDN or your provider's filter.
 
 ## Command line {#cli}
 

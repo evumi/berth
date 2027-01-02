@@ -122,7 +122,7 @@ export const wafTrafficZh = {
     count: '次数',
     timeoutTag: '超时',
     outcomes: {
-      client_canceled: '客户端提前断开（不算超时）', buffer_full: '同时接收的请求体太多', body_timeout: '客户端请求体发送超时', queue_full: '排队已满', queue_timeout: '排队时超时', engine_wait: '在引擎里等待时超时', engine_run: '执行规则时超时', reload: '加载新规则时超时', rpc: '引擎进程没有响应', profile: '节点没有这个域名的规则', engine_error: '引擎拒绝了请求', no_engine: '节点没有安装引擎',
+      partial: '请求体超过上限，只检查了前面的部分', client_canceled: '客户端提前断开（不算超时）', buffer_full: '同时接收的请求体太多', body_timeout: '客户端请求体发送超时', queue_full: '排队已满', queue_timeout: '排队时超时', engine_wait: '在引擎里等待时超时', engine_run: '执行规则时超时', reload: '加载新规则时超时', rpc: '引擎进程没有响应', profile: '节点没有这个域名的规则', engine_error: '引擎拒绝了请求', no_engine: '节点没有安装引擎',
     } as Record<string, string>,
     bodies: '请求体大小',
     size: '大小',
@@ -270,7 +270,7 @@ export const wafTrafficEn: typeof wafTrafficZh = {
     count: 'Count',
     timeoutTag: 'Timeout',
     outcomes: {
-      client_canceled: 'Client left first (not a timeout)', buffer_full: 'Too many bodies being received at once', body_timeout: 'Client sent its body too slowly', queue_full: 'Queue full', queue_timeout: 'Timed out in the queue', engine_wait: 'Timed out waiting inside the engine', engine_run: 'Timed out while rules ran', reload: 'Timed out while new rules loaded', rpc: 'The engine process did not answer', profile: 'The node has no rules for this host', engine_error: 'The engine refused the request', no_engine: 'No engine installed on the node',
+      partial: 'Body over the limit: only its start was inspected', client_canceled: 'Client left first (not a timeout)', buffer_full: 'Too many bodies being received at once', body_timeout: 'Client sent its body too slowly', queue_full: 'Queue full', queue_timeout: 'Timed out in the queue', engine_wait: 'Timed out waiting inside the engine', engine_run: 'Timed out while rules ran', reload: 'Timed out while new rules loaded', rpc: 'The engine process did not answer', profile: 'The node has no rules for this host', engine_error: 'The engine refused the request', no_engine: 'No engine installed on the node',
     },
     bodies: 'Body size',
     size: 'Size',
@@ -418,7 +418,7 @@ export const wafTrafficJa: typeof wafTrafficZh = {
     count: '件数',
     timeoutTag: 'タイムアウト',
     outcomes: {
-      client_canceled: 'クライアントが先に切断（タイムアウトではない）', buffer_full: '同時に受信中の本文が多すぎる', body_timeout: '本文の送信が遅すぎる', queue_full: '待ち行列が満杯', queue_timeout: '待ち行列でタイムアウト', engine_wait: 'エンジン内の待機でタイムアウト', engine_run: 'ルール実行中にタイムアウト', reload: '新しいルールの読み込み中にタイムアウト', rpc: 'エンジンが応答しない', profile: 'ノードにこのホストのルールがない', engine_error: 'エンジンがリクエストを拒否', no_engine: 'ノードにエンジンがない',
+      partial: '本文が上限を超え、先頭部分のみ検査', client_canceled: 'クライアントが先に切断（タイムアウトではない）', buffer_full: '同時に受信中の本文が多すぎる', body_timeout: '本文の送信が遅すぎる', queue_full: '待ち行列が満杯', queue_timeout: '待ち行列でタイムアウト', engine_wait: 'エンジン内の待機でタイムアウト', engine_run: 'ルール実行中にタイムアウト', reload: '新しいルールの読み込み中にタイムアウト', rpc: 'エンジンが応答しない', profile: 'ノードにこのホストのルールがない', engine_error: 'エンジンがリクエストを拒否', no_engine: 'ノードにエンジンがない',
     },
     bodies: '本文サイズ',
     size: 'サイズ',
@@ -566,7 +566,7 @@ export const wafTrafficEs: typeof wafTrafficZh = {
     count: 'Veces',
     timeoutTag: 'Tiempo agotado',
     outcomes: {
-      client_canceled: 'El cliente se fue antes (no es tiempo agotado)', buffer_full: 'Demasiados cuerpos recibiéndose a la vez', body_timeout: 'El cliente envió el cuerpo demasiado despacio', queue_full: 'Cola llena', queue_timeout: 'Tiempo agotado en la cola', engine_wait: 'Tiempo agotado esperando dentro del motor', engine_run: 'Tiempo agotado ejecutando reglas', reload: 'Tiempo agotado cargando reglas nuevas', rpc: 'El motor no respondió', profile: 'El nodo no tiene reglas para este dominio', engine_error: 'El motor rechazó la petición', no_engine: 'El nodo no tiene motor',
+      partial: 'Cuerpo por encima del límite: solo se inspeccionó el principio', client_canceled: 'El cliente se fue antes (no es tiempo agotado)', buffer_full: 'Demasiados cuerpos recibiéndose a la vez', body_timeout: 'El cliente envió el cuerpo demasiado despacio', queue_full: 'Cola llena', queue_timeout: 'Tiempo agotado en la cola', engine_wait: 'Tiempo agotado esperando dentro del motor', engine_run: 'Tiempo agotado ejecutando reglas', reload: 'Tiempo agotado cargando reglas nuevas', rpc: 'El motor no respondió', profile: 'El nodo no tiene reglas para este dominio', engine_error: 'El motor rechazó la petición', no_engine: 'El nodo no tiene motor',
     },
     bodies: 'Tamaño del cuerpo',
     size: 'Tamaño',

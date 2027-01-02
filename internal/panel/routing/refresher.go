@@ -702,6 +702,9 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 			return nil, err
 		}
 	}
+	if in.Edge != nil && in.Edge.Computed != nil {
+		in.Edge.Computed(ver)
+	}
 	s := &snapshot{msgs: map[string]*agentpb.ApplyRoutes{}, seq: r.seq}
 	for _, n := range nodes {
 		s.msgs[n.ID] = msgs[of[n.ID]]
@@ -1132,7 +1135,7 @@ func (r *Refresher) pushOnce(ctx context.Context, nodeID string, msg *agentpb.Ap
 	}
 	// The agent already runs a newer version: it ignored ours, so nothing is confirmed.
 	if v := rr.GetVersion(); v != "" && v != msg.GetVersion() {
-		return &staleError{node: nodeID, version: v, seq: versionSeq(v)}
+		return &staleError{node: nodeID, version: v, seq: VersionSeq(v)}
 	}
 	if res.GetError() != "" {
 		r.log.Warn("routes not confirmed", "node", nodeID, "detail", res.GetError())
@@ -1159,8 +1162,8 @@ func (r *Refresher) bump() string {
 	return r.lastVer
 }
 
-// versionSeq is the sequence part of a version this package produced (0 otherwise).
-func versionSeq(v string) int64 {
+// VersionSeq is the sequence part of a version this package produced (0 otherwise).
+func VersionSeq(v string) int64 {
 	head, _, _ := strings.Cut(v, "-")
 	n, err := strconv.ParseInt(head, 10, 64)
 	if err != nil || n < 0 {

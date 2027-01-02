@@ -70,8 +70,8 @@ func TestAppEventsReachTheOtherNodes(t *testing.T) {
 		t.Fatalf("sent to n1 %d, n2 %d, n3 %d times", w.nodes["n1"].events, w.nodes["n2"].events, w.nodes["n3"].events)
 	}
 	w.want(false, "n2", "app.example")
-	// 80 points of the application's, and the edge's own observation at n2 makes it a ban.
-	for range 3 {
+	// 80 points of the application's, and enough that the edge at n2 saw itself makes it a ban.
+	for range core.WAFBanEvidenceRequests {
 		w.get("n2", "app.example", badClient, "/.env")
 	}
 	w.want(true, "n2", "app.example")

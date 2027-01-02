@@ -38,12 +38,16 @@ func TestSSRFKind(t *testing.T) {
 		"http://": 0, "http:///": 0, "http://[": 0, "http://a.example:port/": 0, "http://1.2.3.4.5/": 0, "http://256.1.1.1/": 0, "http://4294967296/": 0, "http://-1/": 0, "%": 0, "file name.txt": 0, "php: a language": 0,
 		"https://shop.example/go?to=http://10.0.0.1/": 0,
 	} {
-		if got := ssrfKind(v); got != want {
+		if got := ssrfKind(v) &^ ssrfInside; got != want {
 			t.Errorf("%q = %b, want %b", v, got, want)
 		}
 	}
-	if ssrfKind("http://10.0.0.1/"+strings.Repeat("a", 5000)) != p {
-		t.Error("padding hides the host")
+	long := strings.Repeat("a", 5000)
+	for v, want := range map[string]int{"http://10.0.0.1/" + long: p, "http://" + long + "@10.0.0.1/": e, "//" + long + "@10.0.0.1/": e, "http%3A%2F%2F" + long + "%4010.0.0.1": e,
+		"https://cdn.example/" + long: 0, "https://cdn.example?" + long: 0, long: 0, "note: " + long: 0, "http: " + long: 0, "//" + long[:2000] + "/" + long: 0} {
+		if got := ssrfKind(v) &^ ssrfInside; got != want {
+			t.Errorf("%.30q… (%d bytes) = %b, want %b", v, len(v), got, want)
+		}
 	}
 }
 
@@ -87,13 +91,28 @@ func TestSSRFRules(t *testing.T) {
 		method, uri, ct, body string
 		want                  []int
 	}{
-		"query":        {"GET", "/fetch?u=" + url.QueryEscape(meta), "", "", []int{core.WAFRuleSSRFMetadata}},
-		"json":         {"POST", "/generate", "application/json", string(j), []int{core.WAFRuleSSRFMetadata}},
-		"form":         {"POST", "/generate", "application/x-www-form-urlencoded", "url=" + url.QueryEscape("http://2130706433/"), []int{core.WAFRuleSSRFPrivate, core.WAFRuleSSRFEncoded}},
-		"multipart":    {"POST", "/generate", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\ngopher://10.0.0.1/\r\n--b--\r\n", []int{core.WAFRuleSSRFScheme}},
-		"callback":     {"GET", "/fetch?u=http://x.oast.pro/", "", "", []int{core.WAFRuleSSRFCallback}},
-		"OAuth":        {"GET", "/authorize?client_id=1&redirect_uri=http://localhost:3000/cb", "", "", nil},
-		"public image": {"POST", "/generate", "application/json", `{"image":"https://cdn.example/a.png","prompt":"call http://localhost:8080 please"}`, nil},
+		"query":                  {"GET", "/fetch?u=" + url.QueryEscape(meta), "", "", []int{core.WAFRuleSSRFMetadata}},
+		"json":                   {"POST", "/generate", "application/json", string(j), []int{core.WAFRuleSSRFMetadata}},
+		"form":                   {"POST", "/generate", "application/x-www-form-urlencoded", "url=" + url.QueryEscape("http://2130706433/"), []int{core.WAFRuleSSRFPrivate, core.WAFRuleSSRFEncoded}},
+		"multipart":              {"POST", "/generate", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\ngopher://10.0.0.1/\r\n--b--\r\n", []int{core.WAFRuleSSRFScheme}},
+		"callback":               {"GET", "/fetch?u=http://x.oast.pro/", "", "", []int{core.WAFRuleSSRFCallback}},
+		"OAuth":                  {"GET", "/authorize?client_id=1&redirect_uri=http://localhost:3000/cb", "", "", nil},
+		"OAuth, port":            {"GET", "/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcb", "", "", nil},
+		"OAuth, token":           {"POST", "/oauth/token", "application/x-www-form-urlencoded", "grant_type=authorization_code&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcb", nil},
+		"OAuth, registration":    {"POST", "/oauth/register", "application/json", `{"redirect_uris":["http://localhost:5555/cb","https://app.example/cb"]}`, nil},
+		"OAuth, another service": {"GET", "/authorize?redirect_uri=http://10.0.0.5/admin", "", "", []int{core.WAFRuleSSRFPrivate}},
+		"OAuth, one of them":     {"POST", "/oauth/register", "application/json", `{"redirect_uris":["http://localhost:5555/cb","http://10.0.0.5/"]}`, []int{core.WAFRuleSSRFPrivate}},
+		"OAuth, odd spelling":    {"GET", "/authorize?redirect_uri=http://2130706433/", "", "", []int{core.WAFRuleSSRFPrivate, core.WAFRuleSSRFEncoded}},
+		"OAuth, metadata":        {"GET", "/authorize?redirect_uri=http://169.254.169.254/", "", "", []int{core.WAFRuleSSRFMetadata}},
+		"OAuth, another method":  {"PUT", "/authorize?redirect_uri=http://localhost/cb", "", "", []int{core.WAFRuleSSRFPrivate}},
+		"OAuth, another field":   {"GET", "/authorize?my_redirect_uri=http://localhost/cb", "", "", []int{core.WAFRuleSSRFPrivate}},
+		"fetching by that name":  {"POST", "/api/download", "application/json", `{"redirect_uri":"http://localhost:6379/"}`, []int{core.WAFRuleSSRFPrivate}},
+		"fetching, redirect_url": {"GET", "/fetch?redirect_url=http://127.0.0.1/", "", "", []int{core.WAFRuleSSRFPrivate}},
+		"AI reference, nested":   {"POST", "/v1/images", "application/json", `{"input":[{"type":"image_url","image_url":{"url":"http://10.0.0.5/a.png"}}]}`, []int{core.WAFRuleSSRFPrivate}},
+		"AI reference, charset":  {"POST", "/v1/images", "application/json; charset=utf-8", `{"image_url":"http://127.0.0.1/a.png"}`, []int{core.WAFRuleSSRFPrivate}},
+		"AI reference, +json":    {"POST", "/v1/images", "application/vnd.api+json", `{"image_url":"http://127.0.0.1/a.png"}`, []int{core.WAFRuleSSRFPrivate}},
+		"a host out of reach":    {"POST", "/fetch", "application/x-www-form-urlencoded", "u=http://" + strings.Repeat("a", 5000) + "@10.0.0.1/", []int{core.WAFRuleSSRFEncoded}},
+		"public image":           {"POST", "/generate", "application/json", `{"image":"https://cdn.example/a.png","prompt":"call http://localhost:8080 please"}`, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, action := ssrfInspect(t, p, tt.method, tt.uri, tt.ct, tt.body)

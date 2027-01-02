@@ -1,131 +1,31 @@
 package wafengine
 
 import (
-	"regexp"
 	"regexp/syntax"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/corazawaf/coraza/v3/experimental/plugins"
-	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
-	"rsc.io/binaryregexp"
 )
 
-// The @rx operator. Most of what an inspection costs is regular expressions that do not match:
+// A quick test for @rx. Most of what an inspection costs is regular expressions that do not match:
 // CRS runs more than a hundred over every argument, and Go's engine follows all threads of a
-// pattern through every byte. rx first asks an automaton that reads each byte once whether the
+// pattern through every byte. @rx first asks an automaton that reads each byte once whether the
 // pattern matches at all, and runs Go's engine only when it does, for the captures and as the last
 // word. The automaton decides the very same language (TestRxAgreesWithRegexp, FuzzRx), unlike
 // Coraza's SecRxPreFilter, which looks for words and skips patterns that do match.
 func init() {
-	plugins.RegisterOperator("rx", newRx)
+	plugins.SetRxFilter(rxFilter)
 }
 
-type rx struct {
-	re  *regexp.Regexp
-	dfa *dfa
-}
-
-func newRx(o plugintypes.OperatorOptions) (plugintypes.Operator, error) {
-	memo := func(key string, f func() (any, error)) (any, error) {
-		if o.Memoizer == nil {
-			return f()
-		}
-		return o.Memoizer.Do(key, f)
+func rxFilter(pattern string) func(string) bool {
+	if d := newDFA(pattern); d != nil {
+		return d.mayMatch
 	}
-	// As Coraza compiles it.
-	pattern := "(?sm)" + o.Arguments
-	if matchesBytes(pattern) {
-		re, err := memo("berth-brx:"+o.Arguments, func() (any, error) { return binaryregexp.Compile(o.Arguments) })
-		if err != nil {
-			return nil, err
-		}
-		return binaryRx{re.(*binaryregexp.Regexp)}, nil
-	}
-	v, err := memo("berth-rx:"+pattern, func() (any, error) {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, err
-		}
-		return &rx{re: re, dfa: newDFA(pattern)}, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return v.(*rx), nil
-}
-
-func (o *rx) Evaluate(tx plugintypes.TransactionState, value string) bool {
-	if o.dfa != nil && !o.dfa.mayMatch(value) {
-		return false
-	}
-	if !tx.Capturing() {
-		return o.re.MatchString(value)
-	}
-	m := o.re.FindStringSubmatchIndex(value)
-	if m == nil {
-		return false
-	}
-	for i := 0; i < len(m)/2 && i < 9; i++ {
-		if m[2*i] >= 0 {
-			tx.CaptureField(i, value[m[2*i]:m[2*i+1]])
-		} else {
-			tx.CaptureField(i, "")
-		}
-	}
-	return true
-}
-
-// binaryRx is for patterns with bytes that are no UTF-8.
-type binaryRx struct{ re *binaryregexp.Regexp }
-
-func (o binaryRx) Evaluate(tx plugintypes.TransactionState, value string) bool {
-	if !tx.Capturing() {
-		return o.re.MatchString(value)
-	}
-	m := o.re.FindStringSubmatch(value)
-	for i := 0; i < len(m) && i < 9; i++ {
-		tx.CaptureField(i, m[i])
-	}
-	return len(m) > 0
-}
-
-// matchesBytes is Coraza's test for a pattern whose \x escapes are no UTF-8.
-func matchesBytes(expr string) bool {
-	decoded := make([]byte, 0, len(expr))
-	for i := 0; i < len(expr); i++ {
-		if expr[i] != '\\' {
-			decoded = append(decoded, expr[i])
-			continue
-		}
-		if i+3 >= len(expr) {
-			decoded = append(decoded, expr[i:]...)
-			break
-		}
-		if expr[i+1] != 'x' {
-			decoded = append(decoded, expr[i])
-			continue
-		}
-		sub, advance := expr[i:], 3
-		if len(sub) >= 6 && sub[2] == '{' {
-			if end := strings.IndexByte(sub, '}'); end != -1 {
-				sub, advance = `\x`+sub[3:end], end
-			}
-		}
-		v, mb, _, err := strconv.UnquoteChar(sub, 0)
-		if err != nil || mb {
-			decoded = append(decoded, expr[i])
-			continue
-		}
-		decoded = append(decoded, byte(v))
-		i += advance
-	}
-	return !utf8.Valid(decoded)
+	return nil
 }
 
 // dfa says whether a pattern matches somewhere in a text. Its states are made when a text first

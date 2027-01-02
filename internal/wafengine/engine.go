@@ -23,7 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	coreruleset "github.com/corazawaf/coraza-coreruleset/v4"
+	coreruleset "github.com/corazawaf/coraza-coreruleset/crs/v4"
 	"github.com/corazawaf/coraza/v3"
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/evumi/berth/internal/core"
@@ -220,15 +220,30 @@ func apiRouteDirectives(p core.WAFProfile) string {
 	return b.String()
 }
 
+// pathCommandRules are the rules that look for commands in the path (TestPathCommandRules).
+var pathCommandRules = []int{
+	932230, 932235, 932125, 932130, 932140, 932270, 932280, 932250, 932260, 932340, 932330, 932175,
+	932370, 932380, 932371, 932231, 932220, 932240, 932281, 932300, 932310, 932320, 932236, 932239,
+	932390, 932232, 932237, 932238, 932350, 932301, 932331,
+}
+
 var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
 	// Directives contain only validated integers and regexp-quoted/escaped literals.
-	// No SecRxPreFilter: Coraza 3.8.1 then skips patterns that do match
-	// (TestCRSBlocksWhatALiteralFilterWouldSkip). rx.go saves more, and skips only what cannot match.
+	// No SecRxPreFilter: rx.go saves more, and skips only what cannot match.
 	var directives strings.Builder
-	fmt.Fprintf(&directives, `Include @coraza.conf-recommended
+	// The limit rules stand in for upstream's 200004 and 200005, which have no tag and would not
+	// show in the events. They come first: a body past the limit also counts as one that could
+	// not be read, and rule 200002 would refuse it even where the limit is excluded.
+	fmt.Fprintf(&directives, `SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:1,t:none,deny,status:400,nolog,tag:'attack-generic'"
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:2,t:none,deny,status:400,nolog,tag:'attack-generic'"
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:10903,phase:2,t:none,pass,nolog,ctl:ruleRemoveById=200002"
+`, RuleArgumentsLimit, RuleArgumentsLimit+1)
+	directives.WriteString(coraza.RecommendedConfig)
+	fmt.Fprintf(&directives, `
+SecRuleRemoveById 200004 200005
 SecRuleEngine On
 SecAuditEngine Off
 SecDebugLogLevel 0
@@ -241,10 +256,8 @@ SecRequestBodyLimitAction ProcessPartial
 Include @crs-setup.conf.example
 SecAction "id:10000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=%d,setvar:tx.detection_paranoia_level=%d,setvar:tx.inbound_anomaly_score_threshold=%d"
 SecArgumentsLimit %d
-SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:1,t:none,deny,status:400,nolog,tag:'attack-generic'"
-SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:2,t:none,deny,status:400,nolog,tag:'attack-generic'"
 SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,pass,nolog,ctl:ruleRemoveById=200002"
-`, max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), p.Paranoia, p.Paranoia, p.AnomalyThreshold, argumentsLimit, RuleArgumentsLimit, RuleArgumentsLimit+1)
+`, max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), p.Paranoia, p.Paranoia, p.AnomalyThreshold, argumentsLimit)
 	if p.APICompat {
 		fmt.Fprintf(&directives, "SecAction \"id:10300,phase:1,pass,nolog,%s,%s\"\n", allowMethods(core.WAFCompatMethods), allowTypes(core.WAFCompatTypes))
 	}
@@ -262,7 +275,16 @@ SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,
 		}
 	}
 	directives.WriteString(ssrfDirectives(p.SSRFMode()))
-	directives.WriteString("Include @owasp_crs/*.conf\n")
+	// Since 4.30 CRS looks for commands in the path too, and finds them in /api/whoami and in the
+	// files of a Next.js route, /app/[locale]/page.js. A path of plain names and such brackets has
+	// nothing that could start a command: no space, quote, ";", "|", "&", "$", "<" or backtick.
+	// Only other paths are shown to those rules, as TX:path.
+	directives.WriteString(`SecRule REQUEST_FILENAME "!@rx ^(?:[0-9A-Za-z._~@+()/-]|\[{1,2}(?:\.\.\.)?[0-9A-Za-z_-]+\]{1,2})*$" "id:10904,phase:1,t:none,pass,nolog,setvar:'tx.path=%{REQUEST_FILENAME}'"
+Include @owasp_crs/*.conf
+`)
+	for _, id := range pathCommandRules {
+		fmt.Fprintf(&directives, "SecRuleUpdateTargetById %d \"!REQUEST_FILENAME|TX:path\"\n", id)
+	}
 	if p.ResponseHeaders {
 		directives.WriteString(`SecRule TX:BLOCKING_OUTBOUND_ANOMALY_SCORE "@ge 4" "id:10250,phase:3,deny,status:403,nolog"` + "\n")
 	}

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/errorpage"
 )
 
 // IP blocks (docs/WAF.md "IP blocks"): addresses a person decided to keep out. They live in the
@@ -23,20 +22,20 @@ type blockKey struct {
 
 type blockTable struct {
 	n       atomic.Int64 // len(entries), readable without the lock
-	entries map[blockKey]*ban
+	entries banMap[blockKey]
 	// How many entries have each prefix length, so a lookup only tries those in use.
-	bits4 [33]int
-	bits6 [129]int
+	bits4 [33]atomic.Int32
+	bits6 [129]atomic.Int32
 }
 
-func (t *blockTable) lengths(a netip.Addr) []int {
+func (t *blockTable) lengths(a netip.Addr) []atomic.Int32 {
 	if a.Is4() {
 		return t.bits4[:]
 	}
 	return t.bits6[:]
 }
 
-// hostGuard is whose blocks count for a host, and who they never stop.
+// hostGuard is whose blocks count for a host, and who those of its project never stop.
 type hostGuard struct {
 	org, project, env string
 	allow             []netip.Prefix
@@ -74,16 +73,14 @@ func (g *hostGuard) allowed(a netip.Addr) bool {
 // checkBlock returns the entry that keeps a out of the host, and the seconds left of it (0:
 // permanent). It counts the refusal.
 func (t *banTable) checkBlock(g *hostGuard, a netip.Addr, now time.Time) (left int, blocked bool) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	scopes := [...]string{core.WAFBlockPlatformID, g.env, g.project, g.org}
+	scopes := [...]string{core.WAFBlockPlatformID, g.org, g.project, g.env}
 	use := scopes[:]
 	if g.allowed(a) {
-		use = scopes[:1] // a project's allow list does not open what the platform closed
+		use = scopes[:2] // a project's allow list does not open what the platform or the organization closed
 	}
 	lengths := t.blocks.lengths(a)
 	for bits := len(lengths) - 1; bits > 0; bits-- {
-		if lengths[bits] == 0 {
+		if lengths[bits].Load() == 0 {
 			continue
 		}
 		p, err := a.Prefix(bits)
@@ -91,48 +88,46 @@ func (t *banTable) checkBlock(g *hostGuard, a netip.Addr, now time.Time) (left i
 			continue
 		}
 		for _, scope := range use {
-			b := t.blocks.entries[blockKey{scope, p}]
+			b := t.blocks.entries.get(blockKey{scope, p})
 			// The organization is compared as well: no scope ID from elsewhere can reach this host.
 			if b == nil || scope == "" || scope != core.WAFBlockPlatformID && b.org != g.org {
 				continue
 			}
-			if b.until.IsZero() {
+			if left := b.left(now); left > 0 || b.until.Load() == 0 {
 				b.hits.Add(1)
-				return 0, true
-			}
-			if d := b.until.Sub(now); d > 0 {
-				b.hits.Add(1)
-				return int((d + time.Second - 1) / time.Second), true
+				return left, true
 			}
 		}
 	}
 	return 0, false
 }
 
-// setBlock stores an entry. The caller holds the lock.
-func (t *banTable) setBlock(k blockKey, org, id string, until time.Time) {
-	if old := t.blocks.entries[k]; old != nil {
+// setBlock stores an entry and reports whether it fits. It has room of its own: automatic bans
+// take none of it, and nothing is ever pushed out. The caller holds the lock.
+func (t *banTable) setBlock(k blockKey, org, id string, until time.Time, endMS int64) bool {
+	if old := t.blocks.entries.get(k); old != nil {
 		if old.id == id {
-			old.until = until
+			old.extend(until, endMS)
 			t.dirty.Store(true)
-			return
+			return true
 		}
 		t.dropBlock(k, old)
-	} else if len(t.blocks.entries) >= core.WAFMaxNodeBlocks {
+	} else if t.blocks.entries.n.Load() >= core.WAFMaxNodeBlocks {
 		t.full.Add(1)
-		return
+		return false
 	}
-	t.blocks.entries[k] = &ban{id: id, org: org, until: until}
-	t.blocks.lengths(k.prefix.Addr())[k.prefix.Bits()]++
-	t.blocks.n.Store(int64(len(t.blocks.entries)))
+	t.blocks.lengths(k.prefix.Addr())[k.prefix.Bits()].Add(1)
+	t.blocks.entries.set(k, newBan(org, id, until, endMS))
+	t.blocks.n.Store(t.blocks.entries.n.Load())
 	t.dirty.Store(true)
+	return true
 }
 
 func (t *banTable) dropBlock(k blockKey, b *ban) {
 	t.keepHits(b)
-	delete(t.blocks.entries, k)
-	t.blocks.lengths(k.prefix.Addr())[k.prefix.Bits()]--
-	t.blocks.n.Store(int64(len(t.blocks.entries)))
+	t.blocks.entries.set(k, nil)
+	t.blocks.lengths(k.prefix.Addr())[k.prefix.Bits()].Add(-1)
+	t.blocks.n.Store(t.blocks.entries.n.Load())
 	t.dirty.Store(true)
 }
 
@@ -160,6 +155,6 @@ func (s *Server) admitAddress(w http.ResponseWriter, r *http.Request, e *hostEnt
 	if left > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(left))
 	}
-	errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})
+	refuse(w, r, &pageBlocked, rid)
 	return false
 }

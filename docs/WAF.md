@@ -1,7 +1,7 @@
 # Optional Coraza WAF
 
 Berth's firewall uses a separately distributed `berth-waf` executable containing Coraza
-v3.8.1 and OWASP CRS v4.25.0. The panel stores policy and matching events in SQLite.
+v3.9.0 and OWASP CRS v4.30.0. The panel stores policy and matching events in SQLite.
 The engine is not imported by `berth-agent` or `berth-panel`. The platform switch is off
 by default. Existing nodes need an agent update supporting `Hello.waf`, but do not need
 to rerun install.sh or create a system user.
@@ -540,22 +540,28 @@ bounded queue above that ("Inspection time and why it runs out").
 
 ## Inspection time and why it runs out
 
-**Regular expressions.** CRS runs more than a hundred over every field, and nearly none match. The
-engine's own `@rx` (`internal/wafengine/rx.go`) first reads the value once with an automaton that
-decides whether the pattern matches at all, and runs Go's regexp engine only when it does. The
-automaton decides the same language: `TestRxAgreesWithRegexp` compares both over every pattern of
-CRS, and `FuzzRx` over arbitrary ones. It is not Coraza's `SecRxPreFilter`, which skips some
-patterns that match. Its states are kept, at most 128 KiB a pattern; a text that needs more is read
-by Go's engine.
+**The same request again.** The edge remembers a verdict for a minute, by a hash of everything the
+engine was shown (`internal/agent/edge/waf_verdicts.go`): a page many people open, or a flood that
+repeats a request from many addresses, is inspected once a minute and costs 2 µs after that. Any
+difference in the path, the query, a header or the body is another request. Only the numbers that
+proxies add (`X-Forwarded-For`, `X-Request-Id`, `Cf-Ray`, ...) are left out, and only when they are
+nothing but an address or a hexadecimal number. At most 32,768 requests are kept (3 MB). Blocked
+requests still make events and count for bans. Not used with response header inspection, for which
+the engine must know each request.
 
-**Fields once in a phase.** Coraza collected and looked up every field again for each rule. The copy
-in `third_party/coraza` does it once in a phase; its README has this and the other changes (two
-detection gaps of upstream, and verdicts that changed from run to run) and how to update. With both, an inspection of 1 KB of JSON takes 0.6 ms
-instead of 11.1 (`BenchmarkInspectBody`, Apple M4).
+**Regular expressions.** CRS runs more than a hundred over every field, and nearly none match.
+`@rx` first reads the value once with an automaton (`internal/wafengine/rx.go`) that decides whether
+the pattern matches at all, and runs Go's regexp engine only when it does. The automaton decides the
+same language: `TestRxAgreesWithRegexp` compares both over every pattern of CRS, and `FuzzRx` over
+arbitrary ones. Its states are kept, at most 128 KiB a pattern; a text that needs more is read by
+Go's engine.
+
+**Fields once in a phase.** Coraza collects and transforms every field again for each rule. The copy
+in `third_party/coraza` does it once in a phase; its README has the changes and how to update.
 
 **Under load, only what can still finish.** A request that has waited for its place starts only if
-the rest of its budget covers what bodies of its size have been taking (a moving average) and a
-quarter more (`internal/agent/edge/waf_cost.go`). Otherwise it ends at once as `queue_timeout`. The
+the rest of its budget covers what requests of its size (address, headers and body) have been
+taking in its organization (a moving average) and a quarter more (`internal/agent/edge/waf_cost.go`). Otherwise it ends at once as `queue_timeout`. The
 engine used to start it, run out of time and throw the work away, and as Coraza does not stop, that
 took the next one's time too: an engine at its CPU limit finished a sixth of what it began. A
 request that did not wait is always inspected, so the average keeps learning.
@@ -568,8 +574,38 @@ machine, may be what is used up. Two hyperthreads of one core are not two cores.
 limit. Inspecting is pure CPU work, so more at once finish no sooner; they share the CPU and reach
 their deadlines together. The edge admits the same number (32 before a plugin has started).
 Requests with 4 KiB or more of inspected body hold at most one place fewer than there are (at least
-one), so a small request is not stuck behind large ones. Above that, requests wait in a FIFO queue
-of at most 256 that shares the request's budget.
+one), so a small request is not stuck behind large ones. Above that, requests wait in a queue of at
+most 256, within their budget.
+
+**Visitors take turns.** The queue serves one request of each client address (IPv6: each /64), then
+the next of each. When it is full, the client with the most waiting gives up its newest. One address
+that sends hundreds of requests at once therefore waits behind itself, not in front of everybody
+else. Many addresses at once still share what there is: that is what rate limits and bans are for.
+
+**How much a node takes.** Measured on one ingress node with 6 vCPU (3 cores with two threads each, Xeon at
+2.8 GHz), four of them for the plugin, over HTTPS with kept connections from another machine; every
+answer was a 200 or the 403 it should be:
+
+| Requests | A second | Before¹ |
+|---|---|---|
+| from a blocked or banned address | 9,100 | not available |
+| known from the last minute | 5,200 | 2,000 |
+| new page requests, all rules | 2,400 | 1,500 |
+| new attacks, all rules | 2,600 | 1,700 |
+| 1 KB of JSON, all rules | 1,190 | 150, and 23 % not inspected |
+| 3 KB of JSON, all rules | 640 | 1, and 99 % not inspected |
+
+¹ The release before (Coraza 3.8.1, CRS 4.25), same machine, same settings.
+
+While one address sent all it could over 400 connections, 40 requests a second of other visitors
+were all answered, in 23 ms at the median; before, none was. With the same load from 40
+addresses 79 % were: then a rate limit or bans have to help.
+
+Roughly, one vCPU inspects 600 page requests or 300 JSON bodies of 1 KB a second, and passes on or
+refuses 1,500 to 2,000. TLS and the ingress proxy, not the edge, are most of the second number.
+Capacity grows with CPUs and with ingress nodes: 10,000 new page requests a second take about 25
+vCPU in all, 10,000 refused ones about 7. An attack of 100,000 a second belongs in front of the
+servers, at a CDN or the provider's filter.
 
 **Budget.** The platform's inspection timeout (10–500 ms, default 50) plus 20 ms for each KiB of
 inspected body, rounded up. It covers the wait in both queues, the call and the rules; not receiving
@@ -582,12 +618,13 @@ returns (it stops between the header phase and the body phase). That is what the
 `engine_wait` usually means. The engine reports `abandoned`, `abandoned_total`, `abandoned_ms` and
 `abandoned_max_ms` in the node status.
 
-**Outcomes.** Every inspection ends in one. Anything but `ok` means there was no verdict, and the
+**Outcomes.** Every inspection ends in one. Anything but `ok` and `partial` means there was no verdict, and the
 request followed its failure policy, unless its client was gone.
 
 | Outcome | Meaning | Counts as timeout |
 |---|---|---|
 | `ok` | A verdict | |
+| `partial` | A verdict on the start of a body that is longer than the inspected limit. It is passed on like `ok`: refusing it would refuse every large upload. Raise the limit, or limit the size in the application | |
 | `client_canceled` | The client left first; neither let through nor refused by the policy | |
 | `buffer_full` | Too many bodies being received at once (256 a node, 192 an organization) | |
 | `body_timeout` | The body did not arrive within the receive deadline (5 s); answered 408 whatever the policy | |
@@ -747,8 +784,11 @@ Each step can be undone on its own. Do not go on while a step looks wrong.
 | 6 | Only then, on the owner's decision, set **Block** for one environment at a time, previews first | No normal request among the blocked events | Set the mode back to log; it takes effect with the next route update |
 
 Turn on bans only after step 6 has been quiet. A request the rules refuse counts against its address,
-so text that merely looks like SQL or HTML, sent from an address many people share, can ban all of
-them. Exclusions and API routes prevent it.
+so text that merely looks like SQL or HTML, sent to three or more different routes from an address
+many people share, can still ban all of them. Exclusions and API routes prevent it.
+
+CRS 4.30 also refuses form bodies in a charset other than UTF-8, ISO-8859-1, ISO-8859-15,
+Windows-1252 or US-ASCII (rule 200010), GBK for one. Look for it in the log before step 6.
 
 Keeping `fail_mode: open` through step 6 means a slow or failed engine lets requests through
 uninspected. Choosing `closed` is a separate decision: it turns every outcome above into a 503.
@@ -820,7 +860,7 @@ its challenge, so solving it is no way around a ban.
 |---|---|---|---|
 | `crs` | 12 | 80 | a CRS attack family matched, and the WAF blocked it or the answer was 4xx |
 | `ssrf` | 12 | 80 | a parameter is a URL that points into a network ("URLs that point inside" below), **whatever the answer was** |
-| `probe` | 8 | 80 | a well-known scanner path (`/.env`, `/wp-login.php`, …) that was refused. A script or admin page (`.php`, `/wp-admin`, …) counts only when it does not exist, and not at all in an environment that serves such pages |
+| `probe` | 8 | 80 | a well-known scanner path (`/.env`, `/wp-login.php`, …) that was refused. A script or admin page (`.php`, `/wp-admin`, …) counts only when it does not exist, and not in an environment that serves such pages (below) |
 | `method` | 6 | 30 | a method the application answers with 405 |
 | `rate_limited` | 2 | 30 | over a custom rate rule |
 | `auth` | 2 | 40 | 401 or 403 from the application (weak) |
@@ -836,9 +876,24 @@ shortest less (90 %). The 24-hour window exists for a client from its first stro
 nothing. **Weak signals alone only watch**, in any amount: twenty colleagues behind one address with
 an expired session look like that too. A limit or a ban needs 40 % of the limit score from the
 other signals (24 points at the defaults: three probe paths, or two CRS matches; over 24 hours twice that, as
-much more goes wrong behind one address in a day), and a ban needs
-`min_signals` (2) kinds.
-**`app` alone never bans**, whatever the settings: at least one signal must be the edge's own.
+much more goes wrong behind one address in a day).
+
+**A ban needs evidence of an attack**, since many people can share an address: `crs`, `ssrf`,
+`probe` and `method` signals worth half the limit score (30 points at the defaults; 80 % of it over
+24 hours), from at least four requests, and `min_signals` (2) kinds. `crs` and `ssrf` are a rule's
+opinion of a text and can be wrong the same way every time, so they count, here and for a limit, only when they
+were about at least three different targets (a path and what was tried there) or at least half of
+everything the address sent. An application that posts the same harmless text again and again is
+neither: its requests are refused one by one, and nobody else behind the address is. Failed sign-ins, missing
+pages, rate limits and `app` events raise the score, but without that evidence they end at a limit,
+each alone and all together. `group` points never count towards a ban. So twenty people
+behind one address with two webhooks that look like an attack, 20 × 401 and 11 × 404 are not banned,
+and a scan that touches scanner files or tries methods still is.
+
+**Sites that serve scripts.** For a PHP or WordPress site `/index.php` is a page. An environment
+counts as one while, within the last 24 hours, at least three clients got a 2xx answer from at least
+three different script paths. Until then a client that got three answers in a directory is believed
+for that directory. One odd answer changes nothing for anybody else.
 
 Total request rate, the user agent and a single 4xx are never a reason. 5xx answers, CORS preflights,
 a sleeping environment's wake page and refusals by custom rules give no points. Open SSE streams and
@@ -857,19 +912,19 @@ fields keep their value):
 | Field | Default | |
 |---|---|---|
 | `mode` | `observe` | `off`, `observe`, `enforce` |
-| `ban_scope` | `environment` | `environment`, `project`, or `organization` (only an owner can choose it) |
+| `ban_scope` | `environment` | `environment`, `project`, or `organization` (only an owner can choose it). Previews always use `environment`: anybody with a pull request decides what a preview answers, so nothing there bans a visitor of production |
 | `observe_score`, `limit_score`, `ban_score` | 30, 60, 100 | rising, up to 1000 |
 | `limit_rpm` | 30 | requests a minute a limited client keeps, per node |
 | `ban_minutes`, `repeat_ban_minutes`, `max_ban_minutes` | 15, 60, 1440 | first ban; second within 24 hours of the end of the one before; third and later. Never over 1440: there is no permanent automatic ban |
 | `min_signals`, `min_error_percent` | 2, 30 | see above |
 | `group_clients` | 5 | 2–64, see below |
 | `weights` | the table above | 0–50 points by signal; 0 turns one off |
-| `allow_ips` | empty | up to 100 addresses or CIDRs that are never judged, limited or banned |
+| `allow_ips` | empty | up to 100 addresses or CIDRs that are never judged, limited or banned, and that blocks of an environment or project pass over ("IP blocks") |
 | `app_events_off` | empty | event types of the application that do not count |
 | `exempt_paths` | empty | up to 32 literal paths (a prefix when it ends with `/`) that are neither judged nor refused: health checks, webhooks |
 
-An office, a school or a mobile carrier can share one address. Requests that succeed do not protect
-it from strong signals: one person scanning from it can get it banned. Put such addresses in
+An office, a school or a mobile carrier can share one address. Ordinary
+failures do not get it banned, but one person scanning from it can. Put such addresses in
 `allow_ips`, or stay in `observe`. The other side of it: a walk over unknown routes that touches no
 probe path, no odd method and no CRS rule is watched and never refused by itself. Use a rate rule,
 or let the application report it.
@@ -884,11 +939,13 @@ the panel checks the organization, project and environment and passes it to the 
 nodes, and hands a node that restarts the last day.
 
 From `group_clients` (5) on, a client **that did the same itself** gets 15 points more. That is all
-a group does: it is no strong signal, no second kind for `min_signals`, and it says nothing about a
+a group does, and it never counts towards a ban: it is no strong signal, no second kind for `min_signals`, and it says nothing about a
 client that did not probe. Nobody is limited or banned for being one of many, and nothing is ever
 banned as a range. `GET .../waf/detections` lists a project's groups (`groups`: class, clients,
 nodes, first and last time; numbers, no addresses). The panel keeps them in memory; after it
-restarts they fill again. At most 64 clients a group are remembered.
+restarts they fill again. At most 64 clients a group are remembered, and a group nobody added to for
+a day is dropped. Times are corrected by how far the node's clock is off, and a late message never
+moves one back.
 
 ### Events from the application
 
@@ -940,7 +997,7 @@ mTLS.
   agent, it counts only where it arrived.
 - **A stolen key** can raise the score of any address in one environment, up to 80 points. In
   `enforce` that alone limits the address to `limit_rpm`; it turns into a ban only when the edge also
-  sees refused requests from that address. Delete the key to end it.
+  sees evidence of an attack from that address. Delete the key to end it.
 
 A detection names the types of the events that counted, never their IDs. The call leaves the server
 and comes back through the public hostname, so a CDN's bot challenge in front of it can stop it.
@@ -953,10 +1010,21 @@ organization's own data and settings, stores it (`waf_detections`), sets its len
 earlier bans, and sends every ingress node the change (`SetWAFBans`).
 
 - The store is the truth. The panel remembers what each connection was told and sends the
-  difference, numbered; a node that is out of step says so and gets the full set. Lost, repeated and
-  late messages, a second panel and restarts all end at the same bans.
-- A node repeats a detection until the panel confirms it. A repeat changes nothing: not the score,
-  not the end of the ban.
+  difference, numbered; a node that is out of step says so and gets the full set. Each start of the
+  panel opens a new **epoch** with a higher order: a node refuses a list of an older epoch, and
+  ignores one it already has, a full one included. Lost, repeated and late messages, a second panel
+  and restarts all end at the same bans.
+- A detection has a **revision** (`rev`) that grows with every change. An older one never replaces a
+  newer one, on the node, in the panel or in the store, and a confirmation names the revision: a
+  late answer to "limit" does not stop the node from reporting "ban". The node repeats the
+  latest state until that is confirmed. A repeat changes nothing: not the score, not the end of the
+  ban.
+- A ban is sent with its end as the panel knows it. The same end received again never
+  makes the ban longer; only a new one does.
+- The node answers with what it **holds**: epoch and number, how many entries it had no room for, and
+  whether they are on disk. The panel shows a node as `ok` only for the current list, held in full.
+  `partial` (something did not fit) and `unsaved` (enforced, lost with a restart) get the full set
+  again every two minutes. An older agent cannot say; it is `unverified`.
 - Two nodes that catch the same client make one ban that names both.
 - A ban travels as the seconds it has left and every node ends it by itself. **A node without the
   panel** keeps detecting, keeps its bans until they end, and bans for `ban_minutes` only. It never
@@ -967,7 +1035,13 @@ earlier bans, and sends every ingress node the change (`SetWAFBans`).
 - **Older agents** (no `Hello.attack_detection`) detect and ban nothing. The WAF page and
   `detection_warning` name them as not protected.
 
-Counting is per node: a client spread over many nodes needs more requests to reach a level.
+**One client on several nodes.** Once a minute a node sends what it counted for a client that had
+something refused: numbers by signal, nothing of the requests. The panel checks the organization and
+passes it to the other nodes of the same environment, where it joins the client's score. It is
+numbered, so a replay counts once, and it stays in its environment. It judges nobody by itself: the
+client's next request does. It takes only free room (500 waiting clients a node). `app` events
+travel by themselves and `routes` are not sent. It is up to two minutes late and lost when the node
+restarts, so a scan over many nodes still gets a few requests further than one on a single node.
 
 ### What a restart forgets
 
@@ -979,7 +1053,8 @@ anew, the 24-hour one too, so right after an update a slow scan has the day befo
 A node keeps at most 32,768 clients (4,096 per environment), 10,000 bans (1,000 per
 organization) and 1,000 waiting reports (250 per organization). When an environment is full it
 evicts its own records, lowest and oldest first, never another tenant's. An idle client is forgotten
-after an hour. An attacker with thousands of addresses can push out slow clients of the *same*
+after an hour. Requests of banned and limited clients are refused before anything is counted for
+them: they are in `blocked`, not in the traffic statistics. An attacker with thousands of addresses can push out slow clients of the *same*
 environment; `edge_detection_dropped_total` shows it.
 
 A detection holds the address, the host, scoped IDs, the level and **counts** by signal. No path,
@@ -1000,7 +1075,8 @@ Deleting the environment, service or project a ban started in deletes the ban to
 
 `internal/agent/edge/detect_test.go` and `detect_replay_test.go` replay synthetic visitors at one
 request every 22 seconds: a mixed scan with scanner files is banned at request 42 (15 minutes),
-without them at 77 (28 minutes), with only refused and unknown routes at 71 (26 minutes).
+without them at 77 (28 minutes); with only refused and unknown routes it is watched and never
+refused.
 
 ### Turning it on
 
@@ -1035,8 +1111,14 @@ They look at the query, form fields and JSON values, at any depth, when the **wh
 URL; a prompt or a post that mentions one is not. Percent-encoding (up to twice), user names before
 an `@`, backslashes, full-width characters and names that carry an address (`10.0.0.1.nip.io`) are
 seen through, as are a missing `//`, look-alike letters and digits that IDNA turns into ASCII, and
-padding behind the host. OAuth redirect parameters (`redirect_uri`, `redirect_url`) are left out of 999912 and
-999913: those go to the visitor's browser. Exclusions work as for CRS rules. An event holds the
+padding behind the host. A value whose host has not ended after 4 KB counts as 999913.
+
+One thing is not recorded: a command line tool signs in with `http://localhost:port/…` as its OAuth
+redirect address (RFC 8252), and the visitor's own browser opens it. 999912 leaves it out on an
+OAuth endpoint (`…/authorize`, `/oauth/token`, `/register`, ...), by GET or POST, in `redirect_uri` or
+`redirect_uris`, and only when every address there is this computer's own in its plain form. The same field on another
+path, or with another private address, is recorded; add an exclusion for that path if it is right
+there. Exclusions work as for CRS rules. An event holds the
 rule's number and the request ID, never the URL.
 
 `production.ssrf` and `previews.ssrf` are `log` (the default, also for a project in block mode, so
@@ -1068,16 +1150,24 @@ into the other.
   say. Ended entries stay in the history for the retention of detections.
 - **Refused whatever you confirm**: an address of an ingress node, Cloudflare's ranges and the
   trusted proxies of the visitor IP settings (everybody behind them would be blocked), and an
-  address that is wholly in the scope's allow list. **Asked first** (409 `ip_block_confirm`): your
+  address that is wholly in the allow list of the project, for an entry of that project or an
+  environment. **Asked first** (409 `ip_block_confirm`): your
   own address, a range wider than `/24` or `/48`, a range that overlaps the allow list.
 - **Who is who**: the client address of "Visitor IP and Cloudflare"; a forged forwarding header
-  changes nothing. The allow list of attack detection wins over an environment's, project's or
-  organization's entry, not over the platform's. Exempt paths do not: a block covers every path.
+  changes nothing.
+- **Allow lists**: an address in the allow list of attack detection (a project's setting) passes over
+  an entry of that project or its environments. It does not pass over the organization's or the
+  platform's: only who may set such an entry can lift it. Exempt paths open nothing: a block covers
+  every path.
 
 The edge checks the list right after it knows the host: before static files, `/_berth/` endpoints,
 the preview gate, attack mode and the WAF. It is a lookup in memory. With no entry for any host the
 cost is one atomic read. A domain that nothing else puts behind Berth Edge goes through it while an
-entry covers it. Public bucket domains are covered as well (not S3 endpoint domains).
+entry covers it. That domain is open until its new route is there, so the page and the API say
+**in effect** only when every ingress node has confirmed both the list and the routes; a node that
+has only the list is shown as `routes`. What a platform entry covers: every domain of every
+organization, static sites and public bucket domains included, but not S3 endpoint domains, the
+panel itself, or the traffic below.
 
 Entries travel with the automatic bans, in the same numbered messages, and nodes keep them the same
 way ("Bans on several nodes"): a node that was away is brought up to date when it reconnects, one
@@ -1086,7 +1176,11 @@ time by itself. An agent that does not know the list (capability `waf_ip_blocks`
 entry and is shown as not protected; its automatic bans go on. Counts of refused requests reach the
 panel about once a minute.
 
-Limits: 500 entries in force for an organization, 20,000 on a node. Open connections (WebSocket,
+Limits: 500 entries in force for an organization, 20,000 on a node, of which the last 500 are kept
+for the platform's own. An entry that does not fit is refused (`409 ip_block_limit`), never
+accepted and left out. Manual entries have a table of their own: automatic bans neither take their
+room nor push one out. Should the store hold more than a node does, the platform's and then the
+oldest stay, and the nodes are shown as `partial`. Open connections (WebSocket,
 SSE) are not cut. Traffic that does not pass the edge is not covered: gRPC and public TCP ports.
 Metrics: `edge_ip_blocks`, `edge_ip_blocks_refused_total`. Adding and lifting is in the audit log.
 
