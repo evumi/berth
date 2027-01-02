@@ -772,3 +772,18 @@ and REST `PUT`/`DELETE` got 200, and a login rate rule answered 429 with `Retry-
 ingress node, with events merged and counted. The CRS engine first failed with "invalid
 profile" because Coraza needs a writable temporary directory that the plugin's chroot lacks;
 `berth-waf` is now built with `-tags no_fs_access`.
+
+Attack detection, two real ingress nodes (2027-01-02, this branch, real certificates, synthetic
+traffic between our own machines): a scan, and sign-ups reported by the application, led to 429 and
+then to a ban; a ban made on one node held on the other within the second; another visitor and
+another project were served all along. Bans outlived a restart of both agents, a restart of the
+panel, and an agent restart while the panel was down; a release opened both nodes at once. CRS
+matches in log mode gave the signal. Signed events: a replay (also at the other node) counted once,
+a forged, changed or late one and one for another host were refused, a private address was ignored,
+and the key was redacted in the application's log. Ordinary traffic of twenty users behind one
+address (about 650 requests), an API client renewing its token, an MCP client, webhook deliveries,
+an SSE stream and two WebSockets were not refused in `enforce`. The first run of that traffic
+**was** banned, for 401 and 404 answers only; since then those signals alone only watch.
+
+Not verified: production traffic and its false positive rate, a real Cloudflare in front of the
+nodes, IPv6 clients on a real network, and load over a network.
