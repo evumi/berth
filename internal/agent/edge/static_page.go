@@ -107,15 +107,18 @@ func (s *Server) serveStaticPage(w http.ResponseWriter, r *http.Request, e *host
 	}
 }
 
-func pageLabels(r *http.Request) staticPageLabels {
+func pageLabels(r *http.Request) staticPageLabels { return acceptedLanguage(r, staticLocales) }
+
+// acceptedLanguage picks the first language the browser lists that the table has, or English.
+func acceptedLanguage[T any](r *http.Request, table map[string]T) T {
 	for pref := range strings.SplitSeq(r.Header.Get("Accept-Language"), ",") {
 		lang, _, _ := strings.Cut(strings.TrimSpace(pref), ";")
 		base, _, _ := strings.Cut(lang, "-")
-		if labels, ok := staticLocales[strings.ToLower(base)]; ok {
-			return labels
+		if v, ok := table[strings.ToLower(base)]; ok {
+			return v
 		}
 	}
-	return staticLocales["en"]
+	return table["en"]
 }
 
 func staticURL(name string) string {

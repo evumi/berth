@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"html"
 	"math/bits"
 	"net/http"
 	"path"
@@ -25,9 +24,11 @@ import (
 
 const (
 	powBase             = "berth_pow"
+	powProbeBase        = "berth_pow_probe"
 	powWasmPath         = "/_berth/pow.wasm"
 	powVerifyPath       = "/_berth/pow/verify"
 	powChallengeTTL     = 2 * time.Minute
+	powProbeTTL         = 10 * time.Minute // outlives the challenge, so a late answer is "expired", not "no cookies"
 	powMaxProfileBytes  = 16 << 10
 	powMaxVerifyBody    = 4 << 10
 	powMaxUALen         = 512
@@ -149,18 +150,6 @@ func (tr *powAutoTracker) observe(host string, thresholdRPS int, now time.Time) 
 	return wasEngaged, false
 }
 
-func (tr *powAutoTracker) isEngaged(host string, now time.Time) bool {
-	if tr == nil {
-		return false
-	}
-	sh := tr.shardFor(host)
-	sh.mu.Lock()
-	st := sh.hosts[host]
-	engaged := st != nil && now.Before(st.engagedUntil)
-	sh.mu.Unlock()
-	return engaged
-}
-
 func decodeAttackMode(raw []byte) (*core.AttackModeProfile, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -203,6 +192,8 @@ func decodeAttackMode(raw []byte) (*core.AttackModeProfile, error) {
 	}
 	return &p, nil
 }
+
+var errPoWExpired = errors.New("challenge expired")
 
 func powBindingHash(host, clientIP, ua string) string {
 	if len(ua) > powMaxUALen {
@@ -354,8 +345,11 @@ func (s *Server) verifyPoWChallenge(tok string, keys [][]byte, now time.Time, mi
 		return 0, errors.New("malformed challenge")
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || exp <= now.Unix() {
-		return 0, errors.New("challenge expired")
+	if err != nil {
+		return 0, errors.New("malformed challenge")
+	}
+	if exp <= now.Unix() {
+		return 0, errPoWExpired
 	}
 	diff, err := strconv.Atoi(parts[2])
 	if err != nil || diff < minDiff || diff > core.AttackModeMaxDifficulty {
@@ -427,6 +421,7 @@ func (s *Server) checkAttackMode(w http.ResponseWriter, r *http.Request, t *tabl
 		return false
 	}
 	s.powIssued.Add(1)
+	setCookie(w, powProbeBase, "1", int(powProbeTTL.Seconds()), secure)
 	challenge := s.issuePoWChallenge(keys, now, e.attackMode.Difficulty, bind)
 	writePoWChallengePage(w, r, host, challenge, e.attackMode.Difficulty, rid)
 	return false
@@ -458,7 +453,9 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 		return
 	}
 	now := s.cfg.Now()
-	if e == nil || e.attackMode == nil || (!e.attackMode.Enabled && !s.powAuto.isEngaged(host, now)) {
+	// Whether this node is engaged does not matter: each node counts its own traffic, so the page may
+	// come from another one. The signature, checked below, shows that an ingress node asked for it.
+	if e == nil || e.attackMode == nil {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"error":"attack_mode_disabled"}`))
 		return
@@ -472,6 +469,7 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 	var req struct {
 		Challenge string `json:"challenge"`
 		Nonce     string `json:"nonce"`
+		Probe     bool   `json:"probe"` // the page came with a probe cookie; pages of older agents do not
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, powMaxVerifyBody))
 	if err := dec.Decode(&req); err != nil {
@@ -498,6 +496,10 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 	if err != nil {
 		s.powFailed.Add(1)
 		w.WriteHeader(http.StatusForbidden)
+		if errors.Is(err, errPoWExpired) {
+			_, _ = w.Write([]byte(`{"error":"challenge_expired"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"error":"invalid_challenge"}`))
 		return
 	}
@@ -506,6 +508,14 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 		s.powFailed.Add(1)
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"insufficient_work"}`))
+		return
+	}
+	// Without cookies the clearance would be dropped and the reload would end up on the page again.
+	// This only picks the message: leaving probe out gains nothing.
+	if req.Probe && cookie(r, powProbeBase, secure) == "" && cookie(r, powBase, secure) == "" {
+		s.powFailed.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"cookies_blocked"}`))
 		return
 	}
 	s.powPassed.Add(1)
@@ -519,164 +529,4 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 	setCookie(w, powBase, clearance, ttl, secure)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"ok":true}`))
-}
-
-func writePoWChallengePage(w http.ResponseWriter, r *http.Request, host, challenge string, difficulty int, rid string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-	w.WriteHeader(http.StatusTooManyRequests)
-	if r.Method == http.MethodHead {
-		return
-	}
-	challengeJSON, _ := json.Marshal(challenge)
-	safeHost := html.EscapeString(host)
-	safeRID := html.EscapeString(rid)
-	pageHTML := fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Checking your browser — %s</title>
-<style>
-:root{color-scheme:light dark;--bg:#fafafa;--fg:#111113;--muted:#63636e;--card:#ffffff;--border:#e4e4e7;--bar:#e4e4e7;--fill:#111113}
-@media(prefers-color-scheme:dark){:root{--bg:#0c0c0e;--fg:#f4f4f6;--muted:#a1a1aa;--card:#141417;--border:#27272a;--bar:#27272a;--fill:#f4f4f6}}
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px}
-main{width:100%%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:28px 24px}
-h1{margin:0 0 8px;font-size:16px;font-weight:600;letter-spacing:-.01em}
-p{margin:0 0 18px;color:var(--muted);font-size:13px}
-.track{height:4px;background:var(--bar);border-radius:999px;overflow:hidden;margin-bottom:14px}
-.bar{height:100%%;width:18%%;background:var(--fill);border-radius:999px;transition:width .18s ease}
-.meta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.err{display:none;margin-top:12px;color:#dc2626;font-size:12px}
-noscript{display:block;margin-top:12px;color:#dc2626;font-size:12px}
-</style>
-</head>
-<body>
-<main>
-  <h1>Verifying your browser</h1>
-  <p>Checking connection to <strong>%s</strong> before granting access. This finishes automatically.</p>
-  <div class="track"><div id="bar" class="bar"></div></div>
-  <div class="meta"><span id="st">Computing proof of work…</span><span>%s</span></div>
-  <div id="err" class="err"></div>
-  <noscript>JavaScript and cookies are required to pass browser verification.</noscript>
-</main>
-<script>
-(function(){
-  var CHALLENGE=%s;
-  var DIFF=%d;
-  var st=document.getElementById("st");
-  var bar=document.getElementById("bar");
-  var errEl=document.getElementById("err");
-  function fail(msg){st.textContent="Verification failed";errEl.textContent=msg;errEl.style.display="block";}
-  function submitNonce(nonce){
-    bar.style.width="92%%";
-    st.textContent="Verifying clearance…";
-    fetch("/_berth/pow/verify",{
-      method:"POST",
-      credentials:"same-origin",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({challenge:CHALLENGE,nonce:String(nonce)})
-    }).then(function(r){
-      if(!r.ok) throw new Error("Verification rejected ("+r.status+")");
-      bar.style.width="100%%";
-      st.textContent="Redirecting…";
-      window.location.reload();
-    }).catch(function(e){fail(e&&e.message?e.message:"Please reload the page.");});
-  }
-  function countZeroBits(u8){
-    var n=0;
-    for(var i=0;i<u8.length;i++){
-      var b=u8[i];
-      if(b===0){n+=8;continue;}
-      return n+(Math.clz32(b)-24);
-    }
-    return n;
-  }
-  async function solveJS(){
-    var enc=new TextEncoder();
-    var prefix=CHALLENGE+":";
-    var nonce=0;
-    while(true){
-      var data=enc.encode(prefix+nonce);
-      var buf=await crypto.subtle.digest("SHA-256",data);
-      if(countZeroBits(new Uint8Array(buf))>=DIFF){submitNonce(nonce);return;}
-      nonce++;
-      if((nonce&255)===0){
-        bar.style.width=Math.min(85,20+Math.floor(nonce/2048))+"%%";
-        await new Promise(function(res){setTimeout(res,0);});
-      }
-    }
-  }
-  function fallbackSolve(wasmBytes){
-    return solveWasmMain(wasmBytes).catch(function(){
-      if(window.crypto&&crypto.subtle){return solveJS();}
-      throw new Error("Browser WebAssembly/WebCrypto unavailable.");
-    });
-  }
-  async function solveWasmMain(wasmBytes){
-    var inst=(await WebAssembly.instantiate(wasmBytes)).instance;
-    var mem=new Uint8Array(inst.exports.memory.buffer);
-    var enc=new TextEncoder().encode(CHALLENGE+":");
-    mem.set(enc,0x400);
-    var start=0;
-    while(start<0x7fffffff){
-      var batch=Math.min(50000,0x7fffffff-start);
-      var found=inst.exports.solve(enc.length,DIFF,start,batch);
-      if(found>=0){submitNonce(found);return;}
-      start+=batch;
-      bar.style.width=Math.min(85,22+Math.floor(start/40000))+"%%";
-      await new Promise(function(res){setTimeout(res,0);});
-    }
-    throw new Error("challenge exhausted");
-  }
-  async function solveWasm(){
-    var resp=await fetch("/_berth/pow.wasm",{credentials:"same-origin"});
-    if(!resp.ok) throw new Error("wasm fetch "+resp.status);
-    var wasmBytes=await resp.arrayBuffer();
-    if(typeof Worker==="function"&&typeof Blob==="function"&&typeof URL==="function"){
-      var workerSrc="self.onmessage=async function(ev){"+
-        "try{"+
-          "var d=ev.data;"+
-          "var inst=(await WebAssembly.instantiate(d.wasmBytes)).instance;"+
-          "var mem=new Uint8Array(inst.exports.memory.buffer);"+
-          "var enc=new TextEncoder().encode(d.challenge+':');"+
-          "mem.set(enc,0x400);"+
-          "var start=0;"+
-          "while(start<0x7fffffff){"+
-            "var batch=Math.min(50000,0x7fffffff-start);"+
-            "var found=inst.exports.solve(enc.length,d.diff,start,batch);"+
-            "if(found>=0){self.postMessage({done:true,nonce:found});return;}"+
-            "start+=batch;"+
-            "self.postMessage({done:false,tried:start});"+
-          "}"+
-          "self.postMessage({error:'exhausted'});"+
-        "}catch(e){self.postMessage({error:String(e)});}"+
-      "};";
-      var url=URL.createObjectURL(new Blob([workerSrc],{type:"application/javascript"}));
-      var worker=new Worker(url);
-      var workerCopy=wasmBytes.slice(0);
-      worker.onmessage=function(ev){
-        var m=ev.data;
-        if(m.done){URL.revokeObjectURL(url);worker.terminate();submitNonce(m.nonce);}
-        else if(m.error){URL.revokeObjectURL(url);worker.terminate();fallbackSolve(wasmBytes).catch(function(e){fail(String(e));});}
-        else{bar.style.width=Math.min(85,22+Math.floor(m.tried/40000))+"%%";}
-      };
-      worker.onerror=function(){URL.revokeObjectURL(url);worker.terminate();fallbackSolve(wasmBytes).catch(function(e){fail(String(e));});};
-      worker.postMessage({wasmBytes:workerCopy,challenge:CHALLENGE,diff:DIFF},[workerCopy]);
-      return;
-    }
-    await solveWasmMain(wasmBytes);
-  }
-  solveWasm().catch(function(){
-    if(window.crypto&&crypto.subtle){solveJS().catch(function(e){fail(String(e));});}
-    else{fail("Browser WebAssembly/WebCrypto unavailable.");}
-  });
-})();
-</script>
-</body>
-</html>`, safeHost, safeHost, safeRID, string(challengeJSON), difficulty)
-	_, _ = w.Write([]byte(pageHTML))
 }
