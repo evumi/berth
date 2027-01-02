@@ -377,6 +377,8 @@ message Hello {
   bool sandbox_startup = 476;
   // Scores clients and enforces EdgeHost.waf_detection_json and SetWAFBans.
   bool attack_detection = 477;
+  // Takes WAFBan.block.
+  bool waf_ip_blocks = 478;
 }
 
 message RunningJob {
@@ -2044,6 +2046,11 @@ message WAFBan {
   // Seconds left when sent, so a node clock that is off changes nothing. 0: lift the ban.
   uint32 ttl_seconds = 4;
   string org_id = 5;
+  // An entry of the IP block list (docs/WAF.md "IP blocks"), only sent to agents with
+  // Hello.waf_ip_blocks: client is any address or range, and scope_id and org_id are "*" for the
+  // platform's. permanent: it has no end and ttl_seconds says nothing.
+  bool block = 6;
+  bool permanent = 7;
 }
 
 message EdgeRedirect {

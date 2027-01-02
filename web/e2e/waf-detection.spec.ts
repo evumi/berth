@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
 import { selectOption } from './select'
 
 // Attack detection (docs/WAF.md "Attack detection"): the project firewall's Attack detection tab
@@ -109,4 +109,95 @@ test('fits one laptop screen', async ({ page }) => {
     await expect(list).toBeVisible()
     expect((await list.boundingBox())!.y + (await list.boundingBox())!.height).toBeLessThanOrEqual(900)
   }
+})
+
+const openTab = async (page: Page, query = '') => {
+  await page.goto(URL + query)
+  await page.getByRole('radio', { name: 'Attack detection' }).click()
+}
+
+test('blocks an address, warns, refuses, and lifts', async ({ page }) => {
+  await openTab(page)
+  const list = page.getByTestId('waf-bans')
+  await expect(list).toContainText('Manual · production')
+  await expect(list).toContainText('Automatic · ')
+
+  await page.getByRole('button', { name: 'Block IP' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Block an IP' })
+  const address = dialog.getByLabel('Address or range')
+  await address.fill('10.0.0.1')
+  await dialog.getByRole('button', { name: 'Block', exact: true }).click()
+  await expect(dialog.getByText('Enter a public IP or a CIDR range')).toBeVisible()
+
+  // A refusal offers no way on; editing the address clears it.
+  await address.fill('198.51.100.250')
+  await dialog.getByRole('button', { name: 'Block', exact: true }).click()
+  await expect(dialog).toContainText('Berth’s own servers')
+  await expect(dialog.getByRole('button', { name: 'Block', exact: true })).toBeDisabled()
+
+  await address.fill('198.51.100.0/22')
+  await dialog.getByRole('button', { name: 'Block', exact: true }).click()
+  await expect(dialog).toContainText('This cannot be blocked')
+  await address.fill('2001:db8::/40')
+  await dialog.getByRole('button', { name: 'Block', exact: true }).click()
+  await expect(dialog).toContainText('wide range')
+  await address.fill('198.51.100.77')
+  await dialog.getByRole('button', { name: 'Block', exact: true }).click()
+  await expect(dialog).toContainText('your own address')
+  await dialog.getByRole('button', { name: 'Block anyway' }).click()
+  await expect(page.getByText('198.51.100.77 blocked')).toBeVisible()
+  await expect(list).toContainText('198.51.100.77')
+
+  await list.getByRole('button', { name: 'Release 198.51.100.77' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Release', exact: true }).click()
+  await expect(list.getByText('198.51.100.77')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Show ended manual blocks' }).click()
+  await expect(page.getByTestId('waf-ended')).toContainText('198.51.100.77')
+})
+
+test('offers the /64 of an IPv6 address', async ({ page }) => {
+  await openTab(page)
+  await page.getByRole('button', { name: 'Block IP' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Address or range').fill('2001:db8:5:6::7')
+  await dialog.getByRole('button', { name: 'Block the whole /64 instead' }).click()
+  await expect(dialog.getByLabel('Address or range')).toHaveValue('2001:db8:5:6::/64')
+})
+
+test('prefills the block dialog from a detection', async ({ page }) => {
+  await openTab(page)
+  await page.getByRole('radio', { name: 'Recent detections' }).click()
+  await page.getByTestId('waf-detections').getByText('203.0.113.81', { exact: true }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Block this IP' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Block an IP' })
+  await expect(dialog.getByLabel('Address or range')).toHaveValue('203.0.113.81')
+  await expect(dialog.getByLabel('Reason')).toHaveValue(/401\/403/)
+  await expect(dialog.getByLabel('Scope')).toContainText('Environment')
+})
+
+test('members cannot block permanently or lift an organization block', async ({ page }) => {
+  await openTab(page, '&role=member')
+  await expect(page.getByTestId('waf-bans').getByRole('button', { name: 'Release 2001:db8:77::/64' })).toBeDisabled()
+  await page.getByRole('button', { name: 'Block IP' }).click()
+  await expect(page.getByRole('dialog')).toContainText('need an organization owner')
+})
+
+test('viewers get no block actions', async ({ page }) => {
+  await openTab(page, '&role=viewer')
+  await expect(page.getByTestId('waf-bans')).toContainText('Manual')
+  await expect(page.getByRole('button', { name: 'Block IP' })).toHaveCount(0)
+})
+
+test('lists and adds platform blocks', async ({ page }) => {
+  await page.goto('/o/org_harbor/plugins?plugin=waf&mock=in')
+  await page.getByRole('radio', { name: 'Blocked IPs' }).click()
+  const list = page.getByTestId('waf-platform-blocks')
+  await expect(list).toContainText('198.51.100.140')
+  await page.getByRole('button', { name: 'Block IP' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Block an IP' })
+  await expect(dialog).toContainText('every domain of every organization')
+  await expect(dialog.getByLabel('Scope')).toHaveCount(0)
+  await dialog.getByLabel('Address or range').fill('203.0.113.99')
+  await dialog.getByRole('button', { name: 'Block', exact: true }).click()
+  await expect(list).toContainText('203.0.113.99')
 })

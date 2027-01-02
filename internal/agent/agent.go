@@ -1184,6 +1184,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		EdgeStorage:             true,
 		EdgePow:                 true,
 		AttackDetection:         true,
+		WafIpBlocks:             true,
 		FeatureFlags:            true,
 		StaticEdge:              true,
 		StaticWaiting:           true,

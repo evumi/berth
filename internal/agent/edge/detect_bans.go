@@ -36,20 +36,23 @@ type ban struct {
 }
 
 type banTable struct {
-	n     atomic.Int64
-	mu    sync.RWMutex
-	bans  map[banKey]*ban
-	orgs  map[string]int
-	epoch string
-	seq   uint64
-	full  atomic.Uint64 // bans that found no room
-	dirty atomic.Bool   // changed since the last save
+	n    atomic.Int64
+	mu   sync.RWMutex
+	bans map[banKey]*ban
+	// blocks are the addresses people blocked (ipblocks.go). until zero: permanent.
+	blocks blockTable
+	orgs   map[string]int
+	epoch  string
+	seq    uint64
+	full   atomic.Uint64 // bans that found no room
+	dirty  atomic.Bool   // changed since the last save
 	// leftover holds the hits of bans that ended before they were reported.
 	leftover map[string]core.WAFBanHits
 }
 
 func (t *banTable) init() {
 	t.bans, t.orgs, t.leftover = map[banKey]*ban{}, map[string]int{}, map[string]core.WAFBanHits{}
+	t.blocks.entries = map[blockKey]*ban{}
 }
 
 // any is the fast path of a node that bans nobody.
@@ -104,10 +107,7 @@ func (t *banTable) set(k banKey, org, id string, until time.Time) bool {
 }
 
 func (t *banTable) drop(k banKey, b *ban) {
-	if n := b.hits.Load(); n > 0 && len(t.leftover) < core.WAFMaxReportHits {
-		h := t.leftover[b.id]
-		t.leftover[b.id] = core.WAFBanHits{OrgID: b.org, ID: b.id, Count: h.Count + n}
-	}
+	t.keepHits(b)
 	delete(t.bans, k)
 	if t.orgs[b.org]--; t.orgs[b.org] <= 0 {
 		delete(t.orgs, b.org)
@@ -116,12 +116,25 @@ func (t *banTable) drop(k banKey, b *ban) {
 	t.dirty.Store(true)
 }
 
+// keepHits saves what an entry refused and nobody was told of yet.
+func (t *banTable) keepHits(b *ban) {
+	if n := b.hits.Load(); n > 0 && len(t.leftover) < core.WAFMaxReportHits {
+		h := t.leftover[b.id]
+		t.leftover[b.id] = core.WAFBanHits{OrgID: b.org, ID: b.id, Count: h.Count + n}
+	}
+}
+
 func (t *banTable) expire(now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for k, b := range t.bans {
 		if !b.until.After(now) {
 			t.drop(k, b)
+		}
+	}
+	for k, b := range t.blocks.entries {
+		if !b.until.IsZero() && !b.until.After(now) {
+			t.dropBlock(k, b)
 		}
 	}
 }
@@ -138,13 +151,19 @@ func (t *banTable) takeHits(limit int) []core.WAFBanHits {
 		out = append(out, h)
 		delete(t.leftover, id)
 	}
-	for _, b := range t.bans {
+	take := func(b *ban) {
 		if len(out) == limit {
-			break
+			return
 		}
 		if n := b.hits.Swap(0); n > 0 {
 			out = append(out, core.WAFBanHits{OrgID: b.org, ID: b.id, Count: n})
 		}
+	}
+	for _, b := range t.blocks.entries {
+		take(b)
+	}
+	for _, b := range t.bans {
+		take(b)
 	}
 	return out
 }
@@ -325,11 +344,16 @@ func (s *Server) SetBans(m *agentpb.SetWAFBans) error {
 		// A ban this node made and the panel has not answered for is not in the set yet.
 		keep := map[string]bool{}
 		for _, b := range m.GetBans() {
-			keep[b.GetId()] = b.GetTtlSeconds() > 0
+			keep[b.GetId()] = b.GetTtlSeconds() > 0 || b.GetPermanent()
 		}
 		for k, b := range t.bans {
 			if !keep[b.id] && !d.reports.pending(b.id) {
 				t.drop(k, b)
+			}
+		}
+		for k, b := range t.blocks.entries {
+			if !keep[b.id] {
+				t.dropBlock(k, b)
 			}
 		}
 	case m.GetEpoch() == t.epoch && m.GetSeq() <= t.seq:
@@ -342,6 +366,10 @@ func (s *Server) SetBans(m *agentpb.SetWAFBans) error {
 	}
 	t.epoch, t.seq = m.GetEpoch(), m.GetSeq()
 	for _, b := range m.GetBans() {
+		if b.GetBlock() {
+			t.applyBlock(b, now)
+			continue
+		}
 		p, err := core.ParseWAFClient(b.GetClient())
 		if err != nil || b.GetScopeId() == "" || b.GetOrgId() == "" || b.GetId() == "" {
 			continue
@@ -368,6 +396,26 @@ func (s *Server) SetBans(m *agentpb.SetWAFBans) error {
 	s.confirm(m.GetConfirmed())
 	s.saveBans()
 	return nil
+}
+
+// applyBlock sets or lifts an entry of the block list. The caller holds the lock.
+func (t *banTable) applyBlock(b *agentpb.WAFBan, now time.Time) {
+	p, err := core.ParseWAFBlock(b.GetClient())
+	if err != nil || b.GetScopeId() == "" || b.GetOrgId() == "" || b.GetId() == "" {
+		return
+	}
+	k := blockKey{b.GetScopeId(), p}
+	switch {
+	case b.GetPermanent():
+		t.setBlock(k, b.GetOrgId(), b.GetId(), time.Time{})
+	case b.GetTtlSeconds() > 0:
+		ttl := time.Duration(min(b.GetTtlSeconds(), core.WAFMaxBlockMinutes*60)) * time.Second
+		t.setBlock(k, b.GetOrgId(), b.GetId(), now.Add(ttl))
+	default:
+		if old := t.blocks.entries[k]; old != nil && old.id == b.GetId() {
+			t.dropBlock(k, old)
+		}
+	}
 }
 
 // detectEnvs maps every environment in the table to its project and organization.
@@ -403,7 +451,8 @@ type savedBan struct {
 	OrgID  string    `json:"org_id"`
 	Scope  string    `json:"scope_id"`
 	Client string    `json:"client"`
-	Until  time.Time `json:"until"`
+	Until  time.Time `json:"until"`           // zero: a permanent block
+	Block  bool      `json:"block,omitempty"` // an entry of the block list
 }
 
 func (s *Server) banFile() string {
@@ -430,6 +479,9 @@ func (s *Server) saveBans() {
 	d.bans.mu.RLock()
 	for k, b := range d.bans.bans {
 		out.Bans = append(out.Bans, savedBan{ID: b.id, OrgID: b.org, Scope: k.scope, Client: core.WAFClientText(core.WAFBanPrefix(k.client)), Until: b.until.UTC()})
+	}
+	for k, b := range d.bans.blocks.entries {
+		out.Bans = append(out.Bans, savedBan{ID: b.id, OrgID: b.org, Scope: k.scope, Client: core.WAFClientText(k.prefix), Until: b.until.UTC(), Block: true})
 	}
 	d.bans.mu.RUnlock()
 	d.reports.mu.Lock()
@@ -472,6 +524,13 @@ func (s *Server) loadBans() {
 	t := &s.detect.bans
 	t.mu.Lock()
 	for _, b := range in.Bans {
+		if b.Block {
+			p, err := core.ParseWAFBlock(b.Client)
+			if err == nil && b.ID != "" && b.OrgID != "" && b.Scope != "" && (b.Until.IsZero() || b.Until.After(now) && !b.Until.After(now.Add(core.WAFMaxBlockMinutes*time.Minute))) {
+				t.setBlock(blockKey{b.Scope, p}, b.OrgID, b.ID, b.Until)
+			}
+			continue
+		}
 		p, err := core.ParseWAFClient(b.Client)
 		// An end further away than any ban lasts means the clock went back: drop it.
 		if err != nil || b.ID == "" || b.OrgID == "" || b.Scope == "" || !b.Until.After(now) || b.Until.After(latest) {

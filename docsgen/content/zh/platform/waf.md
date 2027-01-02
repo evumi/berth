@@ -1,12 +1,14 @@
 ---
 nav: 防火墙
-summary: 在请求到达程序之前拦住攻击：内置攻击规则、自己写的规则、攻击模式、攻击检测和临时封禁，以及被误拦时怎么办
+summary: 在请求到达程序之前拦住攻击：内置攻击规则、自己写的规则、封禁 IP、攻击模式、攻击检测和临时封禁，以及被误拦时怎么办
 ---
 # 防火墙
 
 防火墙站在你的网站前面。请求先过它这一关，再到你的程序。
 
 **刚开启时它不拒绝任何请求**。它只记录“本来会拦下什么”。看过记录、确认没有误伤，你自己改成拦截，它才动手。
+
+只有一个例外：你[手动封禁的 IP](#ip-blocks) 立即生效，不用切换任何模式。
 
 ## 一个请求要过哪几关 {#order}
 
@@ -17,6 +19,8 @@ title: 一个请求经过防火墙的顺序
 start: 访客发来一个请求
 step: 这个域名在这里吗
   exit: 没有配置 -> 404
+step: 封禁名单 | 你手动封禁的地址
+  exit: 在名单里 -> 403
 step: 预览访问保护 | 只有受保护的预览环境检查
   exit: 没登录，也没有分享链接 -> 不放行
 step: 攻击检测 | 看这个访客最近做过什么
@@ -34,7 +38,7 @@ end: 你的程序处理请求
 note: 程序返回的结果（例如 404、401）会记到这个访客的分数里
 ```
 
-上图里的 403、429 只在对应功能设为“拦截”时才会出现。
+上图里的 403、429 只在对应功能设为“拦截”时才会出现。封禁名单例外：添加后立即返回 403。
 
 ## 有哪几样 {#parts}
 
@@ -42,6 +46,7 @@ note: 程序返回的结果（例如 404、401）会记到这个访客的分数�
 |---|---|---|---|
 | [攻击规则](#setup) | 单个请求里的攻击，如 SQL 注入、跨站脚本 | 要 | 关闭。开启后先只记录 |
 | [自定义规则](#rules) | 你指定的路径、IP、国家、频率 | 要 | 没有规则 |
+| [封禁 IP](#ip-blocks) | 你确认要挡住的地址 | 不要 | 名单是空的 |
 | [攻击模式](#attack-mode) | 大量机器人同时涌入 | 不要 | 关闭 |
 | [攻击检测](#detection) | 一个访客一段时间里的行为 | 不要 | 观察（只记录） |
 | [应用上报](#app-events) | 只有你的程序知道的事，如刷注册 | 不要 | 没有密钥 |
@@ -97,15 +102,56 @@ note: 程序返回的结果（例如 404、401）会记到这个访客的分数�
 | WordPress 探测 | 不用 WordPress 的网站可以放心开 |
 | 登录限速 | 一个 IP 每分钟最多提交 10 次登录 |
 | 管理后台白名单 | 只有名单里的 IP 能进管理页面。填错会把自己挡在外面 |
-| IP 黑名单 | 挡住指定的 IP 或网段 |
+| IP 黑名单 | 匹配指定的 IP 或网段。只在**拦截**模式下挡住 |
 
 **要知道：**
 
 - **拦截**规则只在模式为**拦截**的环境里生效。其他环境只记录。
+- 想马上挡住一个地址，不要用 **IP 黑名单**，用[封禁 IP](#ip-blocks)。
 - 国家条件需要先打开[地域路由](/docs/platform/geo-routing)插件，否则永远不会命中。
 - 限速按每台入口服务器分别计数。有 3 台入口服务器，一个访客最多可能达到设定值的 3 倍。
 - 同一个办公室、同一个运营商出口的人共用一个 IP，也共用一个计数。
 - 每个项目最多 50 条规则。规则按列表顺序检查。
+
+## 封禁 IP {#ip-blocks}
+
+已经认定某个地址在攻击你，直接封掉它。所有入口服务器立即返回 403。它不看防火墙和检测的模式，不需要插件，也不用重新部署。
+
+1. 打开项目的**防火墙 → 攻击检测**。
+2. 点**封禁 IP**。
+3. 在**地址或网段**里填公网 IP 或网段。填了单个 IPv6 地址时，可以点**改为封禁整个 /64**，因为一个人通常能用整个 /64。
+4. 选**范围**和**时长**，**原因**写给同事看。
+5. 点**封禁**。如果出现提醒，读完再决定是否点**仍然封禁**。
+
+在**最近的检测**里点开一条记录，点**封禁此 IP**，表单会自动填好。
+
+**封多久：** 默认 1 小时。可选 15 分钟、1 小时、24 小时、自定义（最长 366 天）和永久。到期自动解除。
+
+**范围：** **环境**（再选一个）、**整个项目**、**整个团队**。整个团队和永久封禁只有团队所有者能做。平台管理员还可以在**插件 → 防火墙 → 封禁 IP** 封禁，作用于所有团队的所有域名。
+
+**会拒绝封禁的地址：**
+
+| 地址 | 为什么 |
+|---|---|
+| 内网、共享和保留地址 | 它们是代理、节点之间的网络或 Berth 自己 |
+| Berth 服务器的公网地址 | 服务器之间要互相访问 |
+| 可信代理网段 | 封了它，经过代理的所有访客都进不来 |
+| 整个落在白名单里的地址 | 封了也不生效。先从白名单删掉 |
+| 太大的网段（IPv4 超过 /16，IPv6 超过 /32） | 会牵连太多人 |
+
+网段较大、部分在白名单里、或包含你自己的地址时，会先提醒，你确认后才封。
+
+**白名单优先：** 检测设置里的**白名单 IP** 不会被你的封禁挡住。平台级封禁例外，白名单放不过。
+
+**解除：** 在**生效中的封禁**里点**解除**。这个列表里手动和自动的封禁放在一起。点一行能看到操作人、时间和拦截次数。已经结束的点**查看已结束的手动封禁**。
+
+> 办公室、学校、手机运营商常常几百人共用一个 IP，封之前想一想。
+
+**它管不到：**
+
+- 已经连上的 WebSocket 和 SSE 连接不会被切断，新连接才会被拒。
+- 不经过入口的请求，例如公开的 TCP 端口。
+- 版本过旧的 Agent。页面会提示是哪台节点。
 
 ## 攻击模式 {#attack-mode}
 
@@ -252,6 +298,8 @@ await reportSecurityEvents({ type: 'signup_abuse', clientIp: ip, severity: 'high
 | 你看到 | 怎么办 |
 |---|---|
 | 页面提示“平台管理员还没有开启 WAF” | 请平台管理员按[开启基本防护](#setup)的第一部分操作 |
+| 想立刻挡住一个正在攻击的地址 | 用[封禁 IP](#ip-blocks)，不用改模式 |
+| 某个访客完全打不开网站，一直 403 | 在**攻击检测 → 生效中的封禁**里找他的地址，**解除**。没有的话请平台管理员查平台封禁名单 |
 | **拦截**选项是灰的 | 平台管理员要打开**允许项目开启拦截模式** |
 | 正常用户看到 403 | 请访客发来页面上的请求 ID，在**命中事件**里按请求 ID 筛选，排除那条规则。若没有事件，到**攻击检测**里找他的地址，**解除**并加进白名单 |
 | `PUT`、`DELETE` 全是 403 | 打开**允许 PUT/PATCH/DELETE 和常见 API 请求体** |
@@ -289,4 +337,4 @@ await reportSecurityEvents({ type: 'signup_abuse', clientIp: ip, severity: 'high
 - 命中事件默认保留 7 天。只记录规则号、时间、域名、方法、IP 和请求 ID，不保存路径和内容。
 - 上报接口是 `POST /_berth/security-events`，一次最多 50 个事件、16 KB。签名写在请求头 `Berth-Signature`。每个密钥每秒最多 20 个事件。
 
-**命令行**：[waf get](/docs/commands/waf-get)、[waf set](/docs/commands/waf-set)、[waf events](/docs/commands/waf-events)、[waf rule-add](/docs/commands/waf-rule-add)、[waf presets](/docs/commands/waf-presets)、[waf detections](/docs/commands/waf-detections)、[waf release](/docs/commands/waf-release)、[waf event-key-create](/docs/commands/waf-event-key-create)。平台开关是 [platform waf-set](/docs/commands/platform-waf-set)。
+**命令行**：[waf get](/docs/commands/waf-get)、[waf set](/docs/commands/waf-set)、[waf events](/docs/commands/waf-events)、[waf rule-add](/docs/commands/waf-rule-add)、[waf presets](/docs/commands/waf-presets)、[waf detections](/docs/commands/waf-detections)、[waf release](/docs/commands/waf-release)、[waf ip-blocks](/docs/commands/waf-ip-blocks)、[waf ip-block](/docs/commands/waf-ip-block)、[waf ip-unblock](/docs/commands/waf-ip-unblock)、[waf event-key-create](/docs/commands/waf-event-key-create)。平台开关是 [platform waf-set](/docs/commands/platform-waf-set)。

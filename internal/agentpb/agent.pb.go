@@ -1328,8 +1328,10 @@ type Hello struct {
 	SandboxStartup bool `protobuf:"varint,476,opt,name=sandbox_startup,json=sandboxStartup,proto3" json:"sandbox_startup,omitempty"`
 	// Scores clients and enforces EdgeHost.waf_detection_json and SetWAFBans.
 	AttackDetection bool `protobuf:"varint,477,opt,name=attack_detection,json=attackDetection,proto3" json:"attack_detection,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Takes WAFBan.block.
+	WafIpBlocks   bool `protobuf:"varint,478,opt,name=waf_ip_blocks,json=wafIpBlocks,proto3" json:"waf_ip_blocks,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -2065,6 +2067,13 @@ func (x *Hello) GetSandboxStartup() bool {
 func (x *Hello) GetAttackDetection() bool {
 	if x != nil {
 		return x.AttackDetection
+	}
+	return false
+}
+
+func (x *Hello) GetWafIpBlocks() bool {
+	if x != nil {
+		return x.WafIpBlocks
 	}
 	return false
 }
@@ -14259,8 +14268,13 @@ type WAFBan struct {
 	ScopeId string                 `protobuf:"bytes,2,opt,name=scope_id,json=scopeId,proto3" json:"scope_id,omitempty"` // the environment, project or organization it covers
 	Client  string                 `protobuf:"bytes,3,opt,name=client,proto3" json:"client,omitempty"`                  // an IPv4 address or an IPv6 /64
 	// Seconds left when sent, so a node clock that is off changes nothing. 0: lift the ban.
-	TtlSeconds    uint32 `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
-	OrgId         string `protobuf:"bytes,5,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	TtlSeconds uint32 `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	OrgId      string `protobuf:"bytes,5,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	// An entry of the IP block list (docs/WAF.md "IP blocks"), only sent to agents with
+	// Hello.waf_ip_blocks: client is any address or range, and scope_id and org_id are "*" for the
+	// platform's. permanent: it has no end and ttl_seconds says nothing.
+	Block         bool `protobuf:"varint,6,opt,name=block,proto3" json:"block,omitempty"`
+	Permanent     bool `protobuf:"varint,7,opt,name=permanent,proto3" json:"permanent,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -14328,6 +14342,20 @@ func (x *WAFBan) GetOrgId() string {
 		return x.OrgId
 	}
 	return ""
+}
+
+func (x *WAFBan) GetBlock() bool {
+	if x != nil {
+		return x.Block
+	}
+	return false
+}
+
+func (x *WAFBan) GetPermanent() bool {
+	if x != nil {
+		return x.Permanent
+	}
+	return false
 }
 
 type EdgeRedirect struct {
@@ -25704,7 +25732,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutput\x120\n" +
 	"\x13waf_detections_json\x18\n" +
 	" \x01(\fH\x00R\x11wafDetectionsJsonB\x05\n" +
-	"\x03msg\"\xdd \n" +
+	"\x03msg\"\x82!\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -25819,7 +25847,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\bedge_pow\x18\xd8\x03 \x01(\bR\aedgePow\x12$\n" +
 	"\rfeature_flags\x18\xd9\x03 \x01(\bR\ffeatureFlags\x12(\n" +
 	"\x0fsandbox_startup\x18\xdc\x03 \x01(\bR\x0esandboxStartup\x12*\n" +
-	"\x10attack_detection\x18\xdd\x03 \x01(\bR\x0fattackDetection\"s\n" +
+	"\x10attack_detection\x18\xdd\x03 \x01(\bR\x0fattackDetection\x12#\n" +
+	"\rwaf_ip_blocks\x18\xde\x03 \x01(\bR\vwafIpBlocks\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -26975,14 +27004,16 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x03seq\x18\x03 \x01(\x04R\x03seq\x12\x12\n" +
 	"\x04full\x18\x04 \x01(\bR\x04full\x12*\n" +
 	"\x04bans\x18\x05 \x03(\v2\x16.berth.agent.v1.WAFBanR\x04bans\x12\x1c\n" +
-	"\tconfirmed\x18\x06 \x03(\tR\tconfirmed\"\x83\x01\n" +
+	"\tconfirmed\x18\x06 \x03(\tR\tconfirmed\"\xb7\x01\n" +
 	"\x06WAFBan\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x19\n" +
 	"\bscope_id\x18\x02 \x01(\tR\ascopeId\x12\x16\n" +
 	"\x06client\x18\x03 \x01(\tR\x06client\x12\x1f\n" +
 	"\vttl_seconds\x18\x04 \x01(\rR\n" +
 	"ttlSeconds\x12\x15\n" +
-	"\x06org_id\x18\x05 \x01(\tR\x05orgId\"o\n" +
+	"\x06org_id\x18\x05 \x01(\tR\x05orgId\x12\x14\n" +
+	"\x05block\x18\x06 \x01(\bR\x05block\x12\x1c\n" +
+	"\tpermanent\x18\a \x01(\bR\tpermanent\"o\n" +
 	"\fEdgeRedirect\x12\x1f\n" +
 	"\vsource_path\x18\x01 \x01(\tR\n" +
 	"sourcePath\x12\x1d\n" +

@@ -1,14 +1,16 @@
 import * as React from 'react'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { Ban, Plus, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { ApiError } from '@/lib/api'
 import { q as queries } from '@/lib/queries'
 import { wafAPI, type WAFProjectView } from '@/lib/waf'
 import {
-  DETECTION_NUMBERS, WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, timeLeft, topSignals,
+  DETECTION_NUMBERS, WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, topSignals,
   type DetectionForm, type DetectionNumber, type WAFDetection, type WAFDetectionFilters, type WAFDetectionLevel, type WAFDetectionMode, type WAFDetectionNode, type WAFDetectionPolicy, type WAFEventKey,
 } from '@/lib/waf-detection'
+import { BlockDialog, BlockTable, EmptyList, EndedBlocks, EndedToggle, Facts, useActiveBlocks, useManualBlocks, useNodeName, useNow, usePage, useTimeLeft, type BlockPrefill, type BlockRow } from './waf-ip-blocks'
+import { blockActive, blockReason, type WAFIPBlock } from '@/lib/waf-ip-blocks'
 import { CopyButton, ErrorState, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
 import { can, useOrgRole } from './shell'
@@ -30,12 +32,16 @@ const LEVELS: WAFDetectionLevel[] = ['observe', 'limit', 'ban']
 const PAGE = 5
 const MAX_BANS = 200
 
-/** The Attack detection tab: each environment kind's mode, and one list of bans in force or of what was seen. */
+/** The Attack detection tab: each environment kind's mode, and one list of what is blocked now (by hand or by
+ *  detection) or of what was seen. */
 export function WAFDetectionPanel({ org, project, view, writable }: { org: string; project: string; view: WAFProjectView; writable: boolean }) {
   const owner = can(useOrgRole(org), 'owner')
   const active = useDetections(org, project, { active: true }, MAX_BANS)
   const policies = (['production', 'previews'] as const).map((kind) => [kind, view.settings[kind].detection] as const)
   const guarding = policies.some(([, p]) => p && p.mode !== 'off')
+  const blocks = useActiveBlocks({ org, project })
+  // Manual blocks act whatever the modes are, and their list knows more agents that cannot enforce them.
+  const nodes = blocks.data?.items.length ? blocks.data.nodes : guarding ? active.data?.pages[0]?.nodes ?? [] : []
 
   return <div className="flex flex-col gap-4">
     <div className="grid gap-x-8 gap-y-4 lg:grid-cols-2">
@@ -43,8 +49,8 @@ export function WAFDetectionPanel({ org, project, view, writable }: { org: strin
     </div>
     {/* The node notes say the same by name. */}
     {active.isError && view.detection_warning && <Callout tone="warn">{view.detection_warning}</Callout>}
-    {guarding && <NodeNotes nodes={active.data?.pages[0]?.nodes ?? []} />}
-    <Detections org={org} project={project} writable={writable} owner={owner} active={active} />
+    <NodeNotes nodes={nodes} />
+    <Detections org={org} project={project} writable={writable} owner={owner} active={active} blocks={blocks} />
   </div>
 }
 
@@ -58,11 +64,6 @@ function NodeNotes({ nodes }: { nodes: WAFDetectionNode[] }) {
     { state: 'syncing', tone: 'info', title: t.syncingTitle, body: t.syncing },
   ] as const
   return <>{notes.map((n) => { const names = named(n.state); return names && <Callout key={n.state} tone={n.tone}><span className="font-medium">{n.title(names)}</span>{t.sep}{n.body}</Callout> })}</>
-}
-
-function useNodeName() {
-  const nodes = useQuery(queries.nodes())
-  return (id: string) => nodes.data?.items.find((n) => n.id === id)?.name || id
 }
 
 function useSaveDetection(org: string, project: string, kind: Kind) {
@@ -269,21 +270,10 @@ function useDetections(org: string, project: string, filters: WAFDetectionFilter
   })
 }
 
-function useNow(ticking: boolean) {
-  const [now, setNow] = React.useState(() => Date.now())
-  React.useEffect(() => {
-    setNow(Date.now())
-    if (!ticking) return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [ticking])
-  return now
-}
-
 const col = columnHelper<WAFDetection>()
 const signalCol = columnHelper<WAFDetection['signals'][number]>()
 
-function Detections({ org, project, writable, owner, active }: { org: string; project: string; writable: boolean; owner: boolean; active: ReturnType<typeof useDetections> }) {
+function Detections({ org, project, writable, owner, active, blocks }: { org: string; project: string; writable: boolean; owner: boolean; active: ReturnType<typeof useDetections>; blocks: ReturnType<typeof useActiveBlocks> }) {
   const T = useT(), t = T.extensions.waf.detection, lang = useLang(), qc = useQueryClient()
   const [env, setEnv] = React.useState(''), [level, setLevel] = React.useState<WAFDetectionLevel | ''>('')
   const recent = useDetections(org, project, { env, level }, PAGE)
@@ -293,18 +283,20 @@ function Detections({ org, project, writable, owner, active }: { org: string; pr
   const services = useQuery(queries.services(org, project))
   const nodeName = useNodeName()
   const loaded = active.data?.pages[0]?.items ?? []
-  const now = useNow(loaded.length > 0)
+  const manualLoaded = blocks.data?.items ?? []
+  const now = useNow(loaded.length + manualLoaded.length > 0)
   // A ban that ran out between two polls leaves the list at once.
   const bans = loaded.filter((d) => banActive(d, now))
-  // Opens on the bans when there are any; an environment that only observes never has one.
+  const manualNow = manualLoaded.filter((b) => blockActive(b, now))
+  const total = bans.length + manualNow.length
+  const pending = active.isPending || blocks.isPending
+  // Opens on what is blocked when there is any; an environment that only observes may have nothing.
   const [chosen, setChosen] = React.useState<'bans' | 'recent' | null>(null)
-  const settled = !active.isPending
-  const hadBans = bans.length > 0
-  React.useEffect(() => { if (settled) setChosen((c) => c ?? (hadBans ? 'bans' : 'recent')) }, [settled, hadBans])
+  const any = total > 0
+  React.useEffect(() => { if (!pending) setChosen((c) => c ?? (any ? 'bans' : 'recent')) }, [pending, any])
   const view = chosen ?? 'bans'
-  const [banPage, setBanPage] = React.useState(0)
-  const lastBanPage = Math.max(0, Math.ceil(bans.length / PAGE) - 1)
-  const page = Math.min(banPage, lastBanPage)
+  const [ended, setEnded] = React.useState(false)
+  const [adding, setAdding] = React.useState<BlockPrefill | null>(null)
 
   const [openId, setOpenId] = React.useState<string | null>(null)
   const [releasing, setReleasing] = React.useState<WAFDetection | null>(null)
@@ -316,79 +308,107 @@ function Detections({ org, project, writable, owner, active }: { org: string; pr
   })
   const envName = (id: string) => envs.data?.items.find((e) => e.id === id)?.name ?? (envs.data ? t.unknown : id)
   const serviceName = (id: string) => services.data?.items.find((s) => s.id === id)?.name ?? (services.data ? t.unknown : id)
-  const left = (d: WAFDetection) => { const l = timeLeft(d.expires_at, now); return t.left(l.h, l.m, l.s) }
+  const timeLeftText = useTimeLeft(now)
   const canRelease = (d: WAFDetection) => writable && banActive(d, now) && (d.scope !== 'organization' || owner)
   const opened = openId ? [...bans, ...history.items].find((d) => d.id === openId) : undefined
+
+  const scopeName = (b: WAFIPBlock) => b.scope === 'environment' ? envName(b.environment_id ?? '') : b.scope === 'organization' ? t.scopes.organization : t.scopes.project
+  const manual = useManualBlocks({ owner: { org, project }, writable, isOwner: owner, scopeName, now })
+  const autoRow = (d: WAFDetection): BlockRow => ({
+    id: d.id, address: d.client,
+    meta: `${t.blocks.automatic} · ${d.foreign ? t.wide.organization : d.scope === 'environment' ? envName(d.environment_id) : t.scopes[d.scope]}`,
+    reason: d.foreign ? t.foreign : signalSummary(d.signals, t.signals, t.signalJoin),
+    left: timeLeftText(d.expires_at), refused: d.blocked,
+    onOpen: () => setOpenId(d.id),
+    onLift: canRelease(d) ? () => setReleasing(d) : undefined,
+    locked: writable && !canRelease(d) ? t.ownerOnly : undefined,
+  })
+  // Newest first, whoever added it.
+  const blocked = [
+    ...manualNow.map((b) => ({ at: b.created_at, row: manual.row(b) })),
+    ...bans.map((d) => ({ at: d.started_at, row: autoRow(d) })),
+  ].sort((a, b) => b.at.localeCompare(a.at)).map((x) => x.row)
+  const { rows, pager } = usePage(blocked, PAGE)
 
   const client = col.accessor('client', {
     header: t.columns.client,
     // The button makes the row's detail reachable by keyboard; the whole row opens it by pointer.
-    cell: (c) => <Button type="button" variant="link" className="font-mono text-sm no-underline hover:underline">{c.getValue()}</Button>,
+    cell: (c) => <Button type="button" variant="link" className="h-auto whitespace-normal break-all text-left font-mono text-sm no-underline hover:underline">{c.getValue()}</Button>,
   })
-  const reason = col.accessor('signals', {
-    header: t.columns.reason,
-    cell: (c) => {
-      const d = c.row.original, { top, rest } = topSignals(d.signals)
-      return <span className="whitespace-nowrap text-sm text-body">{d.foreign ? t.foreign : <>{signalSummary(top, t.signals, t.signalJoin)}{rest > 0 && <span className="text-description"> {t.more(rest)}</span>}</>}</span>
-    },
-  })
-  const where = col.accessor('environment_id', {
-    header: t.columns.where,
-    cell: (c) => <span className="block max-w-[220px] truncate font-desc text-sm text-description">{c.row.original.foreign ? t.wide.organization : `${envName(c.getValue())} · ${c.row.original.host}`}</span>,
-  })
-  const banColumns = [client, reason, where,
-    col.accessor('expires_at', { header: t.columns.left, cell: (c) => <span className="whitespace-nowrap font-desc text-sm tabular-nums text-subtitle">{left(c.row.original)}</span> }),
-    ...(writable ? [col.display({ id: 'action', header: () => <span className="sr-only">{t.release}</span>, cell: (c) => {
-      const d = c.row.original
-      const button = <Button type="button" size="sm" disabled={!canRelease(d)} aria-label={t.releaseFor(d.client)} onClick={(e) => { e.stopPropagation(); setReleasing(d) }}>{t.release}</Button>
-      // A disabled button gets no pointer events; the span carries the reason.
-      return <div className="flex justify-end">{canRelease(d) ? button : <Tooltip content={t.ownerOnly}><span tabIndex={0}>{button}</span></Tooltip>}</div>
-    } })] : []),
-  ]
   const recentColumns = [client,
     col.accessor('level', { header: t.columns.level, cell: (c) => <LevelBadge d={c.row.original} /> }),
-    reason, where,
+    col.accessor('signals', {
+      header: t.columns.reason,
+      cell: (c) => {
+        const d = c.row.original, { top, rest } = topSignals(d.signals)
+        return <span className="whitespace-nowrap text-sm text-body">{d.foreign ? t.foreign : <>{signalSummary(top, t.signals, t.signalJoin)}{rest > 0 && <span className="text-description"> {t.more(rest)}</span>}</>}</span>
+      },
+    }),
+    col.accessor('environment_id', {
+      header: t.columns.where,
+      cell: (c) => <span className="block max-w-[220px] truncate font-desc text-sm text-description">{c.row.original.foreign ? t.wide.organization : `${envName(c.getValue())} · ${c.row.original.host}`}</span>,
+    }),
     col.accessor('updated_at', { header: t.columns.at, cell: (c) => <Tooltip content={fmtDateTime(lang, c.getValue())}><time dateTime={c.getValue()} className="whitespace-nowrap font-desc text-sm text-description">{relTime(lang, c.getValue(), now)}</time></Tooltip> }),
   ]
-  const meta = { signals: { hideOnMobile: true }, environment_id: { className: 'max-lg:hidden' }, action: { className: 'w-0', hideOnMobile: true } }
-  const empty = (text: string) => <p className="rounded-lg border border-border-light px-4 py-8 text-center font-desc text-sm text-description">{text}</p>
+  const meta = { signals: { hideOnMobile: true }, environment_id: { className: 'max-lg:hidden' } }
+
+  const block = (d: WAFDetection) => {
+    setOpenId(null)
+    const known = envs.data?.items.some((e) => e.id === d.environment_id)
+    setAdding({
+      address: d.client, scope: known ? 'environment' : 'project', environmentId: known ? d.environment_id : '',
+      reason: d.foreign ? '' : blockReason(signalSummary(d.signals, t.signals, t.signalJoin)),
+    })
+  }
 
   return <section className="flex flex-col gap-2" aria-label={t.list}>
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <Segmented size="sm" aria-label={t.list} value={view} onChange={setChosen} options={[
-        { value: 'bans', label: <>{t.bans} <TabCount>{active.data ? `${bans.length}${active.hasNextPage ? '+' : ''}` : '—'}</TabCount></> },
+        { value: 'bans', label: <>{t.bans} <TabCount>{pending ? '—' : `${total}${active.hasNextPage || blocks.data?.next_before ? '+' : ''}`}</TabCount></> },
         { value: 'recent', label: t.recent },
       ]} />
-      {view === 'recent' && <div className="flex gap-2 max-sm:w-full">
-        <NativeSelect aria-label={t.level} inputSize="sm" className="min-w-0 sm:w-36" value={level} onChange={(e) => setLevel(e.target.value as WAFDetectionLevel | '')}>
+      {view === 'recent' && <div className="flex gap-2 max-sm:order-last max-sm:w-full sm:ml-auto">
+        <NativeSelect aria-label={t.level} inputSize="sm" className="min-w-0 sm:w-32" value={level} onChange={(e) => setLevel(e.target.value as WAFDetectionLevel | '')}>
           <option value="">{t.allLevels}</option>{LEVELS.map((l) => <option key={l} value={l}>{t.levels[l]}</option>)}
         </NativeSelect>
-        <NativeSelect aria-label={t.environment} inputSize="sm" className="min-w-0 sm:w-44" value={env} onChange={(e) => setEnv(e.target.value)}>
+        <NativeSelect aria-label={t.environment} inputSize="sm" className="min-w-0 sm:w-40" value={env} onChange={(e) => setEnv(e.target.value)}>
           <option value="">{t.allEnvironments}</option>{envs.data?.items.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
         </NativeSelect>
       </div>}
+      {writable && <Button type="button" size="sm" variant="primary" className={view === 'recent' ? 'max-sm:ml-auto' : 'ml-auto'} onClick={() => setAdding({})}><Plus />{t.blocks.add}</Button>}
     </div>
     {view === 'bans'
-      ? active.isPending ? <Skeleton className="h-40 w-full rounded" />
-        : active.isError && !active.data ? <ErrorState error={active.error} onRetry={() => active.refetch()} />
-          : bans.length === 0 ? empty(t.bansEmpty)
-            : <div data-testid="waf-bans"><DataTable columns={banColumns} data={bans.slice(page * PAGE, (page + 1) * PAGE)} getRowId={(d) => d.id} onRowClick={(d) => setOpenId(d.id)} meta={meta} />
-              {lastBanPage > 0 && <Pagination page={page + 1} hasPrevious={page > 0} hasNext={page < lastBanPage} loading={false} onPrevious={() => setBanPage(page - 1)} onNext={() => setBanPage(page + 1)} />}</div>
+      ? <>
+        {ended ? <EndedBlocks owner={{ org, project }} row={manual.row} now={now} size={PAGE} />
+          : pending ? <Skeleton className="h-40 w-full rounded" />
+            : active.isError && !active.data ? <ErrorState error={active.error} onRetry={() => active.refetch()} />
+              : <>
+                {blocks.isError && !blocks.data && <ErrorState error={blocks.error} onRetry={() => blocks.refetch()} />}
+                {total === 0 ? <EmptyList>{t.bansEmpty}</EmptyList> : <div data-testid="waf-bans"><BlockTable rows={rows} actions={writable} />{pager}</div>}
+              </>}
+        <EndedToggle ended={ended} onChange={setEnded} />
+      </>
       : recent.isPending ? <Skeleton className="h-40 w-full rounded" />
         : recent.isError && !recent.data ? <ErrorState error={recent.error} onRetry={() => recent.refetch()} />
-          : history.items.length === 0 && !history.hasPrevious ? empty(env || level ? t.recentFiltered : t.recentEmpty)
+          : history.items.length === 0 && !history.hasPrevious ? <EmptyList>{env || level ? t.recentFiltered : t.recentEmpty}</EmptyList>
             : <div data-testid="waf-detections"><DataTable columns={recentColumns} data={history.items} getRowId={(d) => d.id} onRowClick={(d) => setOpenId(d.id)} meta={meta} />
               {(history.hasNext || history.hasPrevious) && <Pagination {...history} loading={recent.isFetchingNextPage} onPrevious={history.previous} onNext={history.next} />}</div>}
 
     <Dialog open={!!opened} onOpenChange={(v) => { if (!v) setOpenId(null) }}>
-      {opened && <DialogContent title={<span className="font-mono">{opened.client}</span>}
-        footer={canRelease(opened) && <Button type="button" onClick={() => { setOpenId(null); setReleasing(opened) }}>{t.release}</Button>}>
-        <Detail d={opened} state={banState(opened, now)} left={left(opened)} env={envName(opened.environment_id)} service={serviceName(opened.service_id)} nodes={opened.nodes.map(nodeName).join(', ')} />
+      {opened && <DialogContent title={<span className="break-all font-mono">{opened.client}</span>}
+        footer={writable && <>
+          {canRelease(opened) && <Button type="button" onClick={() => { setOpenId(null); setReleasing(opened) }}>{t.release}</Button>}
+          <Button type="button" onClick={() => block(opened)}><Ban />{t.blocks.thisIP}</Button>
+        </>}>
+        <Detail d={opened} state={banState(opened, now)} left={timeLeftText(opened.expires_at)} env={envName(opened.environment_id)} service={serviceName(opened.service_id)} nodes={opened.nodes.map(nodeName).join(', ')} />
       </DialogContent>}
     </Dialog>
     <ConfirmDialog open={!!releasing} onOpenChange={(v) => { if (!v) setReleasing(null) }} title={t.releaseTitle}
       body={releasing ? `${t.releaseBody(releasing.client)}${releasing.scope === 'organization' ? ` ${t.releaseOrg}` : ''}` : null}
       confirmLabel={t.release} loading={release.isPending} onConfirm={() => releasing && release.mutate(releasing)} />
+    {manual.dialogs}
+    <BlockDialog open={!!adding} onOpenChange={(v) => { if (!v) setAdding(null) }} owner={{ org, project }} prefill={adding ?? undefined}
+      project={{ environments: envs.data?.items ?? [] }} isOwner={owner} />
   </section>
 }
 
@@ -410,6 +430,7 @@ function Detail({ d, state, left, env, service, nodes }: { d: WAFDetection; stat
     signalCol.accessor('points', { header: t.detail.points, cell: (c) => <span className="text-sm tabular-nums text-title">{c.getValue()}</span> }),
   ]
   const facts: [string, React.ReactNode][] = [
+    [t.blocks.source, t.blocks.automatic],
     ...(d.foreign ? [] : [[t.detail.score, d.score], [t.detail.requests, t.inMinutes(d.requests, d.window_minutes)]] as [string, React.ReactNode][]),
     ...(ban && !d.shadow ? [[t.detail.blocked, d.blocked.toLocaleString()], [t.detail.scope, t.scopes[d.scope]]] as [string, React.ReactNode][] : []),
     [t.detail.started, fmtDateTime(lang, d.started_at)],
@@ -420,8 +441,6 @@ function Detail({ d, state, left, env, service, nodes }: { d: WAFDetection; stat
     <LevelBadge d={d} />
     {d.foreign ? <p className="text-sm text-body">{t.foreign}</p> : <DataTable columns={signalColumns} data={topSignals(d.signals, d.signals.length).top} getRowId={(x) => x.kind} className="[&_td]:h-9 [&_td]:py-1"
       meta={{ count: { className: 'text-right' }, points: { className: 'text-right' } }} />}
-    <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 border-t border-border-light pt-3 text-sm">
-      {facts.map(([k, v]) => <React.Fragment key={k}><dt className="text-description">{k}</dt><dd className="break-words text-right tabular-nums text-body">{v}</dd></React.Fragment>)}
-    </dl>
+    <div className="border-t border-border-light pt-3"><Facts facts={facts} /></div>
   </div>
 }

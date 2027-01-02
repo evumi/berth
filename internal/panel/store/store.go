@@ -25,6 +25,8 @@ type Store interface {
 // SystemStore covers platform-wide tables. Callers must never pass tenant input to it without
 // first resolving the org through an authenticated membership.
 type SystemStore interface {
+	// PlatformIPBlocks are the addresses a platform administrator blocks everywhere.
+	PlatformIPBlocks() WAFIPBlockStore
 	PlatformHTTPS(context.Context) (*HTTPSConfig, error)
 	PutPlatformHTTPS(context.Context, *HTTPSConfig) error
 	// HTTPSOrgs lists only org identities for the certificate reconciler (new in T1).
@@ -474,6 +476,7 @@ type OrgStore interface {
 	// PruneWAFDetections deletes detections last updated before the cutoff, except bans in force.
 	PruneWAFDetections(ctx context.Context, before time.Time) error
 	WAFEventKeyStore
+	WAFIPBlockStore
 
 	HTTPSStore
 	RuntimeLogStore

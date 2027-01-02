@@ -266,6 +266,60 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatalf("listed A's bans: %+v", l)
 			}
 		},
+		"CreateWAFIPBlock": func(t *testing.T) {
+			for _, x := range []core.WAFIPBlock{
+				{ID: "x1", Scope: core.WAFBanProject, ProjectID: a.project.ID, Address: "203.0.113.7"},
+				{ID: "x2", Scope: core.WAFBanEnvironment, ProjectID: b.project.ID, EnvironmentID: a.prod.ID, Address: "203.0.113.7"},
+			} {
+				notFound(t, sb.CreateWAFIPBlock(ctx, &x))
+			}
+		},
+		"WAFIPBlocks": func(t *testing.T) {
+			putIPBlock(t, db.Org(a.org.ID), "0-wib_list", core.WAFIPBlock{Scope: core.WAFBanOrganization})
+			_, e := sb.WAFIPBlocks(ctx, core.WAFIPBlockFilter{ProjectID: a.project.ID, Limit: 10})
+			notFound(t, e)
+			l, e := sb.WAFIPBlocks(ctx, core.WAFIPBlockFilter{Limit: 10})
+			must(t, e)
+			if len(l) != 0 {
+				t.Fatalf("listed A's: %+v", l)
+			}
+		},
+		"WAFIPBlock": func(t *testing.T) {
+			putIPBlock(t, db.Org(a.org.ID), "0-wib_get", core.WAFIPBlock{Scope: core.WAFBanOrganization, Address: "203.0.113.20"})
+			putIPBlock(t, db.System().PlatformIPBlocks(), "0-wib_platform", core.WAFIPBlock{Scope: core.WAFBlockPlatform})
+			for _, s := range []store.WAFIPBlockStore{sb, db.System().PlatformIPBlocks(), db.Org("")} {
+				_, e := s.WAFIPBlock(ctx, "0-wib_get")
+				notFound(t, e)
+			}
+			for _, s := range []store.WAFIPBlockStore{sb, db.Org("")} {
+				_, e := s.WAFIPBlock(ctx, "0-wib_platform")
+				notFound(t, e)
+			}
+		},
+		"RemoveWAFIPBlock": func(t *testing.T) {
+			putIPBlock(t, db.Org(a.org.ID), "0-wib_end", core.WAFIPBlock{Scope: core.WAFBanOrganization, Address: "203.0.113.21"})
+			_, e := sb.RemoveWAFIPBlock(ctx, "0-wib_end", "usr_x", time.Now())
+			notFound(t, e)
+			got, e := db.Org(a.org.ID).WAFIPBlock(ctx, "0-wib_end")
+			must(t, e)
+			if got.RemovedAt != nil {
+				t.Fatal("B lifted A's block")
+			}
+		},
+		"AddWAFIPBlockHits": func(t *testing.T) {
+			putIPBlock(t, db.Org(a.org.ID), "0-wib_hit", core.WAFIPBlock{Scope: core.WAFBanOrganization, Address: "203.0.113.22"})
+			notFound(t, sb.AddWAFIPBlockHits(ctx, "0-wib_hit", 5, time.Now()))
+		},
+		"PruneWAFIPBlocks": func(t *testing.T) {
+			sa := db.Org(a.org.ID)
+			putIPBlock(t, sa, "0-wib_prune", core.WAFIPBlock{Scope: core.WAFBanOrganization, Address: "203.0.113.23"})
+			_, e := sa.RemoveWAFIPBlock(ctx, "0-wib_prune", "usr_x", time.Now().Add(-time.Hour))
+			must(t, e)
+			must(t, sb.PruneWAFIPBlocks(ctx, time.Now()))
+			must(t, db.System().PlatformIPBlocks().PruneWAFIPBlocks(ctx, time.Now()))
+			_, e = sa.WAFIPBlock(ctx, "0-wib_prune")
+			must(t, e)
+		},
 		"CreateWAFEventKey": func(t *testing.T) {
 			notFound(t, sb.CreateWAFEventKey(ctx, &store.WAFEventKey{ID: "wek_bravo", EnvironmentID: a.prod.ID, Cipher: []byte("c"), Nonce: []byte("n")}))
 		},

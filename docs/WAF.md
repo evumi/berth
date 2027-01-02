@@ -734,6 +734,45 @@ without them at 77 (28 minutes), with only refused and unknown routes at 71 (26 
 To go back, choose `observe`: every ban in force ends within seconds on connected nodes. `off` also
 stops the scoring.
 
+## IP blocks
+
+A list of addresses a person blocks, apart from the WAF's rules. An entry in force is refused with
+403 by every ingress node from the moment it is added: whatever the CRS mode (log or block), with
+attack detection off, without the plugin, and without a deployment. Custom rules that deny an
+address keep their meaning: they belong to the WAF's mode and only log in `log`. Nothing turns one
+into the other.
+
+- **What**: one IPv4 or IPv6 address or a CIDR range, IPv4 up to `/16`, IPv6 up to `/32`. Private,
+  shared, loopback and link-local addresses are refused. One IPv6 address is one address; a
+  subscriber has a whole `/64`, which the page offers.
+- **Where**: an environment, a project, or the organization (owners). Platform administrators have
+  a list of their own for every domain of the platform.
+- **How long**: one hour by default; any time up to 366 days, or `permanent`, which an owner has to
+  say. Ended entries stay in the history for the retention of detections.
+- **Refused whatever you confirm**: an address of an ingress node, Cloudflare's ranges and the
+  trusted proxies of the visitor IP settings (everybody behind them would be blocked), and an
+  address that is wholly in the scope's allow list. **Asked first** (409 `ip_block_confirm`): your
+  own address, a range wider than `/24` or `/48`, a range that overlaps the allow list.
+- **Who is who**: the client address of "Visitor IP and Cloudflare"; a forged forwarding header
+  changes nothing. The allow list of attack detection wins over an environment's, project's or
+  organization's entry, not over the platform's. Exempt paths do not: a block covers every path.
+
+The edge checks the list right after it knows the host: before static files, `/_berth/` endpoints,
+the preview gate, attack mode and the WAF. It is a lookup in memory. With no entry for any host the
+cost is one atomic read. A domain that nothing else puts behind Berth Edge goes through it while an
+entry covers it.
+
+Entries travel with the automatic bans, in the same numbered messages, and nodes keep them the same
+way ("Bans on several nodes"): a node that was away is brought up to date when it reconnects, one
+that restarts without the panel reads them from disk, and one that has lost the panel ends them on
+time by itself. An agent that does not know the list (capability `waf_ip_blocks`) is never sent an
+entry and is shown as not protected; its automatic bans go on. Counts of refused requests reach the
+panel about once a minute.
+
+Limits: 500 entries in force for an organization, 20,000 on a node. Open connections (WebSocket,
+SSE) are not cut. Traffic that does not pass the edge is not covered: gRPC and public TCP ports.
+Metrics: `edge_ip_blocks`, `edge_ip_blocks_refused_total`. Adding and lifting is in the audit log.
+
 ## Edge Proof-of-Work Attack Mode
 
 Projects may independently enable **Attack Mode** (`production.attack_mode` / `previews.attack_mode`: `{enabled, difficulty (14..22, default 18), ttl_minutes (5..1440, default 30), auto_trigger_rps (0 = manual only, or 10..100000 req/s per ingress node), bypass_paths (up to 32 literal prefixes starting with '/')}`) inside `WAFSettings` without requiring the platform Coraza WAF plugin to be enabled or recompiling CRS profiles:
@@ -787,3 +826,11 @@ an SSE stream and two WebSockets were not refused in `enforce`. The first run of
 
 Not verified: production traffic and its false positive rate, a real Cloudflare in front of the
 nodes, IPv6 clients on a real network, and load over a network.
+
+IP blocks, the same two nodes, CRS in log mode: the blocked address got 403 from both, another
+address and another project 200; forged `X-Forwarded-For` and `CF-Connecting-IP` changed nothing;
+the block held with the plugin killed, and after an agent restart while the panel was down; it ended
+by itself on time, and a lifted one at once; a permanent platform entry held for two projects. A
+node cut off from the other (where the service runs) still refused by itself. With the previous
+agent on one node, that node was shown as not protected and received nothing; after its upgrade it
+had the entry within seconds. IPv6 is covered by tests only: the machines had no IPv6.

@@ -507,6 +507,8 @@ type Capabilities struct {
 	EdgePow bool
 	// AttackDetection: scores clients and enforces EdgeHost.waf_detection_json and SetWAFBans.
 	AttackDetection bool
+	// WAFIPBlocks: takes entries of the IP block list (WAFBan.block).
+	WAFIPBlocks bool
 	// FeatureFlags: serves /v1/flags on the config listener and /_berth/flags on Berth Edge.
 	FeatureFlags bool
 	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
@@ -620,6 +622,11 @@ func (r *Registry) SupportsEdgePow(nodeID string) bool { return r.Capabilities(n
 // SupportsAttackDetection reports whether the node's connected agent runs attack detection.
 func (r *Registry) SupportsAttackDetection(nodeID string) bool {
 	return r.Capabilities(nodeID).AttackDetection
+}
+
+// SupportsWAFIPBlocks reports whether the node's connected agent enforces the IP block list.
+func (r *Registry) SupportsWAFIPBlocks(nodeID string) bool {
+	return r.Capabilities(nodeID).WAFIPBlocks
 }
 
 // SupportsFeatureFlags reports whether the node's connected agent serves /v1/flags and /_berth/flags.

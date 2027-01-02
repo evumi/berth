@@ -646,6 +646,50 @@ func (o scopedOrg) AddWAFDetectionHits(ctx context.Context, id string, n int64) 
 	return o.OrgStore.AddWAFDetectionHits(ctx, id, n)
 }
 
+// An organization-wide IP block applies in every project, so every member may see it.
+func (o scopedOrg) WAFIPBlocks(ctx context.Context, f core.WAFIPBlockFilter) ([]core.WAFIPBlock, error) {
+	if f.ProjectID != "" && !o.allow(f.ProjectID) {
+		return nil, o.projectNotFound(f.ProjectID)
+	}
+	all, err := o.OrgStore.WAFIPBlocks(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(b core.WAFIPBlock) bool { return b.ProjectID != "" && !o.allow(b.ProjectID) }), nil
+}
+
+func (o scopedOrg) WAFIPBlock(ctx context.Context, id string) (*core.WAFIPBlock, error) {
+	b, err := o.OrgStore.WAFIPBlock(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if b.ProjectID != "" && !o.allow(b.ProjectID) {
+		return nil, fmt.Errorf("IP block %s: %w", id, core.ErrNotFound)
+	}
+	return b, nil
+}
+
+func (o scopedOrg) CreateWAFIPBlock(ctx context.Context, b *core.WAFIPBlock) error {
+	if b.ProjectID != "" && !o.allow(b.ProjectID) {
+		return o.projectNotFound(b.ProjectID)
+	}
+	return o.OrgStore.CreateWAFIPBlock(ctx, b)
+}
+
+func (o scopedOrg) RemoveWAFIPBlock(ctx context.Context, id, by string, at time.Time) (*core.WAFIPBlock, error) {
+	if _, err := o.WAFIPBlock(ctx, id); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.RemoveWAFIPBlock(ctx, id, by, at)
+}
+
+func (o scopedOrg) AddWAFIPBlockHits(ctx context.Context, id string, n int64, at time.Time) error {
+	if _, err := o.WAFIPBlock(ctx, id); err != nil {
+		return err
+	}
+	return o.OrgStore.AddWAFIPBlockHits(ctx, id, n, at)
+}
+
 func (o scopedOrg) WAFEventKeys(ctx context.Context, projectID string) ([]store.WAFEventKey, error) {
 	if !o.allow(projectID) {
 		return nil, o.projectNotFound(projectID)

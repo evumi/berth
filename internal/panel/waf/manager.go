@@ -640,6 +640,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	settings := map[[2]string]*core.WAFSettings{}
 	envs := map[[2]string]*core.Environment{}
 	repos := map[[3]string]*core.WAFRepo{}
+	blocks := blockCover{m: m, orgs: map[string][]core.WAFIPBlock{}}
 	keys := eventKeys{m: m, projects: map[[2]string]map[string][]core.WAFEventKey{}}
 	for _, d := range domains {
 		if d.StorageEndpoint || d.StorageBucket != "" {
@@ -694,12 +695,16 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		}
 		// Edge PoW Attack Mode runs natively inside Berth Edge even when Coraza WAF is off.
 		attackMode := core.EffectiveAttackMode(*s, env.Kind)
-		detection := core.EffectiveWAFDetection(*s, env.Kind, env.ProjectID)
+		detection := core.EdgeWAFDetection(*s, env.Kind, env.ProjectID)
 		h, served := out.Hosts[d.ID]
-		if profile == nil && attackMode == nil && (detection == nil || !served) {
+		blocked, err := blocks.cover(ctx, os, env)
+		if err != nil {
+			return nil, err
+		}
+		if profile == nil && attackMode == nil && !served && !blocked {
 			continue // detection alone never puts a domain behind the edge
 		}
-		if detection != nil {
+		if detection.Mode != core.WAFDetectOff {
 			if detection.EventKeys, err = keys.of(ctx, os, env); err != nil {
 				return nil, err
 			}
