@@ -7179,6 +7179,14 @@ list (`waf_ip_blocks`, migration 0135) shares `SetWAFBans`, its numbering and th
 with the automatic bans, and is checked before everything else a host does
 (`internal/agent/edge/ipblocks.go`, gate `waf_ip_blocks`).
 
+**API routes and trusted gateways** ([WAF.md](WAF.md)). API routes and `path_match` on exclusions are
+part of the WAF profile; a route that names a service gives its hosts a profile of their own. Gateway
+keys live in `waf_gateway_keys` (migration 0136, sealed with the org DEK) and reach the edge as
+`EdgeHost.waf_gateway_json`, never a container. The agent's `Hello.waf_api_routes` gates all three:
+older agents get the profile without routes and matched exclusions, and no keys. The node's WAF
+status in the heartbeat carries engine numbers and the last hour's inspection counts by service,
+which the panel keeps nowhere.
+
 
 ## Optional JavaScript extensions
 

@@ -9,9 +9,10 @@ import {
   DETECTION_NUMBERS, WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_MAX_GROUP_CLIENTS, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, topSignals,
   type DetectionForm, type DetectionNumber, type WAFScanGroup, type WAFDetection, type WAFDetectionFilters, type WAFDetectionLevel, type WAFDetectionMode, type WAFDetectionNode, type WAFDetectionPolicy, type WAFEventKey,
 } from '@/lib/waf-detection'
-import { BlockDialog, BlockTable, EmptyList, EndedBlocks, EndedToggle, Facts, useActiveBlocks, useManualBlocks, useNodeName, useNow, usePage, useTimeLeft, type BlockPrefill, type BlockRow } from './waf-ip-blocks'
+import { BlockDialog, BlockTable, EmptyList, EndedBlocks, EndedToggle, Facts, useActiveBlocks, useManualBlocks, useNodeList, useNow, usePage, useTimeLeft, type BlockPrefill, type BlockRow } from './waf-ip-blocks'
 import { blockActive, blockReason, type WAFIPBlock } from '@/lib/waf-ip-blocks'
 import { CopyButton, ErrorState, Segmented } from './common'
+import { visibleEnvs } from './preview'
 import { ConfirmDialog } from './confirm'
 import { can, useOrgRole } from './shell'
 import { toastError } from './toast-error'
@@ -56,8 +57,8 @@ export function WAFDetectionPanel({ org, project, view, writable }: { org: strin
 
 function NodeNotes({ nodes }: { nodes: WAFDetectionNode[] }) {
   const t = useT().extensions.waf.detection.nodes
-  const name = useNodeName()
-  const named = (state: WAFDetectionNode['state']) => nodes.filter((n) => n.state === state).map((n) => name(n.node)).join(', ')
+  const nodeList = useNodeList()
+  const named = (state: WAFDetectionNode['state']) => nodeList(nodes.filter((n) => n.state === state).map((n) => n.node))
   const notes = [
     { state: 'unsupported', tone: 'danger', title: t.unsupportedTitle, body: t.unsupported },
     { state: 'offline', tone: 'warn', title: t.offlineTitle, body: t.offline },
@@ -112,6 +113,8 @@ function PolicyDialog({ org, project, kind, policy, writable, owner, onSaved }: 
   const [form, setForm] = React.useState(() => detectionForm(policy))
   const [group, setGroup] = React.useState<Group>('limits')
   const [apiError, setApiError] = React.useState<{ field: string; message: string } | null>(null)
+  // Values of keys made here, by ID: kept in memory while the dialog is open, across its groups.
+  const [made, setMade] = React.useState<Record<string, string>>({})
   const save = useSaveDetection(org, project, kind)
   const errors = detectionFormErrors(form)
   const patch = detectionPatch(policy, form)
@@ -188,7 +191,7 @@ function PolicyDialog({ org, project, kind, policy, writable, owner, onSaved }: 
       </>}
       {group === 'events' && <>
         <p className="font-desc text-sm text-description">{t.events.hint}</p>
-        <EventKeys org={org} project={project} kind={kind} writable={writable} />
+        <EventKeys org={org} project={project} kind={kind} writable={writable} made={made} setMade={setMade} />
         <fieldset className="min-w-0" disabled={!writable}>
           <legend className="mb-2 text-sm font-medium text-title">{t.events.types}</legend>
           <div className="grid gap-x-3 gap-y-2 sm:grid-cols-3">{WAF_APP_EVENTS.map((type) => <label key={type} className="flex items-center gap-2 text-sm text-body">
@@ -204,22 +207,23 @@ function PolicyDialog({ org, project, kind, policy, writable, owner, onSaved }: 
 }
 
 /** The keys of this kind's environments. They are made and deleted at once, not with the form. */
-function EventKeys({ org, project, kind, writable }: { org: string; project: string; kind: Kind; writable: boolean }) {
+function EventKeys({ org, project, kind, writable, made, setMade }: { org: string; project: string; kind: Kind; writable: boolean; made: Record<string, string>; setMade: React.Dispatch<React.SetStateAction<Record<string, string>>> }) {
   const T = useT(), t = T.extensions.waf.detection.events, lang = useLang(), qc = useQueryClient()
   const key = ['waf-event-keys', org, project]
   const keys = useQuery({ queryKey: key, queryFn: () => wafAPI.eventKeys(org, project) })
   const envs = useQuery(queries.environments(org, project))
-  const mine = (envs.data?.items ?? []).filter((e) => (e.kind === 'production') === (kind === 'production'))
+  const sameKind = (e: { kind: string }) => (e.kind === 'production') === (kind === 'production')
+  // Keys of a preview that is gone stay listed, so they can be deleted; none can be made for it.
+  const mine = (envs.data?.items ?? []).filter(sameKind)
+  const choices = visibleEnvs(envs.data?.items ?? []).filter(sameKind)
   const [chosen, setChosen] = React.useState('')
-  const env = mine.find((e) => e.id === chosen) ?? mine[0]
-  // The value lives here only, until the dialog closes.
-  const [made, setMade] = React.useState<WAFEventKey | null>(null)
+  const env = choices.find((e) => e.id === chosen) ?? choices[0]
   const [removing, setRemoving] = React.useState<WAFEventKey | null>(null)
   const refresh = () => void qc.invalidateQueries({ queryKey: key })
-  const create = useMutation({ mutationFn: (id: string) => wafAPI.createEventKey(org, project, id), gcTime: 0, onSuccess: setMade, onError: (e) => toastError(T, e), onSettled: refresh })
+  const create = useMutation({ mutationFn: (id: string) => wafAPI.createEventKey(org, project, id), gcTime: 0, onSuccess: (k) => setMade((m) => ({ ...m, [k.id]: k.key ?? '' })), onError: (e) => toastError(T, e), onSettled: refresh })
   const remove = useMutation({
     mutationFn: (k: WAFEventKey) => wafAPI.deleteEventKey(org, project, k.id),
-    onSuccess: (_, k) => { toast(t.removed); if (made?.id === k.id) setMade(null) },
+    onSuccess: (_, k) => { toast(t.removed); setMade(({ [k.id]: _gone, ...rest }) => rest) },
     onError: (e) => toastError(T, e),
     onSettled: () => { setRemoving(null); refresh() },
   })
@@ -229,8 +233,8 @@ function EventKeys({ org, project, kind, writable }: { org: string; project: str
     <div className="flex flex-wrap items-center gap-2">
       <h5 className="mr-auto text-sm font-medium text-title">{t.keys}</h5>
       {writable && <>
-        {mine.length > 1 && <NativeSelect inputSize="sm" aria-label={t.environment} className="w-40" value={env?.id} onChange={(e) => setChosen(e.target.value)}>
-          {mine.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
+        {choices.length > 1 && <NativeSelect inputSize="sm" aria-label={t.environment} className="w-40" value={env?.id} onChange={(e) => setChosen(e.target.value)}>
+          {choices.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
         </NativeSelect>}
         <Button type="button" size="sm" disabled={!env || full || keys.isPending} loading={create.isPending} onClick={() => env && create.mutate(env.id)}><Plus />{t.create}</Button>
       </>}
@@ -245,8 +249,8 @@ function EventKeys({ org, project, kind, writable }: { org: string; project: str
               <span className="whitespace-nowrap font-desc text-description">{t.at(relTime(lang, k.created_at))}</span>
               {writable && <Tooltip content={t.remove}><Button type="button" size="icon-sm" variant="ghost" aria-label={`${t.remove} ${k.id}`} onClick={() => setRemoving(k)}><Trash2 /></Button></Tooltip>}
             </div>
-            {made?.id === k.id && made.key && <div className="flex flex-col gap-1.5 pb-1">
-              <div className="flex items-center gap-2"><code className="min-w-0 flex-1 truncate rounded bg-surface-strong px-2 py-1 font-mono text-xs text-body">{made.key}</code><CopyButton value={made.key} /></div>
+            {made[k.id] && <div className="flex flex-col gap-1.5 pb-1">
+              <div className="flex items-center gap-2"><code className="min-w-0 flex-1 truncate rounded bg-surface-strong px-2 py-1 font-mono text-xs text-body">{made[k.id]}</code><CopyButton value={made[k.id]!} /></div>
               <p className="font-desc text-xs text-description">{t.created}</p>
             </div>}
           </li>)}</ul>}
@@ -282,7 +286,7 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
   const history = useCursorPagination({ ...recent, isFetching: recent.isFetchingNextPage }, `${org} ${project} ${env} ${level}`)
   const envs = useQuery(queries.environments(org, project))
   const services = useQuery(queries.services(org, project))
-  const nodeName = useNodeName()
+  const nodeList = useNodeList()
   const loaded = active.data?.pages[0]?.items ?? []
   const manualLoaded = blocks.data?.items ?? []
   const now = useNow(loaded.length + manualLoaded.length > 0)
@@ -303,7 +307,7 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
   const [releasing, setReleasing] = React.useState<WAFDetection | null>(null)
   const release = useMutation({
     mutationFn: (d: WAFDetection) => wafAPI.releaseBan(org, project, d.id),
-    onSuccess: (d) => { toast(d.pending_nodes?.length ? t.releasePending(d.pending_nodes.map(nodeName).join(', ')) : t.releaseDone) },
+    onSuccess: (d) => { toast(d.pending_nodes?.length ? t.releasePending(nodeList(d.pending_nodes)) : t.releaseDone) },
     onError: (e) => toastError(T, e),
     onSettled: () => { setReleasing(null); void qc.invalidateQueries({ queryKey: ['waf-detections', org, project] }) },
   })
@@ -355,7 +359,7 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
 
   const block = (d: WAFDetection) => {
     setOpenId(null)
-    const known = envs.data?.items.some((e) => e.id === d.environment_id)
+    const known = visibleEnvs(envs.data?.items ?? []).some((e) => e.id === d.environment_id)
     setAdding({
       address: d.client, scope: known ? 'environment' : 'project', environmentId: known ? d.environment_id : '',
       reason: d.foreign ? '' : blockReason(signalSummary(d.signals, t.signals, t.signalJoin)),
@@ -373,7 +377,7 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
           <option value="">{t.allLevels}</option>{LEVELS.map((l) => <option key={l} value={l}>{t.levels[l]}</option>)}
         </NativeSelect>
         <NativeSelect aria-label={t.environment} inputSize="sm" className="min-w-0 sm:w-40" value={env} onChange={(e) => setEnv(e.target.value)}>
-          <option value="">{t.allEnvironments}</option>{envs.data?.items.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
+          <option value="">{t.allEnvironments}</option>{visibleEnvs(envs.data?.items ?? []).map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
         </NativeSelect>
       </div>}
       {writable && <Button type="button" size="sm" variant="primary" className={view === 'recent' ? 'max-sm:ml-auto' : 'ml-auto'} onClick={() => setAdding({})}><Plus />{t.blocks.add}</Button>}
@@ -386,6 +390,7 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
               : <>
                 {blocks.isError && !blocks.data && <ErrorState error={blocks.error} onRetry={() => blocks.refetch()} />}
                 {total === 0 ? <EmptyList>{t.bansEmpty}</EmptyList> : <div data-testid="waf-bans"><BlockTable rows={rows} actions={writable} />{pager}</div>}
+                {blocks.data?.next_before && <p className="font-desc text-xs text-description">{t.blocks.truncated(manualLoaded.length)}</p>}
               </>}
         <EndedToggle ended={ended} onChange={setEnded} />
       </>
@@ -404,7 +409,7 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
           {canRelease(opened) && <Button type="button" onClick={() => { setOpenId(null); setReleasing(opened) }}>{t.release}</Button>}
           <Button type="button" onClick={() => block(opened)}><Ban />{t.blocks.thisIP}</Button>
         </>}>
-        <Detail d={opened} state={banState(opened, now)} left={timeLeftText(opened.expires_at)} env={envName(opened.environment_id)} service={serviceName(opened.service_id)} nodes={opened.nodes.map(nodeName).join(', ')} />
+        <Detail d={opened} state={banState(opened, now)} left={timeLeftText(opened.expires_at)} env={envName(opened.environment_id)} service={serviceName(opened.service_id)} nodes={nodeList(opened.nodes)} />
       </DialogContent>}
     </Dialog>
     <ConfirmDialog open={!!releasing} onOpenChange={(v) => { if (!v) setReleasing(null) }} title={t.releaseTitle}
@@ -412,7 +417,7 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
       confirmLabel={t.release} loading={release.isPending} onConfirm={() => releasing && release.mutate(releasing)} />
     {manual.dialogs}
     <BlockDialog open={!!adding} onOpenChange={(v) => { if (!v) setAdding(null) }} owner={{ org, project }} prefill={adding ?? undefined}
-      project={{ environments: envs.data?.items ?? [] }} isOwner={owner} />
+      project={{ environments: visibleEnvs(envs.data?.items ?? []) }} isOwner={owner} />
   </section>
 }
 

@@ -6,11 +6,12 @@ import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { ApiError, type BlockProblem } from '@/lib/api'
 import { q as queries } from '@/lib/queries'
 import {
-  WAF_MAX_BLOCK_MINUTES, WAF_MAX_BLOCK_REASON, blockActive, ipv6Prefix64, wafBlocksAPI,
+  WAF_MAX_BLOCK_MINUTES, blockActive, blockReason, listActiveBlocks, ipv6Prefix64, wafBlocksAPI,
   type WAFBlockOwner, type WAFBlockScope, type WAFIPBlock, type WAFIPBlockInput,
 } from '@/lib/waf-ip-blocks'
 import { ErrorState } from './common'
 import { ConfirmDialog } from './confirm'
+import { useMe } from './shell'
 import { toastError } from './toast-error'
 import { Button } from './ui/button'
 import { DataTable, columnHelper } from './ui/data-table'
@@ -22,16 +23,28 @@ import { Tooltip } from './ui/menu'
 
 const useBlockText = () => useT().extensions.waf.detection.blocks
 
+/** A node's name, or undefined for those who cannot read the node list (it is the platform admins'). */
 export function useNodeName() {
-  const nodes = useQuery(queries.nodes())
-  return (id: string) => nodes.data?.items.find((n) => n.id === id)?.name || id
+  const admin = !!useMe().platform_admin
+  const nodes = useQuery({ ...queries.nodes(), enabled: admin })
+  return (id: string) => (admin ? nodes.data?.items.find((n) => n.id === id)?.name || id : undefined)
+}
+
+/** Several nodes in words: their names, or how many they are. */
+export function useNodeList() {
+  const name = useNodeName(), t = useBlockText()
+  return (ids: string[]) => {
+    if (!ids.length) return ''
+    const names = ids.map(name)
+    return names.every(Boolean) ? names.join(', ') : t.nodeCount(ids.length)
+  }
 }
 
 /** The entries in force. The nodes say which of them can enforce them. */
 export function useActiveBlocks(owner: WAFBlockOwner) {
   return useQuery({
     queryKey: ['waf-ip-blocks', owner?.org ?? '', owner?.project ?? ''],
-    queryFn: () => wafBlocksAPI.list(owner, { active: true }),
+    queryFn: () => listActiveBlocks(owner),
     refetchInterval: 10000,
   })
 }
@@ -56,7 +69,7 @@ export function BlockDialog({ open, onOpenChange, owner, project, isOwner = true
 }
 
 function BlockForm({ owner, project, isOwner, prefill, onDone }: { owner: WAFBlockOwner; project?: ProjectScope; isOwner: boolean; prefill?: BlockPrefill; onDone: () => void }) {
-  const T = useT(), t = useBlockText(), d = T.extensions.waf.detection, qc = useQueryClient(), nodeName = useNodeName()
+  const T = useT(), t = useBlockText(), d = T.extensions.waf.detection, qc = useQueryClient(), nodeList = useNodeList()
   const [address, setAddress] = React.useState(prefill?.address ?? '')
   const [scope, setScope] = React.useState<WAFBlockScope>(prefill?.scope ?? 'project')
   const [chosenEnv, setEnv] = React.useState(prefill?.environmentId ?? '')
@@ -74,13 +87,15 @@ function BlockForm({ owner, project, isOwner, prefill, onDone }: { owner: WAFBlo
   const minutes = duration === 'custom' ? Number(amount) * UNITS[unit] : duration === 'permanent' ? 0 : PRESETS[duration]
   const badAmount = duration === 'custom' && (!/^\d+$/.test(amount.trim()) || minutes < 1 || minutes > WAF_MAX_BLOCK_MINUTES)
   const wide64 = ipv6Prefix64(address)
+  // The server counts bytes, so a character limit on the field would not do.
+  const longReason = blockReason(reason.trim()) !== reason.trim()
 
   const save = useMutation({
     mutationFn: (body: WAFIPBlockInput) => wafBlocksAPI.create(owner, body),
     onSuccess: (b) => {
       const notes = [
-        b.pending_nodes?.length ? t.pending(b.pending_nodes.map(nodeName).join(', ')) : '',
-        b.unsupported_nodes?.length ? t.unsupported(b.unsupported_nodes.map(nodeName).join(', ')) : '',
+        b.pending_nodes?.length ? t.pending(nodeList(b.pending_nodes)) : '',
+        b.unsupported_nodes?.length ? t.unsupported(nodeList(b.unsupported_nodes)) : '',
       ].filter(Boolean)
       toast([t.done(b.address), ...notes].join(' · '), b.unsupported_nodes?.length ? 'info' : undefined)
       void qc.invalidateQueries({ queryKey: ['waf-ip-blocks'] })
@@ -97,7 +112,7 @@ function BlockForm({ owner, project, isOwner, prefill, onDone }: { owner: WAFBlo
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
     setTouched(true)
-    if (!address.trim() || badAmount || problems?.refused || save.isPending) return
+    if (!address.trim() || badAmount || longReason || problems?.refused || save.isPending) return
     setError('')
     save.mutate({
       address: address.trim(), reason: reason.trim(),
@@ -147,8 +162,8 @@ function BlockForm({ owner, project, isOwner, prefill, onDone }: { owner: WAFBlo
         </Field>}
       </div>
       {!isOwner && <p className="-mt-2 font-desc text-xs text-description">{t.ownerOnly}</p>}
-      <Field label={t.reason} htmlFor="waf-block-reason" hint={t.reasonHint}>
-        <Input id="waf-block-reason" maxLength={WAF_MAX_BLOCK_REASON} value={reason} onChange={(e) => edit(setReason)(e.target.value)} />
+      <Field label={t.reason} htmlFor="waf-block-reason" hint={t.reasonHint} error={longReason ? t.reasonTooLong : undefined}>
+        <Input id="waf-block-reason" aria-invalid={longReason || undefined} value={reason} onChange={(e) => edit(setReason)(e.target.value)} />
       </Field>
       {problems && <Callout tone={problems.refused ? 'danger' : 'warn'}>
         <p className="font-medium">{problems.refused ? t.refused : t.warning}</p>
@@ -234,13 +249,13 @@ export function useTimeLeft(now: number) {
 export function useManualBlocks({ owner, writable, isOwner = true, scopeName, now }: {
   owner: WAFBlockOwner; writable: boolean; isOwner?: boolean; scopeName: (b: WAFIPBlock) => string; now: number
 }) {
-  const T = useT(), t = useBlockText(), d = T.extensions.waf.detection, lang = useLang(), qc = useQueryClient(), nodeName = useNodeName()
+  const T = useT(), t = useBlockText(), d = T.extensions.waf.detection, lang = useLang(), qc = useQueryClient(), nodeList = useNodeList()
   const left = useTimeLeft(now)
   const [opened, setOpened] = React.useState<WAFIPBlock | null>(null)
   const [lifting, setLifting] = React.useState<WAFIPBlock | null>(null)
   const lift = useMutation({
     mutationFn: (b: WAFIPBlock) => wafBlocksAPI.remove(owner, b.id),
-    onSuccess: (b) => { toast(b.pending_nodes?.length ? d.releasePending(b.pending_nodes.map(nodeName).join(', ')) : d.releaseDone) },
+    onSuccess: (b) => { toast(b.pending_nodes?.length ? d.releasePending(nodeList(b.pending_nodes)) : d.releaseDone) },
     onError: (e) => toastError(T, e),
     onSettled: () => { setLifting(null); void qc.invalidateQueries({ queryKey: ['waf-ip-blocks'] }) },
   })
@@ -308,12 +323,14 @@ export function EndedBlocks({ owner, row, now, size }: { owner: WAFBlockOwner; r
   const items = (q.data?.pages.flatMap((p) => p.items) ?? []).filter((b) => !blockActive(b, now))
   const { rows, pager } = usePage(items, size)
   // Pages of entries still in force would show as an empty history.
-  const { hasNextPage, isFetchingNextPage, fetchNextPage } = q
-  React.useEffect(() => { if (hasNextPage && !isFetchingNextPage) void fetchNextPage() }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = q
+  // A page that failed is asked for again by hand, not in a loop.
+  React.useEffect(() => { if (hasNextPage && !isFetchingNextPage && !isFetchNextPageError) void fetchNextPage() }, [hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage])
   if (q.isPending) return <Skeleton className="h-40 w-full rounded" />
   if (q.isError && !q.data) return <ErrorState error={q.error} onRetry={() => q.refetch()} />
-  if (!items.length) return <EmptyList>{t.endedEmpty}</EmptyList>
-  return <div data-testid="waf-ended"><BlockTable rows={rows.map(row)} actions={false} ended />{pager}</div>
+  const failed = isFetchNextPageError && <ErrorState error={q.error} onRetry={() => void fetchNextPage()} />
+  if (!items.length) return failed || <EmptyList>{t.endedEmpty}</EmptyList>
+  return <div data-testid="waf-ended"><BlockTable rows={rows.map(row)} actions={false} ended />{pager}{failed}</div>
 }
 
 export function EndedToggle({ ended, onChange }: { ended: boolean; onChange: (v: boolean) => void }) {
@@ -324,7 +341,7 @@ export function EndedToggle({ ended, onChange }: { ended: boolean; onChange: (v:
 // ---------- the platform's own list ----------
 
 export function PlatformBlocks() {
-  const T = useT(), t = useBlockText(), d = T.extensions.waf.detection, nodeName = useNodeName()
+  const T = useT(), t = useBlockText(), d = T.extensions.waf.detection, nodeList = useNodeList()
   const active = useActiveBlocks(null)
   const [adding, setAdding] = React.useState(false)
   const [ended, setEnded] = React.useState(false)
@@ -333,7 +350,7 @@ export function PlatformBlocks() {
   const items = (active.data?.items ?? []).filter((b) => blockActive(b, now))
   const { rows, pager } = usePage(items, 5)
   const nodes = active.data?.nodes ?? []
-  const behind = nodes.filter((n) => n.state === 'unsupported').map((n) => nodeName(n.node)).join(', ')
+  const behind = nodeList(nodes.filter((n) => n.state === 'unsupported').map((n) => n.node))
   return <section className="flex flex-col gap-3" aria-label={t.platformTitle}>
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div className="min-w-0 flex-1">
@@ -348,6 +365,7 @@ export function PlatformBlocks() {
         : active.isError && !active.data ? <ErrorState error={active.error} onRetry={() => active.refetch()} />
           : !items.length ? <EmptyList>{t.platformEmpty}</EmptyList>
             : <div data-testid="waf-platform-blocks"><BlockTable rows={rows.map(manual.row)} actions />{pager}</div>}
+    {!ended && active.data?.next_before && <p className="font-desc text-xs text-description">{t.truncated(items.length)}</p>}
     <EndedToggle ended={ended} onChange={setEnded} />
     {manual.dialogs}
     <BlockDialog open={adding} onOpenChange={setAdding} owner={null} />

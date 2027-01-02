@@ -126,6 +126,16 @@ type observedRoute struct {
 	Covered bool `json:"covered"`
 }
 
+// protocolOnly also takes a text/plain body the rule set read as a form with a line break in it
+// (921150): JSON over several lines looks like that until a route says it is JSON.
+func protocolOnly(e core.WAFEvent) bool {
+	ms := e.Matches
+	if e.ContentType == "text/plain" {
+		ms = slices.DeleteFunc(slices.Clone(ms), func(m core.WAFMatch) bool { return m.RuleID == 921150 })
+	}
+	return len(ms) > 0 && core.WAFEventKind(ms) == core.WAFKindProtocol
+}
+
 const maxObservedEvents = 1000
 
 // getWAFObservedRoutes lists them from the newest events, so a route is made from what was seen
@@ -155,7 +165,7 @@ func (s *server) getWAFObservedRoutes(w http.ResponseWriter, r *http.Request) {
 			for _, e := range es {
 				before = e.ID
 				read++
-				if core.WAFEventKind(e.Matches) != core.WAFKindProtocol || e.Route == "" || e.Route == "*" || rule == 911100 && slices.ContainsFunc(e.Matches, func(m core.WAFMatch) bool { return m.RuleID == 920420 }) {
+				if !protocolOnly(e) || e.Route == "" || e.Route == "*" || rule == 911100 && slices.ContainsFunc(e.Matches, func(m core.WAFMatch) bool { return m.RuleID == 920420 }) {
 					continue
 				}
 				k := key{e.ServiceID, e.EnvironmentID, e.Method, e.Route, e.ContentType}

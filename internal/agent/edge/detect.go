@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"math/bits"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,6 +87,9 @@ type detBucket struct {
 type detScope struct {
 	env     string
 	records atomic.Int64
+	// scripted: an application of the environment answered under a path that scanners also try
+	// (/index.php, /wp-admin): see ordinaryHere.
+	scripted atomic.Bool
 }
 
 type detKey struct {
@@ -181,6 +186,11 @@ func (d *detector) decodeDetection(raw []byte, org, env, scope string) (*hostDet
 		return nil, err
 	}
 	h.WAFDetectionPolicy = h.WAFDetectionPolicy.Normalized()
+	// What a newer panel knows and this agent does not is left out, not a reason to detect nothing.
+	maps.DeleteFunc(h.Weights, func(kind string, _ int) bool {
+		return !slices.ContainsFunc(detSpecs, func(s core.WAFSignalSpec) bool { return s.Kind == kind })
+	})
+	h.AppEventsOff = slices.DeleteFunc(h.AppEventsOff, func(t string) bool { return !slices.Contains(core.WAFAppEventTypes(), t) })
 	if err := h.Validate(); err != nil {
 		return nil, err
 	}
@@ -349,7 +359,7 @@ func (s *Server) detectAdmit(w http.ResponseWriter, r *http.Request, e *hostEntr
 		return true
 	}
 	addr, _, ok := s.clientIP(r, e)
-	if !ok {
+	if st := reqStateOf(r); !ok || st != nil && st.gatewayUnsure {
 		return true
 	}
 	client, ok := judgeable(h, e, addr)
@@ -457,7 +467,7 @@ func signalOf(r *http.Request, det *detRequest, status int) (kind int, route boo
 		rawPath = r.URL.Path
 	}
 	lower := strings.ToLower(r.URL.Path)
-	if isProbePath(rawPath, lower) {
+	if isProbePath(rawPath, lower) && !ordinaryHere(rawPath, lower, status, det.h.scope.scripted.Load()) {
 		return detProbe, true
 	}
 	switch r.Method {
@@ -479,6 +489,22 @@ func signalOf(r *http.Request, det *detRequest, status int) (kind int, route boo
 		return detNotFound, true
 	}
 	return detNone, false
+}
+
+// ordinaryHere says that a refusal of a path scanners like may as well be a visitor's. Files with
+// secrets and traversal are nobody's business anywhere. A script or an admin page is part of many
+// applications: one that answers 400, 401, 403 or 422 is there, and where such pages are served
+// (scripted) a missing one is a missing page.
+func ordinaryHere(rawPath, lower string, status int, scripted bool) bool {
+	if probeClass(rawPath, lower) != core.WAFScanPanels {
+		return false
+	}
+	return scripted && scriptedPath(lower) || status != http.StatusNotFound && status != http.StatusGone || isAssetExtension(lower)
+}
+
+// scriptedPath is a cheap look at whether a path may be one ordinaryHere is about.
+func scriptedPath(p string) bool {
+	return strings.Contains(p, "/wp-") || strings.Contains(p, ".php") || strings.Contains(p, ".asp") || strings.Contains(p, ".jsp") || strings.Contains(p, ".cgi") || strings.Contains(p, "/cgi-bin/")
 }
 
 // routeBit hashes a path with its ids taken out, so /orders/1 and /orders/2 are one route. The
@@ -514,6 +540,9 @@ func looksLikeID(s string) bool {
 func (s *Server) detectFinish(r *http.Request, e *hostEntry, det *detRequest, status int) {
 	if det.h == nil || status == 0 {
 		return
+	}
+	if status < 300 && status >= 200 && det.reached && scriptedPath(r.URL.Path) && !det.h.scope.scripted.Load() {
+		det.h.scope.scripted.Store(true)
 	}
 	kind, route := signalOf(r, det, status)
 	if kind == detNone || det.h.weights[kind] == 0 {
@@ -592,6 +621,7 @@ func (d *detector) score(h *hostDetect, client netip.Addr, sig detSignal) *core.
 		rec.level, rec.id = 0, ""
 	}
 	rec.signal = m
+	rec.seen = max(rec.seen, m) // an application's event comes without a request here
 	if sig.group {
 		rec.groupAt = m
 	}
@@ -820,23 +850,23 @@ func (d *detector) makeRoom(sh *detShard, scope *detScope, m uint32) bool {
 			return true
 		}
 	}
-	// Replace the longest idle of a few records that reached no level: this environment's own
-	// when it is at its bound, otherwise one of an environment that holds more than it does.
+	// Replace one of a few records: this environment's own when it is at its bound, otherwise
+	// also one of an environment that holds more than it does. Clients at no level go first, then
+	// the lowest level, and of those the longest idle. None is beyond it: otherwise a flood of
+	// clients that reached a level would keep everybody else from being judged for a day.
 	var victim detKey
 	var idle *detRecord
-	n := 0
+	n, rank := 0, 0
+	now := d.now()
 	for k, rec := range sh.records {
 		if n++; n > detEvictSample {
 			break
 		}
-		if rec.level > 0 || !rec.quietUntil.IsZero() {
-			continue
-		}
 		if k.scope != scope && (over || k.scope.records.Load() <= scope.records.Load()) {
 			continue
 		}
-		if idle == nil || rec.seen < idle.seen {
-			victim, idle = k, rec
+		if r := rec.rank(now, m); idle == nil || r < rank || r == rank && rec.seen < idle.seen {
+			victim, idle, rank = k, rec, r
 		}
 	}
 	if idle == nil {
@@ -844,6 +874,17 @@ func (d *detector) makeRoom(sh *detShard, scope *detScope, m uint32) bool {
 	}
 	d.remove(sh, victim)
 	return true
+}
+
+// rank is the level a record still has.
+func (r *detRecord) rank(now time.Time, m uint32) int {
+	switch {
+	case now.Before(r.quietUntil):
+		return 3
+	case r.level > 0 && (now.Before(r.limitUntil) || m-r.signal < detEpisodeGap):
+		return int(r.level)
+	}
+	return 0
 }
 
 // purge drops the records whose windows are empty.
@@ -854,7 +895,7 @@ func (d *detector) purge(sh *detShard, m uint32) {
 		if rec.day != nil {
 			idle = detDaySlots * detDayMinutes
 		}
-		if m-rec.seen > idle && !now.Before(rec.quietUntil) {
+		if m > rec.seen && m-rec.seen > idle && !now.Before(rec.quietUntil) {
 			d.remove(sh, k)
 		}
 	}

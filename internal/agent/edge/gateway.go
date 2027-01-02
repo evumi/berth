@@ -34,10 +34,10 @@ var gatewayResultNames = [gatewayResults]string{"verified", "malformed", "unknow
 
 const (
 	// gatewayNonceMax is how many nonces a node remembers; only correctly signed requests get
-	// one. Beyond it a request is served like an unsigned one.
-	gatewayNonceMax = 400_000
+	// one. Beyond it a request is served for the visitor it names, and not judged.
+	gatewayNonceMax = 1_000_000
 	// gatewayNonceKeyMax is one key's share: one busy service leaves room for the others.
-	gatewayNonceKeyMax = 120_000
+	gatewayNonceKeyMax = 300_000
 )
 
 // hostGateway is a host's keys by ID.
@@ -85,7 +85,8 @@ func (n *gatewayNonces) claim(key, nonce string, now time.Time) int {
 	h := maphash.String(n.seed, key+"\n"+nonce)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if d := now.Sub(n.turned); d >= 2*core.WAFGatewayTolerance || d < 0 {
+	// Requests get here a little out of order; only a clock that was set back starts anew.
+	if d := now.Sub(n.turned); d >= 2*core.WAFGatewayTolerance || d < -core.WAFGatewayTolerance {
 		if d >= 4*core.WAFGatewayTolerance {
 			n.cur, n.curKeys = map[uint64]struct{}{}, map[string]int{}
 		}
@@ -110,6 +111,10 @@ func (n *gatewayNonces) claim(key, nonce string, now time.Time) int {
 // later stage, the WAF or the application sees it. A verified one decides the client's address
 // for everything that follows. Any other changes nothing: the request is served as what it is,
 // one from the address that sent it.
+//
+// A signature that holds but may have been used before (no room for its nonce, or signed just
+// before this process started) still says who the visitor is. Taking the gateway's own address
+// instead would put everyone behind it into one; but nothing is held against a visitor for it.
 func (s *Server) admitGateway(r *http.Request, e *hostEntry, st *reqState) {
 	var v []string
 	for k, vals := range r.Header {
@@ -127,7 +132,8 @@ func (s *Server) admitGateway(r *http.Request, e *hostEntry, st *reqState) {
 	}
 	s.gateways.results[res].Add(1)
 	st.gatewayResult = uint8(res) + 1
-	if res == gatewayVerified {
+	st.gatewayUnsure = res != gatewayVerified && ip.IsValid()
+	if ip.IsValid() {
 		st.ipCache.gateway = ip
 	}
 }
@@ -142,13 +148,20 @@ func (s *Server) verifyGateway(r *http.Request, g *hostGateway, header string) (
 		return gatewayUnknownKey, netip.Addr{}
 	}
 	now := s.cfg.Now()
-	if now.Sub(time.Unix(c.At, 0)).Abs() > core.WAFGatewayTolerance || c.At < s.gateways.start {
+	if now.Sub(time.Unix(c.At, 0)).Abs() > core.WAFGatewayTolerance {
 		return gatewayStale, netip.Addr{}
 	}
 	if !c.Verify(secret, r.Method, hostOnly(r.Host), r.RequestURI) {
 		return gatewayBadSignature, netip.Addr{}
 	}
-	return s.gateways.claim(c.Key, c.Nonce, now), c.IP
+	if c.At < s.gateways.start {
+		return gatewayStale, c.IP
+	}
+	res := s.gateways.claim(c.Key, c.Nonce, now)
+	if res == gatewayReplayed {
+		return res, netip.Addr{}
+	}
+	return res, c.IP
 }
 
 func (n *gatewayNonces) writeMetrics(w io.Writer) {

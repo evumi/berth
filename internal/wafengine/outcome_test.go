@@ -51,7 +51,7 @@ func TestEngineSaysWhereTheBudgetWent(t *testing.T) {
 		t.Fatalf("%+v %s", v, o)
 	}
 	e.slots <- struct{}{} // an inspection that does not end
-	if _, o := call(60*time.Millisecond, req); o != core.WAFOutcomeEngineWait {
+	if _, o := call(500*time.Millisecond, req); o != core.WAFOutcomeEngineWait {
 		t.Fatalf("no slot: %s", o)
 	}
 	if s := e.Stats(); s.InUse != 1 || s.Waiting != 0 || s.Slots != 1 {
@@ -95,5 +95,33 @@ func TestAbandonedInspectionsReleaseTheirSlot(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if after := runtime.NumGoroutine(); after > before+2 {
 		t.Fatalf("%d goroutines, %d before", after, before)
+	}
+}
+
+// A caller that gave up has sent its release already, or never will: nothing may be kept for it.
+func TestLateVerdictsKeepNoTransaction(t *testing.T) {
+	_, p := routesEngine(t, func(s *core.WAFSettings) { s.Production.ResponseHeaders, s.Production.Mode = true, "log" })
+	e := New("test", 2)
+	t.Cleanup(e.Close)
+	if failed, err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil || len(failed) != 0 {
+		t.Fatal(err, failed)
+	}
+	held := func() int { e.pendingMu.Lock(); defer e.pendingMu.Unlock(); return len(e.pending) }
+	req := wafwire.Request{ProfileID: p.ID, Method: "POST", URI: "/", Protocol: "HTTP/1.1", Body: []byte("[" + strings.Repeat("1,", 3900) + "1]"),
+		Headers: http.Header{"Host": {"example.com"}, "User-Agent": {"Mozilla/5.0"}, "Accept": {"*/*"}, "Content-Type": {"application/json"}}}
+	for i := range 8 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(5+5*i)*time.Millisecond)
+		req.Transaction = strings.Repeat(string(rune('a'+i)), 64)
+		_, err := e.Inspect(ctx, req)
+		late := ctx.Err() != nil
+		cancel()
+		if n := held(); late && n != 0 {
+			t.Fatalf("%d transactions kept for a caller that left (%v)", n, err)
+		}
+		e.take(req.Transaction, p.ID)
+	}
+	req.Transaction = strings.Repeat("f", 64)
+	if _, err := e.Inspect(context.Background(), req); err != nil || held() != 1 {
+		t.Fatalf("%v, %d kept", err, held())
 	}
 }

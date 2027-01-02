@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -184,6 +185,18 @@ func TestWAFDetectionListAndPrune(t *testing.T) {
 	must(t, err)
 	if !slices.Equal(wafIDs(got), []string{"d4_org_ban", "d3_project_ban", "d1_env_ban"}) {
 		t.Fatalf("after prune: %v", wafIDs(got))
+	}
+
+	defer func(n int) { maxDetectionRows = n }(maxDetectionRows)
+	maxDetectionRows = 3
+	for i := range 5 {
+		put(fmt.Sprintf("e%d_limit", i), func(d *core.WAFDetection) { d.Level, d.ExpiresAt = core.WAFLevelLimit, nil })
+	}
+	must(t, s.PruneWAFDetections(ctx, time.Now().Add(-time.Hour)))
+	got, err = s.WAFDetections(ctx, all)
+	must(t, err)
+	if !slices.Equal(wafIDs(got), []string{"e4_limit", "e3_limit", "e2_limit", "d4_org_ban", "d3_project_ban", "d1_env_ban"}) {
+		t.Fatalf("after the row limit: %v", wafIDs(got))
 	}
 }
 

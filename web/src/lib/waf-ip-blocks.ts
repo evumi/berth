@@ -58,6 +58,19 @@ export const wafBlocksAPI = {
   remove: (o: WAFBlockOwner, id: string) => request<WAFIPBlock>(`${root(o)}/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 }
 
+const ACTIVE_PAGES = 5
+
+/** The entries in force, over a bounded number of pages; next_before stays set when there are more. */
+export async function listActiveBlocks(owner: WAFBlockOwner): Promise<WAFIPBlockPage> {
+  let page = await wafBlocksAPI.list(owner, { active: true })
+  const items = [...page.items]
+  for (let n = 1; n < ACTIVE_PAGES && page.next_before; n++) {
+    page = await wafBlocksAPI.list(owner, { active: true, before: page.next_before })
+    items.push(...page.items)
+  }
+  return { ...page, items }
+}
+
 /** In force now: the same rule as core.WAFIPBlock.Active. */
 export function blockActive(b: Pick<WAFIPBlock, 'removed_at' | 'expires_at'>, now: number): boolean {
   return !b.removed_at && (!b.expires_at || Date.parse(b.expires_at) > now)

@@ -618,11 +618,18 @@ func (o wafOrigin) fill(ev *core.WAFEvent, r *http.Request) {
 // end (v2, oauth2), a dot in front (.env) or an extension.
 var routeWord = regexp.MustCompile(`^\.?[A-Za-z][A-Za-z_-]{0,23}[0-9]{0,2}(\.[A-Za-z][A-Za-z0-9]{0,4})?$`)
 
-// routeTemplate is a path with every segment that is not such a word replaced by ":id", and no
-// more than six of them.
+// routeNames are segments after which comes a name or a token, whatever it looks like.
+var routeNames = map[string]bool{"u": true, "user": true, "users": true, "profile": true, "profiles": true, "member": true, "members": true, "account": true, "accounts": true, "customer": true, "customers": true,
+	"invite": true, "invites": true, "invitation": true, "invitations": true, "reset": true, "reset-password": true, "verify": true, "confirm": true, "activate": true, "unsubscribe": true,
+	"token": true, "tokens": true, "share": true, "shared": true, "s": true, "magic": true, "session": true, "sessions": true, "key": true, "keys": true, "secret": true, "secrets": true, "email": true}
+
+// routeTemplate is a path with every segment that is not such a word, or that names someone,
+// replaced by ":id", and no more than six of them. It is a shape to recognize a route by and no
+// promise: a word alone cannot tell a route from a secret made of words.
 func routeTemplate(p string) string {
 	var b strings.Builder
 	p = strings.Trim(p, "/")
+	before := ""
 	for n := 0; p != ""; n++ {
 		if n == 6 {
 			b.WriteString("/...")
@@ -630,7 +637,9 @@ func routeTemplate(p string) string {
 		}
 		seg, rest, _ := strings.Cut(p, "/")
 		p = strings.TrimLeft(rest, "/")
-		if len(seg) > 32 || !routeWord.MatchString(seg) || mixedCase(seg) {
+		named := routeNames[before]
+		before = strings.ToLower(seg)
+		if named || len(seg) > 32 || !routeWord.MatchString(seg) || mixedCase(seg) || tokenLike(seg) {
 			seg = ":id"
 		}
 		b.WriteString("/" + seg)
@@ -639,6 +648,27 @@ func routeTemplate(p string) string {
 		return "/"
 	}
 	return b.String()
+}
+
+// tokenLike: six or more capitals and nothing else, or ten letters in a row with hardly a vowel.
+func tokenLike(s string) bool {
+	if len(s) >= 6 && strings.ToUpper(s) == s {
+		return true
+	}
+	run, vowels := 0, 0
+	for i := 0; i < len(s) && s[i] != '.'; i++ {
+		switch c := s[i] | 0x20; {
+		case c < 'a' || c > 'z':
+			run, vowels = 0, 0
+			continue
+		case strings.IndexByte("aeiouy", c) >= 0:
+			vowels++
+		}
+		if run++; run >= 10 && vowels*5 < run {
+			return true
+		}
+	}
+	return false
 }
 
 // mixedCase: a name changes from small to capital letters once or twice (getUserName), a token

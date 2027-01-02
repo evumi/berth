@@ -32,6 +32,9 @@ note: The last two only record until you set them to block
 | Survive a flood of bots | [Attack mode](/docs/platform/waf-attack-mode) |
 | Stop people using my server to reach my internal network | [Internal links](/docs/platform/waf-ssrf) |
 | Let my program report abuse | [App events](/docs/platform/waf-app-events) |
+| Stop a tracker or beacon being logged or blocked | [API routes](/docs/platform/waf-api-routes) |
+| Recognise visitors behind a Worker or proxy | [Visitor addresses](/docs/platform/waf-sources) |
+| Find out why requests go uninspected or get 503 | [Inspection timeouts](/docs/platform/waf-timeouts) |
 
 ## Turn it on {#setup}
 
@@ -50,7 +53,7 @@ note: The last two only record until you set them to block
 1. Open **Events** and look for normal requests. If there are any, select **Exclude** on the event, then **Save**.
 2. When there are none left, change **Mode** to **Block** and **Save**.
 
-> Does your site serve an app or a front end as an API? Also turn on **Allow PUT/PATCH/DELETE and common API bodies**, or those requests are all refused in block mode.
+> Does your site serve an app or a front end as an API? Also turn on **Allow PUT/PATCH/DELETE and common API bodies**, or those requests are all refused in block mode. When only a path or two needs it, use [API routes](/docs/platform/waf-api-routes).
 
 ## A real visitor is blocked {#troubleshooting}
 

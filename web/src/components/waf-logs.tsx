@@ -11,6 +11,7 @@ import { Card, CardBody, CardHeader } from './ui/card'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Field, Input, NativeSelect } from './ui/input'
+import { WAFEventClient, WAFEventDetails, WAFEventHead } from './waf-events'
 
 /** The platform firewall page's Logs tab: matching events of every organization, newest first. */
 export function PlatformWAFLogs() {
@@ -45,14 +46,12 @@ export function PlatformWAFLogs() {
       {events.isError && <ErrorState error={events.error} onRetry={() => events.refetch()} />}
       {items?.length === 0 && <p className="font-desc text-sm text-description">{t.empty}</p>}
       <ul className="divide-y divide-border-light">{items?.map(e => <li key={e.id} className="flex flex-col gap-2 py-4 first:pt-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="flex flex-wrap items-center gap-2"><Badge tone={e.action === 'block' ? 'danger' : 'outline'}>{t.actions[e.action] ?? e.action}</Badge><span className="break-all font-medium text-title">{e.method} {e.host}</span>{(e.count ?? 0) > 1 && <Badge tone="outline">×{e.count}</Badge>}</span>
-          <time dateTime={e.at} className="font-desc text-xs text-description">{new Date(e.at).toLocaleString()}</time>
-        </div>
+        <WAFEventHead event={e} action={t.actions[e.action] ?? e.action} />
         <p className="font-desc text-xs text-body">{[e.org_name, e.project_name, e.service_name, e.environment_name].map(n => n || t.unknown).join(' / ')}</p>
         <p className="flex flex-wrap gap-x-4 gap-y-1 font-desc text-xs text-description">
-          <span className="font-mono">{e.client_ip}</span>
+          <WAFEventClient event={e} />
           <button type="button" className="break-all font-mono underline decoration-border hover:text-title" onClick={() => showRequest(e.request_id)}>{e.request_id}</button>
+          <WAFEventDetails event={e} />
         </p>
         {e.matches.length > 0 && <div className="flex flex-wrap gap-2">{e.matches.map(m => <Badge key={m.rule_id} tone="outline" className="tabular-nums"><span className="font-mono">{m.rule_id}</span>{ssrfRules[m.rule_id]}</Badge>)}</div>}
       </li>)}</ul>

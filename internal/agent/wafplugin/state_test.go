@@ -81,7 +81,7 @@ func TestRequeueKeepsUnsentEventsInOrder(t *testing.T) {
 		t.Fatalf("order after requeue: %+v", got)
 	}
 	for i := range maxQueuedEvents {
-		m.Event(core.WAFEvent{RequestID: "x", ClientIP: fmt.Sprintf("x%d", i)})
+		m.Event(core.WAFEvent{RequestID: "x", OrgID: fmt.Sprint(i % 3), ClientIP: fmt.Sprintf("x%d", i)})
 	}
 	before := m.dropped.Load()
 	m.Requeue([]core.WAFEvent{{RequestID: "late1"}, {RequestID: "late2"}})
@@ -93,5 +93,27 @@ func TestRequeueKeepsUnsentEventsInOrder(t *testing.T) {
 	m.mu.Unlock()
 	if n != maxQueuedEvents {
 		t.Fatalf("queue grew past its bound: %d", n)
+	}
+}
+
+// Routes are the client's choice: one client takes a few places in the queue, and one
+// organization never the last quarter of it.
+func TestOneOrganizationDoesNotFillTheQueue(t *testing.T) {
+	m := New(context.Background(), Config{DataDir: t.TempDir(), Version: "v1.0.0"})
+	defer m.Close()
+	t0 := time.Now()
+	for i := range 2000 {
+		m.Event(core.WAFEvent{At: t0, OrgID: "a", ClientIP: "203.0.113.5", Host: "a.example", Action: "block", Method: "PUT", Route: fmt.Sprintf("/r%d", i), Matches: []core.WAFMatch{{RuleID: 911100}}})
+	}
+	if n := len(m.events); n != maxEventRoutes+1 || m.Status().Dropped != 0 || m.events[n-1].Count != 2000-maxEventRoutes || m.events[n-1].Route != "*" {
+		t.Fatalf("%d events, %d dropped, last %+v", n, m.Status().Dropped, m.events[n-1])
+	}
+	for i := range 2000 {
+		m.Event(core.WAFEvent{At: t0, OrgID: "a", ClientIP: fmt.Sprintf("203.0.%d.%d", i>>8, i&255), Host: "a.example", Action: "block", Matches: []core.WAFMatch{{RuleID: 942100}}})
+	}
+	before := len(m.events)
+	m.Event(core.WAFEvent{At: t0, OrgID: "b", ClientIP: "198.51.100.1", Host: "b.example", Action: "block"})
+	if before != maxQueuedEvents*3/4 || len(m.events) != before+1 {
+		t.Errorf("%d then %d events", before, len(m.events))
 	}
 }

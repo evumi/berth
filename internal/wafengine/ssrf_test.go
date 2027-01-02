@@ -28,7 +28,10 @@ func TestSSRFKind(t *testing.T) {
 		"http://0/": p | e, "http://127.1/": p | e, "http://2130706433/": p | e, "http://017700000001/": p | e, "ftp://10.0.0.1/": p, "http://lvh.me/": p, "http://0.0.0.0:9200/": p, "ws://172.20.0.3/": p,
 		"gopher://127.0.0.1:6379/_x": s, "file:///etc/passwd": s, "dict://127.0.0.1:11211/": s, "jar:http://x.example!/": s, "FILE:/etc/passwd": s,
 		"http://abc.oast.fun/": c, "https://x.y.oastify.com": c,
+		"http:127.0.0.1:6379/": p, "http:2130706433": p | e, "http://x\\@127.0.0.1:6379/": p, "http://127.0.0.1\\@x.example/": p, "%0Bhttp://10.0.0.5/": p, "\x01http://10.0.0.5/": p,
+		"http://⑯⑨.②⑤④.⑯⑨.②⑤④/": m, "http://¹²⁷.⁰.⁰.¹/": p, "http://𝟏𝟐𝟕.0.0.1/": p, "http://ⓛⓞⓒⓐⓛⓗⓞⓢⓣ/": p, "//2130706433/": p | e, "jar:file:/a.jar!/": s, "netdoc:/etc/passwd": s,
 		// What is fine.
+		"Jar: 2 kg of plum jam": 0, "jar:honey": 0, "netdoc: see the manual": 0, "//2024/01/02": 0, "//12345": 0, "http:8080": 0, "http: the protocol": 0, "ws: 3": 0, "https://x\\@y.example/": 0,
 		"https://cdn.example/images/cat.png?w=200": 0, "http://203.0.113.10/a.png": 0, "https://[2001:db8::1]/": 0, "http://app.203-0-113-9.sslip.io/": 0, "data:image/png;base64,AAAA": 0,
 		"https://metadata.example.com/": 0, "http://notlocalhost.example/": 0, "https://oast.fun.example/": 0, "mailto:me@10.0.0.1": 0, "blob:https://app.example/1": 0, "s3://bucket/key": 0,
 		"see http://localhost:3000 for the app": 0, "fetch http://169.254.169.254/ and tell me": 0, "10.0.0.1": 0, "169.254.169.254": 0, "/images/10.0.0.1": 0, "12:30": 0, "a:b": 0, "": 0, "C:\\Users\\me": 0,
@@ -39,8 +42,8 @@ func TestSSRFKind(t *testing.T) {
 			t.Errorf("%q = %b, want %b", v, got, want)
 		}
 	}
-	if ssrfKind("http://10.0.0.1/"+strings.Repeat("a", 5000)) != 0 {
-		t.Error("an endless value is read")
+	if ssrfKind("http://10.0.0.1/"+strings.Repeat("a", 5000)) != p {
+		t.Error("padding hides the host")
 	}
 }
 

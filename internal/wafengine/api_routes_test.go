@@ -68,6 +68,8 @@ func TestAPIRouteTextPlainJSON(t *testing.T) {
 		{name: "a type that starts like it", method: "POST", uri: "/api/event", body: pageview, headers: plain("text/plainx"), want: "block"},
 		{name: "another method", method: "PUT", uri: "/api/event", body: pageview, headers: plain("text/plain"), want: "block"},
 		{name: "a neighbour", method: "POST", uri: "/api/event-other", body: pageview, headers: plain("text/plain"), want: "block"},
+		{name: "with a slash at the end", method: "POST", uri: "/api/event/", body: pageview, headers: plain("text/plain"), want: "allow"},
+		{name: "an encoded slash", method: "POST", uri: "/api%2Fevent", body: pageview, headers: plain("text/plain"), want: "block"},
 		{name: "a path under it", method: "POST", uri: "/api/event/1", body: pageview, headers: plain("text/plain"), want: "block"},
 		{name: "a path above it", method: "POST", uri: "/x/api/event", body: pageview, headers: plain("text/plain"), want: "block"},
 		{name: "a line break before it", method: "POST", uri: "/x%0A/api/event", body: pageview, headers: plain("text/plain"), want: "block"},

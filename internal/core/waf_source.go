@@ -21,12 +21,6 @@ const (
 	WAFSourceProxy      = "proxy"      // the proxy itself: it named no visitor
 )
 
-// WAFSourceIdentifies reports whether an address of this source stands for one visitor. Only then
-// may what it does count against it. An empty source is an older agent's.
-func WAFSourceIdentifies(source string) bool {
-	return source != WAFSourceShared && source != WAFSourceProxy
-}
-
 // cloudflareWorkers is what Cloudflare sends as CF-Connecting-IP for a Worker's request to another
 // zone (2a06:98c0:3600::103): the same for every Worker of every customer.
 var cloudflareWorkers = netip.MustParsePrefix("2a06:98c0:3600::/48")

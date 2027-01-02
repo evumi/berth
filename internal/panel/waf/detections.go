@@ -1,6 +1,7 @@
 package waf
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,7 +58,9 @@ type sentBan struct {
 
 // nodeBans is what one connection of a node was told.
 type nodeBans struct {
-	send       sync.Mutex // one push at a time; held without detections.mu, guards warned
+	send       chan struct{} // holds one token: one push at a time; taken without detections.mu, guards warned
+	pushing    bool          // pushSoon has a push under way, and another is wanted after it
+	again      bool
 	epoch      string
 	seq        uint64
 	full       bool // the next push replaces the node's set
@@ -96,7 +99,7 @@ func newDetections() detections {
 func (d *detections) node(id string) *nodeBans {
 	n := d.nodes[id]
 	if n == nil {
-		n = &nodeBans{}
+		n = &nodeBans{send: make(chan struct{}, 1)}
 		n.reset()
 		d.nodes[id] = n
 	}
@@ -203,16 +206,16 @@ func (m *Manager) runDetections(ctx context.Context) {
 			return
 		case b := <-m.det.ingest:
 			m.ingestDetections(ctx, b)
-			m.pushBans(ctx)
+			m.pushSoon(ctx)
 		case <-m.det.wake:
 			m.reloadBans(ctx)
-			m.pushBans(ctx)
+			m.pushSoon(ctx)
 		case <-tick.C:
 			if n++; n%detectionPrune == 0 {
 				m.pruneDetections(ctx)
 			}
 			m.reloadBans(ctx)
-			m.pushBans(ctx)
+			m.pushSoon(ctx)
 		}
 	}
 }
@@ -353,17 +356,21 @@ func cleanDetection(d *core.WAFDetection, now time.Time, skew time.Duration) boo
 		sig.Count, sig.Points = min(max(sig.Count, 0), maxEventCount), min(max(sig.Points, 0), 1000)
 	}
 	d.Score, d.Requests = min(max(d.Score, 0), 1000), min(max(d.Requests, 0), maxEventCount)
-	d.WindowMinutes = min(max(d.WindowMinutes, 1), 60)
-	at := func(t time.Time) time.Time {
+	d.WindowMinutes = min(max(d.WindowMinutes, 1), core.WAFMaxWindowMinutes)
+	// An episode may be long and its news old: a time out of bounds goes to the nearer bound, never
+	// from the past to now, which would bring back a ban that is over.
+	at := func(t time.Time, oldest time.Duration) time.Time {
 		t = t.Add(skew)
-		if t.Before(now.Add(-24*time.Hour)) || t.After(now) {
-			return now.UTC()
+		if t.After(now) {
+			t = now
+		} else if limit := now.Add(-oldest); t.Before(limit) {
+			t = limit
 		}
 		return t.UTC()
 	}
-	d.StartedAt, d.UpdatedAt = at(d.StartedAt), at(d.UpdatedAt)
-	if d.UpdatedAt.Before(d.StartedAt) {
-		d.UpdatedAt = d.StartedAt
+	d.UpdatedAt = at(d.UpdatedAt, 2*24*time.Hour)
+	if d.StartedAt = at(d.StartedAt, 31*24*time.Hour); d.StartedAt.After(d.UpdatedAt) {
+		d.StartedAt = d.UpdatedAt
 	}
 	if d.ExpiresAt != nil {
 		// Only to know whether the node's ban is over already; the length is the panel's.
@@ -564,7 +571,7 @@ func (m *Manager) storeDetection(ctx context.Context, node string, d *core.WAFDe
 		return none, err
 	}
 	until := d.UpdatedAt.Add(banLength(p, d.Strike))
-	if ended != nil && !ended.After(now) && ended.After(d.UpdatedAt) && ended.Before(until) {
+	if ended != nil && !ended.After(now) && ended.Before(until) {
 		// The node was cut off and its ban has run out. A repeat would last longer, but a ban
 		// that is over is never brought back.
 		until = *ended
@@ -665,42 +672,87 @@ func (m *Manager) ReleaseBan(ctx context.Context, os store.OrgStore, id, by stri
 	return d, pending, nil
 }
 
-// pushBans brings every connected node up to date, all at once: a slow one delays nobody else.
-func (m *Manager) pushBans(ctx context.Context) {
+// pushTargets are the connected ingress nodes that take bans.
+func (m *Manager) pushTargets(ctx context.Context) (out []string) {
 	if m.c.Agents == nil {
-		return
+		return nil
 	}
 	nodes, err := m.c.Store.System().ListNodes(ctx)
 	if err != nil {
-		return
+		return nil
 	}
-	var wg sync.WaitGroup
 	for _, n := range nodes {
-		if !n.Ingress || !m.c.Agents.Connected(n.ID) || !m.supportsDetection(n.ID) {
-			continue
+		if n.Ingress && m.c.Agents.Connected(n.ID) && m.supportsDetection(n.ID) {
+			out = append(out, n.ID)
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			m.pushNode(ctx, n.ID)
-		}()
+	}
+	return out
+}
+
+// pushBans brings every connected node up to date and waits for it, until ctx ends at the latest.
+func (m *Manager) pushBans(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, node := range m.pushTargets(ctx) {
+		wg.Go(func() { m.pushNode(ctx, node) })
 	}
 	wg.Wait()
+}
+
+// pushSoon does the same without waiting: a node that does not answer delays neither the reports
+// of the others nor what they are told. A node has one push under way and at most one after it.
+func (m *Manager) pushSoon(ctx context.Context) {
+	for _, node := range m.pushTargets(ctx) {
+		m.det.mu.Lock()
+		nb := m.det.node(node)
+		start := !nb.pushing
+		nb.pushing, nb.again = true, !start
+		m.det.mu.Unlock()
+		if !start {
+			continue
+		}
+		go func() {
+			for {
+				m.pushNode(ctx, node)
+				m.det.mu.Lock()
+				more := nb.again && ctx.Err() == nil
+				nb.again = false
+				nb.pushing = more
+				m.det.mu.Unlock()
+				if !more {
+					return
+				}
+			}
+		}()
+	}
 }
 
 func (m *Manager) pushNode(ctx context.Context, node string) {
 	m.det.mu.Lock()
 	nb := m.det.node(node)
 	m.det.mu.Unlock()
-	nb.send.Lock()
-	defer nb.send.Unlock()
-	m.pushSightings(ctx, node, nb)
+	select {
+	case nb.send <- struct{}{}:
+	case <-ctx.Done():
+		// Another push is stuck on this node: what it has not been told is not in force there.
+		m.det.mu.Lock()
+		nb.synced = false
+		m.det.mu.Unlock()
+		return
+	}
+	defer func() { <-nb.send }()
+	if m.pushList(ctx, node, nb) {
+		m.pushSightings(ctx, node, nb)
+	}
+}
+
+// pushList sends the bans and reports whether the node answers.
+func (m *Manager) pushList(ctx context.Context, node string, nb *nodeBans) bool {
 	reason := ""
 	// Once more when the node says it is out of step: that push is the full set.
 	for range 2 {
 		msg, commit := m.nextPush(nb, m.supportsBlocks(node))
 		if msg == nil {
-			return
+			return true
 		}
 		cctx, cancel := context.WithTimeout(ctx, banPushTimeout)
 		res, err := m.c.Agents.Send(cctx, node, &agentpb.PanelMessage{RequestId: ids.New("req_"), Cmd: &agentpb.PanelMessage_WafBans{WafBans: msg}})
@@ -708,7 +760,7 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 		if err == nil && res.GetOk() {
 			commit()
 			nb.warned = false
-			return
+			return true
 		}
 		m.det.mu.Lock()
 		if nb.epoch == msg.Epoch {
@@ -717,7 +769,7 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 		}
 		m.det.mu.Unlock()
 		if err != nil {
-			return // the next tick tries again
+			return false // the next tick tries again
 		}
 		reason = res.GetError()
 	}
@@ -725,6 +777,33 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 		nb.warned = true
 		slog.Warn("waf: the node did not take the ban list", "node", node, "err", reason)
 	}
+	return true
+}
+
+// nodeList is the bans a node should have: all in force, or when there are more than it holds the
+// same ones every time, those it has first. The caller holds mu.
+func (d *detections) nodeList(nb *nodeBans, now time.Time) []banKey {
+	out := make([]banKey, 0, len(d.bans))
+	for k, b := range d.bans {
+		if b.BanActive(now) {
+			out = append(out, k)
+		}
+	}
+	if len(out) <= core.WAFMaxNodeBans {
+		return out
+	}
+	slices.SortFunc(out, func(a, b banKey) int {
+		_, x := nb.sent[a]
+		_, y := nb.sent[b]
+		if x != y {
+			if x {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(strings.Compare(a.scopeID, b.scopeID), strings.Compare(a.client, b.client))
+	})
+	return out[:core.WAFMaxNodeBans]
 }
 
 // nextPush builds the message that brings a node up to date, and the function that records that
@@ -736,10 +815,8 @@ func (m *Manager) nextPush(nb *nodeBans, blocks bool) (*agentpb.SetWAFBans, func
 	now := d.now()
 	msg := &agentpb.SetWAFBans{Epoch: nb.epoch, Base: nb.seq, Seq: nb.seq + 1, Full: nb.full, Confirmed: slices.Clone(nb.confirmed)}
 	sent := map[banKey]sentBan{}
-	for k, b := range d.bans {
-		if !b.BanActive(now) || len(sent) >= core.WAFMaxNodeBans {
-			continue
-		}
+	for _, k := range d.nodeList(nb, now) {
+		b := d.bans[k]
 		s := sentBan{b.ID, *b.ExpiresAt}
 		sent[k] = s
 		if old, ok := nb.sent[k]; nb.full || !ok || old != s || nb.redo[k] {

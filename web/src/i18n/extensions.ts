@@ -1,5 +1,6 @@
 import { wafDetectionEn, wafDetectionEs, wafDetectionJa, wafDetectionZh } from './waf-detection'
 import { wafRulesEn, wafRulesEs, wafRulesJa, wafRulesZh } from './waf-rules'
+import { wafTrafficEn, wafTrafficEs, wafTrafficJa, wafTrafficZh } from './waf-traffic'
 
 // Copy for the optional firewall and JavaScript extensions. Field names and example code stay
 // in the components; only the human sentences live here.
@@ -299,7 +300,7 @@ export const extensionsZh = {
       rulesOnlyCounts: (c: { blocked: number; logged: number }) => `仅自定义规则生效（未安装 CRS 引擎）。拦截 ${c.blocked.toLocaleString()}，记录 ${c.logged.toLocaleString()}`,
       logs: {
         title: '命中日志',
-        description: '全平台被拦截或记录的请求。不保存请求内容、路径或匹配到的值。',
+        description: '全平台被拦截或记录的请求。不记录请求内容和匹配到的值；路径只留形状，像 ID 和密钥的部分会替换掉。',
         action: '动作',
         allActions: '全部',
         org: '组织',
@@ -362,7 +363,7 @@ export const extensionsZh = {
       saved: '设置已保存',
       views: { label: '防火墙内容', protection: '防护设置', exclusions: '规则排除', events: '命中事件' },
       eventsTitle: '防火墙事件',
-      eventsDescription: '不保存请求内容、路径或匹配到的值。用请求 ID 对照应用日志。',
+      eventsDescription: '不记录请求内容和匹配到的值；路径只留形状，像 ID 和密钥的部分会替换掉。用请求 ID 对照应用日志。',
       retained: (total: number, blocked: number, logged: number) => `保留了 ${total.toLocaleString()} 条命中事件：拦截 ${blocked.toLocaleString()}，记录 ${logged.toLocaleString()}。只统计命中规则的请求。`,
       filter: '按请求 ID 筛选',
       noEvents: '暂无命中事件',
@@ -376,6 +377,7 @@ export const extensionsZh = {
     },
     rules: wafRulesZh,
     detection: wafDetectionZh,
+    traffic: wafTrafficZh,
   },
 }
 
@@ -675,7 +677,7 @@ export const extensionsEn: typeof extensionsZh = {
       rulesOnlyCounts: (c: { blocked: number; logged: number }) => `Custom rules are enforced; the CRS engine is not installed. Blocked ${c.blocked.toLocaleString()}, logged ${c.logged.toLocaleString()}`,
       logs: {
         title: 'Matching events',
-        description: 'Blocked and recorded requests across the platform. Request contents, paths and matched values are never stored.',
+        description: 'Blocked and recorded requests across the platform. Request contents and matched values are not kept; paths are kept as their shape, with parts that look like IDs or keys replaced.',
         action: 'Action',
         allActions: 'All',
         org: 'Organization',
@@ -738,7 +740,7 @@ export const extensionsEn: typeof extensionsZh = {
       saved: 'Settings saved',
       views: { label: 'Firewall view', protection: 'Protection', exclusions: 'Rule exclusions', events: 'Events' },
       eventsTitle: 'Firewall events',
-      eventsDescription: 'Request contents, paths and matched values are never stored. Use the request ID to find the request in your app logs.',
+      eventsDescription: 'Request contents and matched values are not kept; paths are kept as their shape, with parts that look like IDs or keys replaced. Use the request ID to find the request in your app logs.',
       retained: (total: number, blocked: number, logged: number) => `${total.toLocaleString()} matching events kept: ${blocked.toLocaleString()} blocked, ${logged.toLocaleString()} recorded. Only requests that matched a rule are counted.`,
       filter: 'Filter by request ID',
       noEvents: 'No matching events',
@@ -752,6 +754,7 @@ export const extensionsEn: typeof extensionsZh = {
     },
     rules: wafRulesEn,
     detection: wafDetectionEn,
+    traffic: wafTrafficEn,
   },
 }
 
@@ -1051,7 +1054,7 @@ export const extensionsJa: typeof extensionsZh = {
       rulesOnlyCounts: (c: { blocked: number; logged: number }) => `カスタムルールのみ適用中（CRS エンジン未インストール）。ブロック ${c.blocked.toLocaleString()}、記録 ${c.logged.toLocaleString()}`,
       logs: {
         title: '一致ログ',
-        description: 'プラットフォーム全体でブロックまたは記録されたリクエストです。リクエスト内容、パス、一致した値は保存されません。',
+        description: 'プラットフォーム全体でブロックまたは記録されたリクエストです。リクエスト内容と一致した値は記録しません。パスは形だけを残し、ID や鍵らしい部分は置き換えます。',
         action: 'アクション',
         allActions: 'すべて',
         org: '組織',
@@ -1114,7 +1117,7 @@ export const extensionsJa: typeof extensionsZh = {
       saved: '設定を保存しました',
       views: { label: 'ファイアウォール表示', protection: '保護設定', exclusions: 'ルール除外', events: 'イベント' },
       eventsTitle: 'ファイアウォールイベント',
-      eventsDescription: 'リクエスト内容、パス、一致した値は保存されません。リクエスト ID でアプリログと照合してください。',
+      eventsDescription: 'リクエスト内容と一致した値は記録しません。パスは形だけを残し、ID や鍵らしい部分は置き換えます。リクエスト ID でアプリログと照合してください。',
       retained: (total: number, blocked: number, logged: number) => `一致イベント ${total.toLocaleString()} 件を保持中：ブロック ${blocked.toLocaleString()} 件、記録 ${logged.toLocaleString()} 件。ルールに一致したリクエストのみ集計されます。`,
       filter: 'リクエスト ID で絞り込み',
       noEvents: '一致イベントはありません',
@@ -1128,6 +1131,7 @@ export const extensionsJa: typeof extensionsZh = {
     },
     rules: wafRulesJa,
     detection: wafDetectionJa,
+    traffic: wafTrafficJa,
   },
 }
 
@@ -1427,7 +1431,7 @@ export const extensionsEs: typeof extensionsZh = {
       rulesOnlyCounts: (c: { blocked: number; logged: number }) => `Solo se aplican reglas personalizadas (el motor CRS no está instalado). Bloqueadas ${c.blocked.toLocaleString()}, registradas ${c.logged.toLocaleString()}`,
       logs: {
         title: 'Eventos coincidentes',
-        description: 'Solicitudes bloqueadas y registradas en toda la plataforma. Nunca se guardan el contenido de la solicitud, las rutas ni los valores coincidentes.',
+        description: 'Solicitudes bloqueadas y registradas en toda la plataforma. No se guardan el contenido de la solicitud ni los valores coincidentes; de las rutas solo queda la forma, con lo que parecen identificadores o claves sustituido.',
         action: 'Acción',
         allActions: 'Todas',
         org: 'Organización',
@@ -1490,7 +1494,7 @@ export const extensionsEs: typeof extensionsZh = {
       saved: 'Configuración guardada',
       views: { label: 'Vista del firewall', protection: 'Protección', exclusions: 'Exclusiones de reglas', events: 'Eventos' },
       eventsTitle: 'Eventos del firewall',
-      eventsDescription: 'Nunca se guardan el contenido de la solicitud, las rutas ni los valores coincidentes. Usa el ID de solicitud para buscarla en los registros de tu aplicación.',
+      eventsDescription: 'No se guardan el contenido de la solicitud ni los valores coincidentes; de las rutas solo queda la forma, con lo que parecen identificadores o claves sustituido. Usa el ID de solicitud para buscarla en los registros de tu aplicación.',
       retained: (total: number, blocked: number, logged: number) => `${total.toLocaleString()} eventos coincidentes conservados: ${blocked.toLocaleString()} bloqueados, ${logged.toLocaleString()} registrados. Solo se cuentan las solicitudes que coincidieron con una regla.`,
       filter: 'Filtrar por ID de solicitud',
       noEvents: 'No hay eventos coincidentes',
@@ -1504,5 +1508,6 @@ export const extensionsEs: typeof extensionsZh = {
     },
     rules: wafRulesEs,
     detection: wafDetectionEs,
+    traffic: wafTrafficEs,
   },
 }

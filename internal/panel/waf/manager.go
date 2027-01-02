@@ -655,7 +655,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	keys := eventKeys{m: m, projects: map[[2]string]map[string][]core.WAFEventKey{}}
 	gateways := gatewayKeys{m: m, projects: map[[2]string]map[[2]string][]core.WAFEventKey{}}
 	for _, d := range domains {
-		if d.StorageEndpoint || d.StorageBucket != "" {
+		if d.StorageEndpoint {
 			continue
 		}
 		os := st.Org(d.OrgID)
@@ -684,6 +684,15 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 			}
 			settings[key] = s
 		}
+		detection := core.EdgeWAFDetection(*s, env.Kind, env.ProjectID)
+		if d.StorageBucket != "" {
+			// A public bucket has no firewall and nobody is judged there; blocked is blocked.
+			if out.Guards == nil {
+				out.Guards = map[string]*core.WAFDetectionProfile{}
+			}
+			out.Guards[d.ID] = detection
+			continue
+		}
 		var profile *core.WAFProfile
 		if p.Enabled {
 			var repo *core.WAFRepo
@@ -707,24 +716,25 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		}
 		// Edge PoW Attack Mode runs natively inside Berth Edge even when Coraza WAF is off.
 		attackMode := core.EffectiveAttackMode(*s, env.Kind)
-		detection := core.EdgeWAFDetection(*s, env.Kind, env.ProjectID)
 		h, served := out.Hosts[d.ID]
 		blocked, err := blocks.cover(ctx, os, env)
 		if err != nil {
 			return nil, err
 		}
-		if profile == nil && attackMode == nil && !served && !blocked {
+		gateway, err := gateways.of(ctx, os, env, d.ServiceID)
+		if err != nil {
+			return nil, err
+		}
+		if profile == nil && attackMode == nil && !served && !blocked && gateway == nil {
 			continue // detection alone never puts a domain behind the edge
 		}
+		h.Gateway = gateway
 		if detection.Mode != core.WAFDetectOff {
 			if detection.EventKeys, err = keys.of(ctx, os, env); err != nil {
 				return nil, err
 			}
 		}
 		h.Detection = detection
-		if h.Gateway, err = gateways.of(ctx, os, env, d.ServiceID); err != nil {
-			return nil, err
-		}
 		if profile != nil {
 			h.WAF = profile
 		}

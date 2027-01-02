@@ -39,7 +39,7 @@ var extensionSpecs = []*spec{
 			boolean("api-compat", "api_compat", "Allow PUT/PATCH/DELETE and common API body types (CRS 911100, 920420)")},
 		before: needsBody("one of the setting flags or --data-file is required")},
 	{name: "waf exclusion-add", use: "Exclude a CRS rule, optionally for a path prefix and target", method: "POST", path: projP + "/waf/exclusions", scope: "projects:write",
-		body: []field{{flag: "rule-id", key: "rule_id", usage: "CRS rule ID", kind: KindInt, required: true}, str("path-prefix", "path_prefix", "Literal path prefix"),
+		body: []field{{flag: "rule-id", key: "rule_id", usage: "CRS rule ID", kind: KindInt, required: true}, str("path-prefix", "path_prefix", "Literal path"), str("path-match", "path_match", "How the path is compared: prefix (default), segment (it and what is under it) or exact"),
 			str("target", "target", "Rule target, such as ARGS:content"), str("note", "note", "Why the exclusion exists")}},
 	{name: "waf exclusion-remove", use: "Remove a WAF exclusion", method: "DELETE", path: projP + "/waf/exclusions/{exclusion}", scope: "projects:write"},
 	{name: "waf presets", use: "Ready-made WAF rule presets with their parameters and whether this build can apply them", method: "GET", path: projP + "/waf/presets", scope: "projects:read"},

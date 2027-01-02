@@ -158,3 +158,19 @@ func addWAFEvents(t *testing.T, os store.OrgStore, es ...core.WAFEvent) {
 		t.Fatalf("%v %s", err, b)
 	}
 }
+
+// A list that replaces the stored one takes nothing over from it.
+func TestWAFExclusionsReplaceWholly(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	h.s.d.WAF = routesWAF{}
+	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/waf"
+	w.owner.must(200, "PUT", base, map[string]any{"exclusions": []map[string]any{{"rule_id": 942100, "path_prefix": "/a", "path_match": "exact", "target": "ARGS:q", "note": "first"}}}, nil)
+	w.owner.must(200, "PUT", base, map[string]any{"exclusions": []map[string]any{{"rule_id": 941100}}}, nil)
+	s, err := h.db.Org(w.orgA).WAFSettings(context.Background(), w.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x := s.Exclusions; len(x) != 1 || x[0].RuleID != 941100 || x[0].PathPrefix != "" || x[0].PathMatch != "" || x[0].Target != "" || x[0].Note != "" {
+		t.Fatalf("%+v", x)
+	}
+}

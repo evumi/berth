@@ -5102,6 +5102,48 @@ WAF is off. `detection_warning` is present when a connected ingress node's agent
 | POST | `/orgs/{org}/projects/{project}/waf/event-keys` | `{environment_id}` → `201` key with `key`, the value, this once. `409` when the environment has two. `projects:write` plus member/owner |
 | DELETE | `/orgs/{org}/projects/{project}/waf/event-keys/{key}` | `204`; events signed with it are refused from the next route update. `projects:write` plus member/owner |
 
+### API routes, trusted gateways, inspection time
+
+Contract: [WAF.md](WAF.md) "API routes", "Trusted gateway", "Where an address comes from" and
+"Inspection time and why it runs out".
+
+**Settings.** `settings.api_routes` (`PUT .../waf`) is a list of `{id?, enabled, scope?: all|production|previews,
+service_id?, path, match?: exact|segment, methods, content_types?, body?: "json", note?}`, at most 50.
+When present it replaces the stored list; an `id` that is not stored is replaced by a new one. A
+`service_id` must be a service of the project (`404`); invalid routes are `422`.
+`effective.*.api_routes` holds the enabled routes of the environment kind that name no service.
+`exclusions[]` (also `POST .../waf/exclusions`) accept `path_match: exact|segment|prefix`; `prefix`
+is stored as absent. `api_routes_warning` is present when the project has routes or an exclusion with
+`path_match` and a connected ingress node's agent is too old to apply them. The audit record
+`project.waf.update` gains the number of `api_routes` and may list `api_routes` in `changed`.
+
+| Method | Path | Result |
+|---|---|---|
+| POST | `/orgs/{org}/projects/{project}/waf/api-routes/preview` | `{method, path, content_type?, service_id?, kind?: "production" (default)\|"previews", api_routes?}` → `{method_allowed, type_allowed, by?, as_json}`; `by` is `default`, `api_compat` or a route's id, absent when refused. A query in `path` is dropped. `api_routes` tries that list instead of the stored one. Saves nothing. `projects:read` |
+| GET | `/orgs/{org}/projects/{project}/waf/api-routes/observed` | `{items: [{service_id, environment_id, method, route, content_type, rules, events, requests, last, covered}], events, truncated}`: protocol-only events of rules 920420 and 911100 grouped, at most 50, most requests first; `events` is how many were read (up to 1000 a rule). `projects:read` |
+| GET | `/orgs/{org}/projects/{project}/waf/gateway-keys` | `{items: [{id, environment_id, service_id, created_by?, created_at}]}`, never the value. `projects:read` |
+| POST | `/orgs/{org}/projects/{project}/waf/gateway-keys` | `{environment_id, service_id}` → `201` key with `key` (`<id>.<secret>`), this once, `no-store`. `404` not of this project, `409` two exist. `projects:write`, not a viewer |
+| DELETE | `/orgs/{org}/projects/{project}/waf/gateway-keys/{key}` | `204`; signatures of the key are ignored from the next route update. `projects:write`, not a viewer |
+| GET | `/orgs/{org}/projects/{project}/waf/health` | `{items: [{environment_id, service_id, ...summary, nodes: [{node, ...summary}]}], window_minutes: 60, outcomes: [names in order], nodes_without_timings: [node]}`. `projects:read` |
+
+Health summary: `{requests, timeouts, failed_open, failed_closed, outcomes: {name: n}, wait_ms?, run_ms?,
+total_ms?, bodies: [{le, requests, timeouts}], sources?: {source: n}, gateway?: {result: n}}`. The three
+times are `{p50, p95, p99}` in milliseconds, absent without a sample. `le` is a size in bytes (0, 1024,
+4096, 16384, 65536) and `-1` for the last bucket.
+
+Audit: `project.waf.gateway_key_create` and `project.waf.gateway_key_delete` (`key`, `environment`,
+`service`).
+
+**Events** (`GET .../waf/events` and `/platform/waf/events`) gain `kind` (`attack|protocol|rule`),
+`source`, `peer_ip`, `route`, `content_type`, `client_request_id` and `trace_id`; each is absent when
+unknown, and `route` and `content_type` are `*` when a merged event's requests differ.
+
+**Platform node status** (`GET /platform/waf`) gains `canceled` (requests whose client left, no longer
+counted in `timeouts`; absent from older agents), `engine` (`{slots, in_use, waiting, abandoned,
+abandoned_total, abandoned_ms, abandoned_max_ms, profiles, configuring, last_configure_ms,
+goroutines, heap_bytes, gc_cycles, gc_pause_ms, gc_cpu_percent, cpu_seconds, cpu_percent}`) and
+`timings` (a health summary of all services of the node).
+
 Applications send events to `POST /_berth/security-events` on their own hostname, not to the panel
 ([WAF.md](WAF.md) "Events from the application").
 

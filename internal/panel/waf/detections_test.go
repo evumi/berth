@@ -34,7 +34,8 @@ type testNode struct {
 	// loseAnswer applies a push and loses the answer; twice delivers it a second time.
 	loseAnswer, twice bool
 	pushes            []*agentpb.SetWAFBans
-	events, sightings int // deliveries
+	events, sightings int           // deliveries
+	hang              chan struct{} // pushes wait for it
 }
 
 type world struct {
@@ -92,6 +93,9 @@ func (w *world) Send(_ context.Context, id string, m *agentpb.PanelMessage) (*ag
 	b := m.GetWafBans()
 	if b == nil {
 		return &agentpb.CommandResult{Ok: true}, nil
+	}
+	if n.hang != nil {
+		<-n.hang
 	}
 	w.mu.Lock()
 	n.pushes = append(n.pushes, b)
@@ -633,5 +637,108 @@ func TestTwoNodesOneLevel(t *testing.T) {
 	probe("n1", 4)
 	if ds := w.list("org_a", "app"); len(ds) != 2 {
 		t.Fatalf("a later episode was folded into the old one: %d entries", len(ds))
+	}
+}
+
+// A node may tell of a ban long after: one that is over stays over.
+func TestOldReportsDoNotReviveABan(t *testing.T) {
+	w := newWorld(t, "n1")
+	env := w.env("org_a", "app")
+	for i, age := range []time.Duration{20 * time.Minute, 25 * time.Hour, 30 * 24 * time.Hour} {
+		start := w.now().Add(-age)
+		until := start.Add(15 * time.Minute)
+		d := core.WAFDetection{ID: fmt.Sprintf("%020d-wfd_%020x", start.UnixNano(), i), OrgID: "org_a", EnvironmentID: env, ServiceID: "svc_app", Host: "app.example", Client: fmt.Sprintf("203.0.113.%d", i+1),
+			Level: core.WAFLevelBan, ScopeID: env, StartedAt: start, UpdatedAt: start, ExpiresAt: &until, WindowMinutes: 1440, Signals: []core.WAFDetectionSignal{{Kind: core.WAFSignalProbe, Count: 5, Points: 40}}}
+		b, _ := json.Marshal(core.WAFDetectionReport{SentAt: w.now(), Detections: []core.WAFDetection{d}})
+		w.m.ingestDetections(w.ctx, batch{node: "n1", data: b})
+		got := w.list("org_a", "app")
+		if len(got) != i+1 || got[0].BanActive(w.now()) || got[0].WindowMinutes != 1440 {
+			t.Fatalf("%v: %+v", age, got)
+		}
+	}
+}
+
+// A node that takes a push and never answers holds up nobody else, and a lifted ban says so soon.
+func TestSilentNodeDelaysNobody(t *testing.T) {
+	w := newWorld(t, "n1", "n2")
+	w.routes()
+	w.attack("n1", "app.example", badClient)
+	w.tick()
+	w.want(true, "n2", "app.example")
+	hang := make(chan struct{})
+	w.nodes["n1"].hang = hang
+	done := make(chan struct{})
+	w.m.det.node("n1").redo[banKey{w.env("org_a", "app"), badClient}] = true
+	go func() { w.m.pushSoon(w.ctx); w.m.pushSoon(w.ctx); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the loop waits for the node")
+	}
+	time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(w.ctx, 200*time.Millisecond)
+	defer cancel()
+	at := time.Now()
+	w.m.pushBans(ctx)
+	if d := time.Since(at); d > 2*time.Second {
+		t.Fatalf("waited %v for a busy node", d)
+	}
+	nodes, err := w.m.DetectionNodes(w.ctx)
+	w.check(err)
+	for _, n := range nodes {
+		if want := map[string]string{"n1": DetectionSyncing, "n2": DetectionOK}[n.Node]; n.State != want {
+			t.Errorf("%s is %s", n.Node, n.State)
+		}
+	}
+	close(hang)
+}
+
+// With more bans than a node holds it always gets the same ones.
+func TestNodeListIsStable(t *testing.T) {
+	d := newDetections()
+	now := time.Now()
+	until := now.Add(time.Hour)
+	for i := range core.WAFMaxNodeBans + 50 {
+		k := banKey{"env", fmt.Sprintf("10.%d.%d.%d", i>>16, i>>8&255, i&255)}
+		d.bans[k] = core.WAFDetection{ID: k.client, Level: core.WAFLevelBan, ExpiresAt: &until}
+	}
+	nb := d.node("n")
+	first := d.nodeList(nb, now)
+	for _, k := range first {
+		nb.sent[k] = sentBan{k.client, until}
+	}
+	d.bans[banKey{"aaa", "new"}] = core.WAFDetection{ID: "new", Level: core.WAFLevelBan, ExpiresAt: &until}
+	for _, k := range d.nodeList(nb, now) {
+		if _, had := nb.sent[k]; !had {
+			t.Fatalf("%v replaces one the node has", k)
+		}
+	}
+	if len(first) != core.WAFMaxNodeBans {
+		t.Fatal(len(first))
+	}
+}
+
+// A gateway key puts a domain behind the edge, which alone verifies and removes the signature; a
+// bucket's domain gets its project and allow list.
+func TestGatewayKeyAndBucketReachTheEdge(t *testing.T) {
+	w := newWorld(t, "n1")
+	w.m.c.Box = plainBox{}
+	os := w.db.Org("org_a")
+	ds, err := os.ProjectDomains(w.ctx, "prj_app")
+	w.check(err)
+	w.policy("org_a", "app", func(p *core.WAFDetectionPolicy) { p.AllowIPs = []string{"198.51.100.0/24"} })
+	bucket := ds[0]
+	bucket.ID, bucket.Hostname, bucket.StorageBucket = "dom_bucket", "cdn.example", "media"
+	in, err := w.m.EdgeInput(w.ctx, append(ds, bucket))
+	w.check(err)
+	if g := in.Guards["dom_bucket"]; len(in.Hosts) != 0 || g == nil || g.ProjectID != "prj_app" || len(g.AllowIPs) != 1 {
+		t.Fatalf("%+v %+v", in.Hosts, in.Guards)
+	}
+	_, _, err = w.m.CreateGatewayKey(w.ctx, os, ds[0].EnvironmentID, "svc_app", "usr_a")
+	w.check(err)
+	in, err = w.m.EdgeInput(w.ctx, append(ds, bucket))
+	w.check(err)
+	if h, ok := in.Hosts[ds[0].ID]; !ok || h.Gateway == nil || len(h.Gateway.Keys) != 1 || len(in.Hosts) != 1 {
+		t.Fatalf("%+v", in.Hosts)
 	}
 }

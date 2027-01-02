@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -52,7 +53,8 @@ type Manager struct {
 	client                                                    atomic.Pointer[wafwire.Client]
 	status                                                    core.WAFPluginStatus
 	events                                                    []core.WAFEvent
-	eventBase                                                 int64              // sequence number of events[0]; see eventKey
+	eventBase                                                 int64 // sequence number of events[0]; see eventKey
+	eventRoutes                                               map[eventKey]routeCount
 	eventSeq                                                  map[eventKey]int64 // newest queued event of a key, by sequence number
 	wake                                                      chan struct{}
 	done                                                      chan struct{}
@@ -547,6 +549,11 @@ func (m *Manager) Event(e core.WAFEvent) {
 	k := keyOf(&e)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, queued := m.eventSeq[k]; !queued && k.route != "" && k.route != "*" && !m.roomForRoute(k, e.At) {
+		// The client picks its paths and methods: beyond a few they are one event again.
+		e.Method, e.Route, e.ContentType = "*", "*", "*"
+		k = keyOf(&e)
+	}
 	if seq, ok := m.eventSeq[k]; ok {
 		if i := seq - m.eventBase; i >= 0 && i < int64(len(m.events)) {
 			q := &m.events[i]
@@ -563,7 +570,7 @@ func (m *Manager) Event(e core.WAFEvent) {
 			}
 		}
 	}
-	if len(m.events) >= maxQueuedEvents {
+	if len(m.events) >= maxQueuedEvents || len(m.events) >= maxQueuedEvents*3/4 && m.holdsMost(e.OrgID) {
 		m.dropped.Add(1)
 		return
 	}
@@ -572,6 +579,47 @@ func (m *Manager) Event(e core.WAFEvent) {
 	}
 	m.eventSeq[k] = m.eventBase + int64(len(m.events))
 	m.events = append(m.events, e)
+}
+
+// maxEventRoutes is how many routes of one client's protocol hits are told apart in a window.
+const maxEventRoutes = 8
+
+type routeCount struct {
+	since time.Time
+	n     int
+}
+
+// roomForRoute counts a new route of a client. The caller holds mu.
+func (m *Manager) roomForRoute(k eventKey, at time.Time) bool {
+	k.method, k.route, k.contentType = "", "", ""
+	c, known := m.eventRoutes[k]
+	if d := at.Sub(c.since); !known || d >= eventMergeWindow || d <= -eventMergeWindow {
+		if len(m.eventRoutes) >= maxQueuedEvents {
+			maps.DeleteFunc(m.eventRoutes, func(_ eventKey, c routeCount) bool { return at.Sub(c.since).Abs() >= eventMergeWindow })
+			if len(m.eventRoutes) >= maxQueuedEvents {
+				return false
+			}
+		}
+		if m.eventRoutes == nil {
+			m.eventRoutes = map[eventKey]routeCount{}
+		}
+		c = routeCount{since: at}
+	}
+	c.n++
+	m.eventRoutes[k] = c
+	return c.n <= maxEventRoutes
+}
+
+// holdsMost: the organization's events fill half of the queue, whose last quarter is for the
+// others. The caller holds mu.
+func (m *Manager) holdsMost(org string) bool {
+	n := 0
+	for i := range m.events {
+		if m.events[i].OrgID == org {
+			n++
+		}
+	}
+	return n >= maxQueuedEvents/2
 }
 
 // maxQueuedEvents bounds the events waiting for the panel.

@@ -510,7 +510,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			c.Protected, c.Toolbar, c.ForwardUser, c.Wake, c.CacheOff = false, false, false, false, false
 			c.SandboxTokenHash = ""
 			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson, c.FlagsJson, c.WafDetectionJson, c.WafGatewayJson = nil, nil, nil, nil, nil, nil, nil, nil, nil
-			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, cache: sh.mode != core.StorageCacheOff}
+			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, guard: guardOf(h.GetWafDetectionJson(), h.GetOrgId(), h.GetEnvId()), cache: sh.mode != core.StorageCacheOff}
 			continue
 		}
 		// A decode failure here used to fail the whole Apply (ErrStale aside, nothing else in

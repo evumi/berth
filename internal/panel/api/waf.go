@@ -225,6 +225,7 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 	}
 	_, hasRules := keys["rules"]
 	_, hasRoutes := keys["api_routes"]
+	_, hasExclusions := keys["exclusions"]
 	p, e := s.d.WAF.Settings(r.Context())
 	if e != nil {
 		s.writeError(w, r, e)
@@ -257,6 +258,10 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasRoutes {
 			next.APIRoutes = nil
+		}
+		// Decoding into the stored list would give an entry the fields its place had before.
+		if hasExclusions {
+			next.Exclusions = nil
 		}
 		if err := json.Unmarshal(body, &next); err != nil {
 			return invalid("", "malformed JSON body")
@@ -340,6 +345,7 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, view)
 }
+
 // normalizeExclusion takes "prefix" for the literal prefix that no path_match is.
 func normalizeExclusion(x core.WAFExclusion) core.WAFExclusion {
 	switch x.PathMatch {
@@ -417,6 +423,7 @@ func (s *server) deleteWAFExclusion(w http.ResponseWriter, r *http.Request) {
 	s.routesChanged(r.Context())
 	w.WriteHeader(204)
 }
+
 // wafEvents reads events from wherever this installation keeps them.
 func (s *server) wafEvents(ctx context.Context, os store.OrgStore, f core.WAFEventFilter) (es []core.WAFEvent, err error) {
 	if _, err := os.Project(ctx, f.ProjectID); err != nil {

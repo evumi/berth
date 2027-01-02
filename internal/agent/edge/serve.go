@@ -135,6 +135,7 @@ type reqState struct {
 	det        detRequest
 	// gatewayResult is 1 + the gateway* result of a signed request, 0 without a signature.
 	gatewayResult uint8
+	gatewayUnsure bool // the signature holds, and may have been used before
 
 	e         *hostEntry
 	v         *visitor

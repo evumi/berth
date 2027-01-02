@@ -259,7 +259,8 @@ func TestRouteTemplate(t *testing.T) {
 	for in, want := range map[string]string{
 		"/": "/", "/api/event": "/api/event", "/api/event/": "/api/event", "/v2/users/42/posts": "/v2/users/:id/posts", "/.env": "/.env", "/wp-login.php": "/wp-login.php",
 		"/reset/eyJhbGciOiJIUzI1NiJ9": "/reset/:id", "/u/a@b.example": "/u/:id", "/files/550e8400-e29b-41d4-a716-446655440000": "/files/:id",
-		"/t/aBcDeFgHiJ": "/t/:id", "/a/b/c/d/e/f/g/h": "/a/b/c/d/e/f/...", "//a//b": "/a/b", "/x/' OR 1=1": "/x/:id",
+		"/t/aBcDeFgHiJ": "/t/:id", "/a/b/c/d/e/f/g/h": "/a/b/c/d/e/f/...", "//a//b": "/a/b",
+		"/claim/QWJKZPLMXT": "/claim/:id", "/x/kxjqzmwpvbtrlsdf": "/x/:id", "/u/john.doe": "/u/:id", "/users/alice-smith/orders": "/users/:id/orders", "/share/hunter": "/share/:id", "/api/subscriptions": "/api/subscriptions", "/API/health": "/API/health", "/x/' OR 1=1": "/x/:id",
 	} {
 		if got := routeTemplate(in); got != want {
 			t.Errorf("%s: %s, want %s", in, got, want)

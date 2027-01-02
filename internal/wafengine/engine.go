@@ -148,6 +148,9 @@ func pathPattern(match, path string) string {
 	pattern := `\A` + regexp.QuoteMeta(path)
 	switch match {
 	case core.WAFPathExact:
+		if path != "/" {
+			pattern += `/?`
+		}
 		pattern += `\z`
 	case core.WAFPathSegment:
 		if path == "/" {
@@ -163,10 +166,17 @@ func pathPattern(match, path string) string {
 // path with dot segments or the like may be another route to the application, so "under this path"
 // does not hold for it.
 func pathRules(id int, match, path string) string {
-	if match == core.WAFPathSegment {
-		return fmt.Sprintf("SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,t:none,pass,nolog,chain\"\nSecRule REQUEST_FILENAME \"!@rx (?:\\.\\.|//|[\\\\;])\" \"t:none", pathPattern(match, path), id)
+	head := fmt.Sprintf("SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,t:none,pass,nolog", pathPattern(match, path), id)
+	if match == "" {
+		return head
 	}
-	return fmt.Sprintf("SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,t:none,pass,nolog", pathPattern(match, path), id)
+	// The rules see the decoded path: /api%2Fevent reads like /api/event, and the application may
+	// route it elsewhere.
+	head += ",chain\"\nSecRule REQUEST_URI_RAW \"!@rx (?i)\\A[^?]*%(?:2f|5c)\" \"t:none"
+	if match == core.WAFPathSegment {
+		head += ",chain\"\nSecRule REQUEST_FILENAME \"!@rx (?:\\.\\.|//|[\\\\;])\" \"t:none"
+	}
+	return head
 }
 
 // apiRouteDirectives compile API routes: for a request of the route's path and method, and for its
@@ -214,8 +224,8 @@ var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 		return nil, err
 	}
 	// Directives contain only validated integers and regexp-quoted/escaped literals.
-	// No SecRxPreFilter: it would cost a third less on JSON bodies, but Coraza 3.8.1 skips patterns
-	// that do match (TestCRSBlocksWhatALiteralFilterWouldSkip).
+	// No SecRxPreFilter: Coraza 3.8.1 then skips patterns that do match
+	// (TestCRSBlocksWhatALiteralFilterWouldSkip). rx.go saves more, and skips only what cannot match.
 	var directives strings.Builder
 	fmt.Fprintf(&directives, `Include @coraza.conf-recommended
 SecRuleEngine On
@@ -486,7 +496,9 @@ func (e *Engine) inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 		}
 	}
 	out := verdict(tx, v.profile, interruption)
-	if errors.Is(ctx.Err(), context.Canceled) { // a verdict just after the budget may still arrive in time
+	// Also when only the budget is over: the caller may have given up and released a transaction
+	// this would then keep, for minutes and in everybody's share.
+	if ctx.Err() != nil {
 		return wafwire.Verdict{}, ended(ctx)
 	}
 	if v.profile.ResponseHeaders && r.Transaction != "" && out.Action != "block" {

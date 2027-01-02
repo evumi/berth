@@ -32,6 +32,9 @@ note: 后两关默认只记录，改成“拦截”才会真的挡人
 | 网站正被大量机器人冲击 | [攻击模式](/docs/platform/waf-attack-mode) |
 | 防止别人借我的服务器访问内网 | [可疑的内网链接](/docs/platform/waf-ssrf) |
 | 让我的程序举报坏人 | [应用上报](/docs/platform/waf-app-events) |
+| 统计或上报接口老被记录、拦下 | [API 路由](/docs/platform/waf-api-routes) |
+| 前面有 Worker 或代理，认不出访客 | [访客地址](/docs/platform/waf-sources) |
+| 请求没检查就放行，或偶尔 503 | [检查超时](/docs/platform/waf-timeouts) |
 
 ## 打开防火墙 {#setup}
 
@@ -50,7 +53,7 @@ note: 后两关默认只记录，改成“拦截”才会真的挡人
 1. 打开**命中事件**，看有没有正常请求被记下来。有的话，点事件上的**排除**放行，再点**保存**。
 2. 没有误伤了，把**模式**改成**拦截**，点**保存**。
 
-> 你的网站给 App 或前端提供接口？同时打开**允许 PUT/PATCH/DELETE 和常见 API 请求体**，否则这些请求在拦截模式下都会被拒绝。
+> 你的网站给 App 或前端提供接口？同时打开**允许 PUT/PATCH/DELETE 和常见 API 请求体**，否则这些请求在拦截模式下都会被拒绝。只有一两个接口需要时，用 [API 路由](/docs/platform/waf-api-routes)。
 
 ## 正常访客被拦了 {#troubleshooting}
 

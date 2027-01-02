@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -118,6 +119,8 @@ const (
 	wafMaxSignalWeight   = 50
 	// WAFMaxDetectionProfileBytes is the largest marshalled profile an agent decodes.
 	WAFMaxDetectionProfileBytes = 32 << 10
+	// WAFMaxWindowMinutes is the longest window a client is judged over.
+	WAFMaxWindowMinutes = 24 * 60
 )
 
 // WAFDetectionPolicy is one environment kind's detection setting. A zero or missing field means
@@ -192,6 +195,13 @@ func (p *WAFDetectionPolicy) Normalized() WAFDetectionPolicy {
 	out.ExemptPaths = append([]string{}, p.ExemptPaths...)
 	out.AppEventsOff = append([]string{}, p.AppEventsOff...)
 	return out
+}
+
+// FitsProfile reports whether an agent will take the policy: with its keys and IDs the profile must
+// stay under WAFMaxDetectionProfileBytes, or the host runs without detection.
+func (p WAFDetectionPolicy) FitsProfile() bool {
+	b, err := json.Marshal(p)
+	return err == nil && len(b) <= WAFMaxDetectionProfileBytes-1024
 }
 
 // Validate checks a normalized policy. Its errors name the field, as the settings form does.

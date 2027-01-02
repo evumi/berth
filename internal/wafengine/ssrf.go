@@ -11,6 +11,7 @@ import (
 	"github.com/corazawaf/coraza/v3/experimental/plugins"
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
 	"github.com/evumi/berth/internal/core"
+	"golang.org/x/text/unicode/norm"
 )
 
 // SSRF rules (docs/WAF.md "URLs that point inside"). CRS looks for some of this with patterns
@@ -112,9 +113,27 @@ func underDomain(host string, domains []string) bool {
 // ssrfKind says what a parameter's value is, when the whole value is a URL: text that merely
 // mentions one (a prompt, a post) is not.
 func ssrfKind(v string) int {
-	if len(v) < 5 || len(v) > 4096 {
+	if len(v) < 5 {
 		return 0
 	}
+	// The host is at the start; what follows may be as long as the attacker likes.
+	v = strings.ToValidUTF8(v[:min(len(v), 4096)], "")
+	kind := urlKind(v)
+	if kind == 0 {
+		// http://x\@host: a browser's parser reads x, curl and others host.
+		if scheme, rest, ok := strings.Cut(v, "://"); ok {
+			if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+				rest = rest[:i]
+			}
+			if at := strings.LastIndexByte(rest, '@'); at >= 0 && strings.Contains(rest[:at], "\\") {
+				kind = urlKind(scheme + "://" + rest[at+1:])
+			}
+		}
+	}
+	return kind
+}
+
+func urlKind(v string) int {
 	scheme, host, ok := splitURL(v)
 	for range 2 { // still encoded: once by the form, once or twice by the attacker
 		if ok || !strings.Contains(v, "%") {
@@ -137,6 +156,9 @@ func ssrfKind(v string) int {
 		return 0
 	}
 	a, plain, isAddr := readAddr(host)
+	if isAddr && !plain && !strings.Contains(v, "://") && strings.Trim(host, "0123456789") == "" && len(host) < 9 {
+		return 0 // //2024/01/02 is a path and "http:8080" a port
+	}
 	if !isAddr {
 		switch {
 		case ssrfMetadataHosts[host]:
@@ -176,7 +198,7 @@ func addrKind(a netip.Addr) int {
 // splitURL reads the scheme and the host as lenient clients do: backslashes for slashes, one or
 // three slashes, tabs and newlines inside, user names before an @.
 func splitURL(v string) (scheme, host string, ok bool) {
-	v = strings.Trim(v, " \t\r\n\x00\"'<>")
+	v = strings.TrimFunc(v, func(r rune) bool { return r <= ' ' || strings.ContainsRune("\"'<>", r) })
 	if strings.ContainsAny(v, "\t\r\n") {
 		v = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(v)
 	}
@@ -190,13 +212,14 @@ func splitURL(v string) (scheme, host string, ok bool) {
 		if scheme == "url" || scheme == "view-source" {
 			return splitURL(v)
 		}
-		if ssrfSchemes[scheme] && (strings.HasPrefix(v, "/") || strings.HasPrefix(v, "\\") || scheme == "jar" || scheme == "netdoc") {
+		if scheme == "jar" { // always another URL; "Jar: 2 kg of jam" is a shopping list
+			inner, _, ok := splitURL(v)
+			return scheme, "", ok && inner != ""
+		}
+		if ssrfSchemes[scheme] && (strings.HasPrefix(v, "/") || strings.HasPrefix(v, "\\")) {
 			return scheme, "", true
 		}
 		if scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ws" && scheme != "wss" {
-			return "", "", false
-		}
-		if !strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "\\") {
 			return "", "", false
 		}
 	} else if i != 0 || len(v) < 2 || v[1] != '/' && v[1] != '\\' {
@@ -233,8 +256,8 @@ func splitURL(v string) (scheme, host string, ok bool) {
 	return scheme, strings.TrimSuffix(strings.ToLower(narrow(v)), "."), true
 }
 
-// narrow folds the look-alikes that IDNA turns into ASCII: full-width characters, circled digits
-// and the ideographic full stops.
+// narrow folds the look-alikes that IDNA turns into ASCII: full-width, circled, raised and
+// mathematical characters, and the ideographic full stops.
 func narrow(s string) string {
 	ascii := true
 	for i := 0; i < len(s) && ascii; i++ {
@@ -244,20 +267,14 @@ func narrow(s string) string {
 		return s
 	}
 	return strings.Map(func(r rune) rune {
-		switch {
-		case r >= 0xff01 && r <= 0xff5e:
-			return r - 0xff01 + '!'
-		case r == 0x3002 || r == 0xff61:
+		switch r {
+		case 0x3002, 0xff61:
 			return '.'
-		case r >= 0x2460 && r <= 0x2468:
-			return r - 0x2460 + '1'
-		case r == 0x24ea:
-			return '0'
-		case r == 0x00ad || r == 0x200b || r == 0x2060:
+		case 0x00ad, 0x200b, 0x2060, 0xfeff:
 			return -1
 		}
 		return r
-	}, s)
+	}, norm.NFKC.String(s))
 }
 
 // readAddr reads a host that is an address in any form inet_aton or an IPv6 parser takes. plain:

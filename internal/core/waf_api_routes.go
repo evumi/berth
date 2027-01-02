@@ -71,7 +71,8 @@ func NormalizeWAFPath(p string) (string, bool) {
 func WAFPathMatches(match, route, path string) bool {
 	switch match {
 	case WAFPathExact:
-		return path == route
+		// Stored without the slash at the end, so it stands for both.
+		return path == route || path == route+"/" && route != "/"
 	case WAFPathSegment:
 		if strings.Contains(path, "..") || strings.Contains(path, "//") || strings.ContainsAny(path, "\\;") {
 			return false
@@ -236,6 +237,8 @@ func WAFEventKind(ms []WAFMatch) string {
 	}
 	switch {
 	case len(ms) == 0:
+		// Refused without a rule that has a number here: the body does not parse as what it says it is.
+		kind = WAFKindProtocol
 	case custom == len(ms):
 		kind = WAFKindRule
 	case protocol > 0 && protocol+custom == len(ms):
