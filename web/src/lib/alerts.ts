@@ -8,6 +8,7 @@ export const ALERT_KINDS = [
   'edge_no_backend',
   'uptime',
   'http_5xx',
+  'waf_ban',
   'cpu',
   'memory',
   'autoscale_blocked',

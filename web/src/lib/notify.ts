@@ -44,6 +44,7 @@ export const NOTIFY_ALERT_EVENTS: readonly NotifyEvent[] = [
   'mesh.api_key_expiring',
   'mesh.upgrade_failed',
   'service.edge_no_backend',
+  'service.waf_ban',
   'storage.member_offline',
   'storage.no_quorum',
   'storage.no_leader',

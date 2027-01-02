@@ -100,6 +100,8 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.crash_loop(i.value, i.threshold)
     case 'oom':
       return v.oom(i.value)
+    case 'waf_ban':
+      return v.waf_ban(i.value, i.threshold)
     case 'health_check':
       return v.health_check(fmtSpan(t, i.value * 1000))
     case 'uptime':

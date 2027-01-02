@@ -28,6 +28,10 @@ var extensionSpecs = []*spec{
 			num("previews-attack-auto-rps", "previews.attack_mode.auto_trigger_rps", "Auto-engage previews Attack Mode when host RPS exceeds threshold (0 = off, 10-100000)"),
 			list("previews-attack-bypass", "previews.attack_mode.bypass_paths", "Previews Attack Mode literal bypass path prefixes (comma-separated)"),
 			num("anomaly-threshold", "anomaly_threshold", "CRS anomaly score that blocks, 1-100"), num("body-limit-kb", "body_limit_kb", "Request body inspected, 0-1024 KiB"),
+			str("production-detection", "production.detection.mode", "Production attack detection: off, observe (default) or enforce"),
+			str("production-ban-scope", "production.detection.ban_scope", "What a production ban covers: environment, project or organization (owners only)"),
+			str("previews-detection", "previews.detection.mode", "Preview attack detection: off, observe (default) or enforce"),
+			str("previews-ban-scope", "previews.detection.ban_scope", "What a preview ban covers: environment, project or organization (owners only)"),
 			boolean("allow-repo-config", "allow_repo_config", "Let the repository's berth config tighten the policy"),
 			boolean("api-compat", "api_compat", "Allow PUT/PATCH/DELETE and common API body types (CRS 911100, 920420)")},
 		before: needsBody("one of the setting flags or --data-file is required")},
@@ -50,6 +54,10 @@ var extensionSpecs = []*spec{
 	{name: "waf events", use: "Matching WAF events, newest first", method: "GET", path: projP + "/waf/events", scope: "projects:read",
 		query: []qparam{q("env-id", "env", "Only this environment"), q("service-id", "service", "Only this service"), q("action", "action", "log or block"), q("rule-id", "rule_id", "CRS rule ID"),
 			q("request-id", "request_id", "Request ID"), q("before", "before", "The previous page's next"), q("limit", "limit", "1-200 (default 50)")}},
+	{name: "waf detections", use: "Clients attack detection noticed, limited or banned, newest first, and the state of each ingress node", method: "GET", path: projP + "/waf/detections", scope: "projects:read",
+		query: []qparam{q("env-id", "env", "Only this environment"), q("level", "level", "observe, limit or ban"), q("active", "active", "1: only bans in force"),
+			q("before", "before", "The previous page's next_before"), q("limit", "limit", "1-200 (default 50)")}},
+	{name: "waf release", use: "Lift a temporary ban that is in force", method: "POST", path: projP + "/waf/detections/{detection}/release", scope: "projects:write"},
 	{name: "waf stats", use: "Retained matching-event totals", method: "GET", path: projP + "/waf/stats", scope: "projects:read"},
 
 	// ---- JavaScript extensions ----

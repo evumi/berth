@@ -20,6 +20,7 @@ import { Badge } from './ui/badge'
 import { Field, Input, NativeSelect } from './ui/input'
 import { Callout, Skeleton, toast } from './ui/feedback'
 import { WAFRules } from './waf-rules'
+import { WAFDetectionPanel } from './waf-detection'
 import { ColdArchivePanel } from './cold-archive-panel'
 import { isCustomRuleCode } from '@/lib/waf-rules'
 
@@ -146,7 +147,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const [rule, setRule] = React.useState(''), [path, setPath] = React.useState(''), [target, setTarget] = React.useState('')
   const [requestID, setRequestID] = React.useState(''), [before, setBefore] = React.useState('')
   const [trendRange, setTrendRange] = React.useState<'7d' | '30d' | '90d' | '180d' | '1y' | '3y'>('30d')
-  const [tab, setTab] = React.useState<'protection' | 'rules' | 'exclusions' | 'events'>('protection')
+  const [tab, setTab] = React.useState<'protection' | 'detection' | 'rules' | 'exclusions' | 'events'>('protection')
   const stats = useQuery({ queryKey: ['waf-stats', org, project], queryFn: () => wafAPI.stats(org, project), refetchInterval: 10000 })
   const trend = useQuery({ queryKey: ['waf-trend', org, project, trendRange], queryFn: () => wafAPI.trend(org, project, trendRange), enabled: tab === 'events', refetchInterval: 60000 })
   const events = useQuery({ queryKey: ['waf-events', org, project, requestID, before], queryFn: () => wafAPI.events(org, project, requestID, before), refetchInterval: 10000 })
@@ -157,7 +158,8 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const save = useMutation({
     mutationFn: () => {
       const { rules: _rules, next_rule_code: _next, ...rest } = draft
-      const normEnv = (env: WAFEnvironment): WAFEnvironment => {
+      // Attack detection saves itself: sending the copy in this draft could undo it.
+      const normEnv = ({ detection: _detection, ...env }: WAFEnvironment): WAFEnvironment => {
         if (!env.attack_mode) return env
         const rps = env.attack_mode.auto_trigger_rps ?? 0
         const ttl = env.attack_mode.ttl_minutes ?? 30
@@ -289,23 +291,26 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
     </div>
   }
 
-  return <form onSubmit={e => { e.preventDefault(); save.mutate() }}>
-    <Card>
+  return <Card>
       <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={t.description} />
       <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
-        {!view.platform_enabled && <Callout>{t.platformOff}</Callout>}
+        {!view.platform_enabled && tab !== 'detection' && <Callout>{t.platformOff}</Callout>}
         {view.rules_warning && <Callout tone="warn">{view.rules_warning}</Callout>}
         {view.pow_warning && <Callout tone="warn">{view.pow_warning}</Callout>}
         {view.routes_warning && <Callout tone="warn">{view.routes_warning}</Callout>}
         <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
           <Segmented aria-label={t.views.label} value={tab} onChange={setTab} options={[
             { value: 'protection', label: t.views.protection },
+            { value: 'detection', label: T.extensions.waf.detection.tab },
             { value: 'rules', label: <>{T.extensions.waf.rules.tab} <TabCount>{ruleCount}</TabCount></> },
             { value: 'exclusions', label: <>{t.views.exclusions} <TabCount>{draft.exclusions.length}</TabCount></> },
             { value: 'events', label: <>{t.views.events} <TabCount>{stats.data?.total ?? '—'}</TabCount></> },
           ]} />
         </div>
 
+        {tab === 'detection'
+          ? <WAFDetectionPanel org={org} project={project} view={view} writable={writable} />
+          : <form className="flex flex-col gap-5" onSubmit={e => { e.preventDefault(); save.mutate() }}>
         {tab === 'protection' && <>
           <div className="divide-y divide-border-light">{envRow('production')}{envRow('previews')}</div>
           <SwitchRow id="waf-api-compat" label={t.apiCompat} hint={t.apiCompatHint} checked={draft.api_compat} disabled={!writable} onChange={api_compat => setDraft(s => ({ ...s, api_compat }))} />
@@ -435,7 +440,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
               )
             })()}
           </div>
-          <p className="font-desc text-sm text-description">{t.eventsDescription} {stats.data && t.retained(stats.data.total, stats.data.blocked, stats.data.logged)}</p>
+          <p className="font-desc text-sm text-description">{t.eventsDescription} {stats.data && t.retained(stats.data.total, stats.data.blocked, stats.data.logged)}{stats.data?.blocked_requests !== undefined && ` ${T.extensions.waf.detection.requestTotals(stats.data.blocked_requests, stats.data.logged_requests ?? 0)}`}</p>
           <Field label={t.filter} htmlFor="waf-request-id"><Input id="waf-request-id" className="font-mono" value={requestID} onChange={e => { setRequestID(e.target.value); setBefore('') }} /></Field>
           {events.isError && <ErrorState error={events.error} onRetry={() => events.refetch()} />}
           {events.data?.items.length === 0 && <p className="font-desc text-sm text-description">{t.noEvents}</p>}
@@ -457,8 +462,8 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
           {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setBefore('')}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setBefore(events.data!.next)}>{t.older}</Button>}</div>}
           <ColdArchivePanel org={org} dataset="waf-events" />
         </div>}
+            {writable && tab !== 'events' && tab !== 'rules' && <CardFooter className={cn(SEC_FOOT, 'mt-0 justify-end')}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}
+          </form>}
       </CardBody>
-      {writable && tab !== 'events' && tab !== 'rules' && <CardFooter className={cn(SEC_FOOT, 'justify-end')}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}
-    </Card>
-  </form>
+  </Card>
 }
