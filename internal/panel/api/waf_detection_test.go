@@ -85,6 +85,18 @@ func TestWAFDetectionSettings(t *testing.T) {
 	if r := w.owner.do("PUT", base, map[string]any{"production": map[string]any{"enabled": true}}); r.status != 409 {
 		t.Errorf("enabling the WAF with the platform off: %d", r.status)
 	}
+	// A project whose WAF was on when the platform's was turned off can still set what needs no engine.
+	if _, err := h.db.Org(w.orgA).UpdateWAFSettings(context.Background(), w.project, func(c *core.WAFSettings) error { c.Production.Enabled = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check := map[string]any{"production": map[string]any{"attack_mode": map[string]any{"enabled": true}}}
+	w.owner.must(200, "PUT", base, check, &s)
+	if am := s.Settings.Production.AttackMode; am == nil || !am.Enabled || am.Difficulty != core.AttackModeDefaultDifficulty {
+		t.Errorf("attack_mode = %+v", am)
+	}
+	if r := w.owner.do("PUT", base, map[string]any{"production": map[string]any{"paranoia": 2}}); r.status != 409 {
+		t.Errorf("an engine setting with the platform off: %d", r.status)
+	}
 	org := put(map[string]any{"ban_scope": "organization"})
 	w.owner.must(200, "PUT", base, org, nil)
 }

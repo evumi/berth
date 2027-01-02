@@ -5013,7 +5013,7 @@ Project members read `GET /orgs/{org}/projects/{project}/waf`, `/waf/events`, `/
 member/owner writes use `PUT .../waf`, `POST .../waf/exclusions` and
 `DELETE .../waf/exclusions/{exclusion}`. All paths have the normal `/api/v1` prefix.
 Production/previews independently support `response_headers` (default false), enabled,
-mode, paranoia, fail_mode, and `attack_mode` (`{enabled, difficulty? (14..22, default 18), ttl_minutes? (5..1440, default 30), bypass_paths?: ["/prefix"]}`). `GET/PUT .../waf` also returns `effective_attack_mode: {production, previews}`. `attack_mode` runs natively inside Berth Edge even when the platform Coraza WAF is disabled. The project-wide `api_compat` (default false, also for projects
+mode, paranoia, fail_mode, and `attack_mode` (`{enabled, difficulty? (14..22, default 18), ttl_minutes? (5..1440, default 30), bypass_paths?: ["/prefix"]}`). `GET/PUT .../waf` also returns `effective_attack_mode: {production, previews}`. `attack_mode` runs natively inside Berth Edge even when the platform Coraza WAF is disabled, and like `detection` it can be changed while the platform WAF is off and the project's own is on (other changes then answer 409). The project-wide `api_compat` (default false, also for projects
 saved before it existed) widens two CRS allow-lists for REST APIs in block mode: methods gain
 `PUT`, `PATCH` and `DELETE` (CRS rule 911100) and request body types gain
 `application/octet-stream`, `text/plain`, `application/x-ndjson`, `application/vnd.api+json`,

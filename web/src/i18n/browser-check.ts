@@ -42,6 +42,8 @@ const zh = {
   footProduction: '只影响生产环境，保存后几秒内生效。',
   footPreviews: '只影响预览环境，保存后几秒内生效。',
   saved: '浏览器验证设置已保存',
+  moved: '攻击模式已改名为“浏览器验证”，移到单独的页面。',
+  open: '打开浏览器验证',
 }
 
 export type BrowserCheckText = typeof zh
@@ -88,6 +90,8 @@ const en: BrowserCheckText = {
   footProduction: 'Applies to production only, within seconds of saving.',
   footPreviews: 'Applies to previews only, within seconds of saving.',
   saved: 'Browser check settings saved',
+  moved: 'Attack mode is now called Browser check and has its own page.',
+  open: 'Open Browser check',
 }
 
 const ja: BrowserCheckText = {
@@ -132,6 +136,8 @@ const ja: BrowserCheckText = {
   footProduction: '本番環境にのみ適用され、保存後数秒で反映されます。',
   footPreviews: 'プレビュー環境にのみ適用され、保存後数秒で反映されます。',
   saved: 'ブラウザ検証の設定を保存しました',
+  moved: 'アタックモードは「ブラウザ検証」に名前が変わり、専用ページに移りました。',
+  open: 'ブラウザ検証を開く',
 }
 
 const es: BrowserCheckText = {
@@ -176,6 +182,8 @@ const es: BrowserCheckText = {
   footProduction: 'Solo afecta a producción y se aplica en segundos.',
   footPreviews: 'Solo afecta a las vistas previas y se aplica en segundos.',
   saved: 'Ajustes de verificación del navegador guardados',
+  moved: 'El modo ataque ahora se llama Verificación del navegador y tiene su propia página.',
+  open: 'Abrir Verificación del navegador',
 }
 
 export const browserCheckText = { zh, en, ja, es } as const

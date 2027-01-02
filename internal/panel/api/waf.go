@@ -301,7 +301,7 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		if err := next.CheckProfileSize(); err != nil {
 			return invalid("settings", err.Error())
 		}
-		if !p.Enabled && (next.Production.Enabled || next.Previews.Enabled) && !onlyDetectionChanged(*cur, next) {
+		if !p.Enabled && (next.Production.Enabled || next.Previews.Enabled) && !engineUnchanged(*cur, next) {
 			return conflict("the platform WAF is disabled")
 		}
 		if next.APICompat && !cur.APICompat && !core.WAFAPICompatSupported {

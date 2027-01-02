@@ -1186,6 +1186,8 @@ Metrics: `edge_ip_blocks`, `edge_ip_blocks_refused_total`. Adding and lifting is
 
 ## Edge Proof-of-Work Attack Mode
 
+The console calls it **Browser check** and has it on a page of its own, project settings → Browser check, which saves only `attack_mode`; the firewall page does not send it.
+
 Projects may independently enable **Attack Mode** (`production.attack_mode` / `previews.attack_mode`: `{enabled, difficulty (14..22, default 18), ttl_minutes (5..1440, default 30), auto_trigger_rps (0 = manual only, or 10..100000 req/s per ingress node), bypass_paths (up to 32 literal prefixes starting with '/')}`) inside `WAFSettings` without requiring the platform Coraza WAF plugin to be enabled or recompiling CRS profiles:
 
 - **Execution point**: Berth Edge evaluates Attack Mode in pure Go (`internal/agent/edge/pow.go`) after preview gate checks and before Coraza WAF, request scripts, or upstream proxying (protecting both live services and Scale-to-Zero wake pages). `/.well-known/acme-challenge/`, `/_berth/*`, and configured `bypass_paths` are always exempt. So is the service's own health check: `GET` and `HEAD` for exactly its `health.path`, query included, never anything below it and never `/`. It needs no setting, so outside monitoring does not get 429. The WAF, bans and rate limits still apply to it.

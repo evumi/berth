@@ -1,8 +1,10 @@
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { ShieldCheck } from 'lucide-react'
 import { useT } from '@/i18n'
 import { useTelemetryText } from '@/i18n/telemetry'
+import { useBrowserCheckText } from '@/i18n/browser-check'
 import { q as queries } from '@/lib/queries'
 import { wafAPI, wafStateTone, WAF_RULES_ONLY, type WAFPlatformView, type WAFProjectView, type WAFEnvironment, type WAFNode } from '@/lib/waf'
 import { cn } from '@/lib/utils'
@@ -150,18 +152,15 @@ export function ProjectWAFSettings({ org, project }: { org: string; project: str
   return <ProjectForm key={`${org}:${project}`} org={org} project={project} view={q.data} />
 }
 
-type AttackEnvRaw = { rps?: string; ttl?: string; bypass?: string }
 
 function ProjectForm({ org, project, view }: { org: string; project: string; view: WAFProjectView }) {
-  const T = useT(), t = T.extensions.waf.project, telT = useTelemetryText(), qc = useQueryClient()
+  const T = useT(), t = T.extensions.waf.project, telT = useTelemetryText(), check = useBrowserCheckText(), qc = useQueryClient()
   const writable = canEditArchitecture(useEffectiveProjectRole(org, project))
   const [draft, setDraft] = React.useState(view.settings)
-  const [attackRaw, setAttackRaw] = React.useState<Record<'production' | 'previews', AttackEnvRaw>>({ production: {}, previews: {} })
   const previous = React.useRef(view.settings)
   React.useEffect(() => {
     if (JSON.stringify(draft) === JSON.stringify(previous.current)) {
       setDraft(view.settings)
-      setAttackRaw({ production: {}, previews: {} })
     }
     previous.current = view.settings
   }, [view.settings, draft])
@@ -181,26 +180,14 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
     mutationFn: () => {
       // Rules and API routes save themselves too.
       const { rules: _rules, next_rule_code: _next, api_routes: _routes, ...rest } = draft
-      // Attack detection saves itself: sending the copy in this draft could undo it.
-      const normEnv = ({ detection: _detection, ...env }: WAFEnvironment): WAFEnvironment => {
-        if (!env.attack_mode) return env
-        const rps = env.attack_mode.auto_trigger_rps ?? 0
-        const ttl = env.attack_mode.ttl_minutes ?? 30
-        return {
-          ...env,
-          attack_mode: {
-            ...env.attack_mode,
-            auto_trigger_rps: rps <= 0 ? 0 : Math.max(10, Math.min(100000, Math.trunc(rps))),
-            ttl_minutes: Math.max(5, Math.min(1440, Math.trunc(ttl) || 30)),
-          },
-        }
-      }
-      return wafAPI.putProject(org, project, { ...rest, production: normEnv(rest.production), previews: normEnv(rest.previews) })
+      // Attack detection and the browser check save themselves: sending the copies in this draft
+      // could undo them.
+      const own = ({ detection: _detection, attack_mode: _check, ...env }: WAFEnvironment): WAFEnvironment => env
+      return wafAPI.putProject(org, project, { ...rest, production: own(rest.production), previews: own(rest.previews) })
     },
     onSuccess: v => {
       qc.setQueryData(['project-waf', org, project], v)
       setDraft(v.settings)
-      setAttackRaw({ production: {}, previews: {} })
       previous.current = v.settings
       toast(v.routes_warning || t.saved)
     },
@@ -224,13 +211,6 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
 
   const envRow = (key: 'production' | 'previews') => {
     const env = draft[key], update = (p: Partial<WAFEnvironment>) => setDraft(s => ({ ...s, [key]: { ...s[key], ...p } }))
-    const am = env.attack_mode ?? { enabled: false, difficulty: 18, ttl_minutes: 30, auto_trigger_rps: 0, bypass_paths: [] }
-    const updateAM = (p: Partial<NonNullable<WAFEnvironment['attack_mode']>>) =>
-      update({ attack_mode: { enabled: am.enabled, difficulty: am.difficulty ?? 18, ttl_minutes: am.ttl_minutes ?? 30, auto_trigger_rps: am.auto_trigger_rps ?? 0, bypass_paths: am.bypass_paths ?? [], ...p } })
-    const rawEnv = attackRaw[key]
-    const setRawField = (patch: Partial<AttackEnvRaw>) =>
-      setAttackRaw(r => ({ ...r, [key]: { ...r[key], ...patch } }))
-    const showAMConfig = !!am.enabled || (am.auto_trigger_rps ?? 0) > 0
     const ssrf = T.extensions.waf.detection.ssrf
     return <div key={key} className="flex flex-col gap-4 py-4 first:pt-0">
       <SwitchRow id={`waf-${key}`} label={key === 'production' ? t.production : t.previews} checked={env.enabled} disabled={!writable || !view.platform_enabled} onChange={enabled => update({ enabled })} />
@@ -244,80 +224,6 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
         <p className="font-desc text-xs text-description sm:col-span-2">{ssrf.hint}{env.mode !== 'block' && <span className="block">{ssrf.needsBlock}</span>}</p>
       </div>
       <SwitchRow id={`waf-${key}-response`} label={t.responseHeaders} hint={t.responseHeadersHint} checked={env.response_headers} disabled={!writable} onChange={response_headers => update({ response_headers })} />
-      <SwitchRow id={`waf-${key}-attack`} label={t.attackMode} hint={t.attackModeHint} checked={!!am.enabled} disabled={!writable} onChange={enabled => updateAM({ enabled })} />
-      <div className="grid gap-3 rounded-lg border border-border-light bg-fill-weak p-3.5 sm:grid-cols-2">
-        <Field label={t.attackAutoRps} htmlFor={`waf-${key}-attack-rps`} hint={t.attackAutoRpsHint}>
-          <Input
-            id={`waf-${key}-attack-rps`}
-            inputMode="numeric"
-            disabled={!writable}
-            className="font-mono"
-            value={rawEnv.rps ?? String(am.auto_trigger_rps ?? 0)}
-            onChange={e => {
-              const s = e.target.value
-              setRawField({ rps: s })
-              const n = Math.trunc(Number(s))
-              if (s.trim() === '' || Number.isNaN(n) || n <= 0) {
-                updateAM({ auto_trigger_rps: 0 })
-              } else {
-                updateAM({ auto_trigger_rps: Math.min(100000, n) })
-              }
-            }}
-            onBlur={() => {
-              const cur = am.auto_trigger_rps ?? 0
-              const norm = cur <= 0 ? 0 : Math.max(10, Math.min(100000, cur))
-              updateAM({ auto_trigger_rps: norm })
-              setRawField({ rps: undefined })
-            }}
-          />
-        </Field>
-        {showAMConfig && (
-          <Choice label={t.attackDifficulty} value={String(am.difficulty ?? 18)} disabled={!writable} onChange={v => updateAM({ difficulty: Number(v) })}>
-            {[14, 16, 18, 20, 22].map(bits => <option key={bits} value={bits}>{bits} bits</option>)}
-          </Choice>
-        )}
-        {showAMConfig && (
-          <Field label={t.attackTtl} htmlFor={`waf-${key}-attack-ttl`}>
-            <Input
-              id={`waf-${key}-attack-ttl`}
-              inputMode="numeric"
-              disabled={!writable}
-              className="font-mono"
-              value={rawEnv.ttl ?? String(am.ttl_minutes ?? 30)}
-              onChange={e => {
-                const s = e.target.value
-                setRawField({ ttl: s })
-                const n = Math.trunc(Number(s))
-                if (s.trim() !== '' && !Number.isNaN(n)) {
-                  updateAM({ ttl_minutes: n })
-                }
-              }}
-              onBlur={() => {
-                const norm = Math.max(5, Math.min(1440, am.ttl_minutes || 30))
-                updateAM({ ttl_minutes: norm })
-                setRawField({ ttl: undefined })
-              }}
-            />
-          </Field>
-        )}
-        {showAMConfig && (
-          <Field label={t.attackBypass} htmlFor={`waf-${key}-attack-bypass`} hint={t.attackBypassHint}>
-            <Input
-              id={`waf-${key}-attack-bypass`}
-              disabled={!writable}
-              className="font-mono"
-              placeholder="/healthz, /api/webhooks/"
-              value={rawEnv.bypass ?? (am.bypass_paths ?? []).join(', ')}
-              onChange={e => {
-                const s = e.target.value
-                setRawField({ bypass: s })
-                updateAM({ bypass_paths: s.split(',').map(p => p.trim()).filter(Boolean) })
-              }}
-              onBlur={() => setRawField({ bypass: undefined })}
-            />
-          </Field>
-        )}
-      </div>
       {env.fail_mode === 'closed' && <Callout tone="warn">{t.failClosedWarn}</Callout>}
     </div>
   }
@@ -327,7 +233,6 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
       <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
         {!view.platform_enabled && tab !== 'detection' && tab !== 'gateway' && <Callout>{t.platformOff}</Callout>}
         {view.rules_warning && <Callout tone="warn">{view.rules_warning}</Callout>}
-        {view.pow_warning && <Callout tone="warn">{view.pow_warning}</Callout>}
         {view.routes_warning && <Callout tone="warn">{view.routes_warning}</Callout>}
         {view.api_routes_warning && <Callout tone="warn">{view.api_routes_warning}</Callout>}
         <div ref={tabs} className="-mx-1 overflow-x-auto px-1 scrollbar-none">
@@ -351,6 +256,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
           : <form className="flex flex-col gap-5" onSubmit={e => { e.preventDefault(); if (tab !== 'events' && tab !== 'rules') save.mutate() }}>
         {tab === 'protection' && <>
           <div className="divide-y divide-border-light">{envRow('production')}{envRow('previews')}</div>
+          <p className="font-desc text-sm text-description">{check.moved} <Link to="/o/$org/projects/$project/settings/browser-check" params={{ org, project }} className="rounded-xs font-medium text-title underline-offset-4 hover:underline">{check.open}</Link></p>
           <SwitchRow id="waf-api-compat" label={t.apiCompat} hint={t.apiCompatHint} checked={draft.api_compat} disabled={!writable} onChange={api_compat => setDraft(s => ({ ...s, api_compat }))} />
           <SwitchRow id="waf-repo" label={t.repoConfig} hint={t.repoConfigHint} checked={draft.allow_repo_config} disabled={!writable} onChange={allow_repo_config => setDraft(s => ({ ...s, allow_repo_config }))} />
         </>}
