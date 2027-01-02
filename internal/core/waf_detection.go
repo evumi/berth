@@ -382,6 +382,8 @@ type WAFDetectionFilter struct {
 // WAFDetectionReport is what a node sends up (AgentMessage.waf_detections_json). Detections are
 // repeated until the panel has answered for their ID; Hits are differences, sent once.
 type WAFDetectionReport struct {
+	// SentAt is the node's clock when it sent this, which tells the panel how far it is off.
+	SentAt     time.Time      `json:"sent_at"`
 	Detections []WAFDetection `json:"detections,omitempty"`
 	Hits       []WAFBanHits   `json:"hits,omitempty"`
 }

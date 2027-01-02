@@ -131,6 +131,7 @@ type reqState struct {
 	wafResp    wafResponseState
 	hasWAFResp bool
 	idRW       identityResponseWriter
+	det        detRequest
 
 	e         *hostEntry
 	v         *visitor
@@ -219,7 +220,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// r.WithContext + context.WithValue allocations entirely.
 	var st *reqState
 	if e.storage != nil || e.static == nil || e.waf != nil ||
-		e.cfg.GetProtected() || e.attackMode != nil ||
+		e.cfg.GetProtected() || e.attackMode != nil || e.detect != nil ||
 		(e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "") ||
 		(e.static != nil && len(e.static.proxies) > 0) {
 		st = acquireReqState()
@@ -250,8 +251,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host, rid)
 	defer finishTraffic()
+	tw, _ := w.(*trafficResponseWriter)
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()
+	if e.detect != nil {
+		// Before everything that costs something: a banned client does not solve challenges, use
+		// the WAF or wake a sleeping service.
+		if !s.detectAdmit(w, r, e, &st.det, rid) {
+			return
+		}
+		if tw != nil {
+			judged := r
+			defer func() { s.detectFinish(judged, e, &st.det, tw.status) }()
+		}
+	}
 	if !s.checkAttackMode(w, r, t, e, host, secure, rid) {
 		return
 	}
@@ -260,6 +273,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer releaseWAF()
 	if !s.inspectWAF(w, r, e, rid) {
 		return
+	}
+	if st != nil {
+		st.det.reached = true
 	}
 	if state {
 		s.serveArtifactState(w, r, e, v, rid)
@@ -885,6 +901,9 @@ func (s *Server) newReverseProxy() *httputil.ReverseProxy {
 			var rid string
 			if st != nil {
 				e, rid = st.e, st.rid
+			}
+			if st != nil {
+				st.det.reached = false // the edge answers, not the application
 			}
 			if errors.Is(err, errWAFBlocked) {
 				errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})

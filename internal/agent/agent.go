@@ -842,7 +842,7 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 	r := &stream{addr: addr, sess: s, cancel: cancel, done: make(chan struct{}), acked: make(chan struct{})}
 	errc := make(chan error, 2)
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	sent := make(chan struct{}) // the sender is gone: nothing else writes to the stream
 	// Not stopped in time: sctx ended during setup and the stream is already reset, which the
 	// goroutine below then only repeats.
@@ -897,6 +897,10 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 	go func() {
 		defer wg.Done()
 		a.heartbeatLoop(sctx, s)
+	}()
+	go func() {
+		defer wg.Done()
+		a.detectionLoop(sctx)
 	}()
 	go func() {
 		defer close(r.done)
@@ -1179,6 +1183,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		WafRateLimit:            true,
 		EdgeStorage:             true,
 		EdgePow:                 true,
+		AttackDetection:         true,
 		FeatureFlags:            true,
 		StaticEdge:              true,
 		StaticWaiting:           true,

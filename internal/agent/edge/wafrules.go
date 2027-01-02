@@ -125,6 +125,7 @@ type wafRuleResult struct {
 	codes      []int
 	blocked    bool
 	retryAfter int
+	overRate   bool // a rate rule hit, whatever its action
 }
 
 // eval walks the rules in order. A hit log rule is recorded and the walk goes on; the first hit
@@ -148,6 +149,7 @@ func (s *wafRuleSet) eval(q *wafRuleRequest, block bool, limiter *wafRateLimiter
 			if limited, retry = limiter.hit(scope, r.code, r.rate.Requests, r.rate.WindowSeconds, q.ip); !limited {
 				continue
 			}
+			out.overRate = true
 		}
 		out.codes = append(out.codes, r.code)
 		if r.block && block {
