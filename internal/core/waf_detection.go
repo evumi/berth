@@ -52,6 +52,7 @@ func WAFLevelRank(level string) int {
 // routes is counted besides them, once per distinct route a client was refused on.
 const (
 	WAFSignalCRS         = "crs"          // a high-confidence CRS attack family
+	WAFSignalSSRF        = "ssrf"         // a URL that points into a network, whatever the answer was
 	WAFSignalProbe       = "probe"        // a refused request for a well-known scanner path
 	WAFSignalMethod      = "method"       // a method the application does not allow
 	WAFSignalRateLimited = "rate_limited" // over a custom rate rule
@@ -59,6 +60,7 @@ const (
 	WAFSignalNotFound    = "notfound"     // 404 from the application, static assets aside
 	WAFSignalApp         = "app"          // reported by the application itself (waf_app_events.go)
 	WAFSignalRoutes      = "routes"       // many distinct refused routes
+	WAFSignalGroup       = "group"        // others went for the same thing (waf_sightings.go)
 )
 
 // WAFSignalSpec is a signal's default weight (points a request adds) and cap (points the signal
@@ -70,10 +72,14 @@ type WAFSignalSpec struct {
 	// Weak signals only count while the client's share of refused requests is at least
 	// WAFDetectionPolicy.MinErrorPercent: a busy API client always has a few.
 	Weak bool
+	// Context adds to a client's own strong signals and is none itself: it counts neither as a
+	// reason nor as one of the kinds a ban needs.
+	Context bool
 }
 
 var wafSignalSpecs = []WAFSignalSpec{
 	{Kind: WAFSignalCRS, Weight: 12, Cap: 80},
+	{Kind: WAFSignalSSRF, Weight: 12, Cap: 80},
 	{Kind: WAFSignalProbe, Weight: 8, Cap: 80},
 	{Kind: WAFSignalMethod, Weight: 6, Cap: 30},
 	{Kind: WAFSignalRateLimited, Weight: 2, Cap: 30},
@@ -82,6 +88,7 @@ var wafSignalSpecs = []WAFSignalSpec{
 	// Never enough for a ban: one needs a signal the edge saw itself, whatever the scores are.
 	{Kind: WAFSignalApp, Weight: 2, Cap: 80},
 	{Kind: WAFSignalRoutes, Weight: 2, Cap: 45, Weak: true},
+	{Kind: WAFSignalGroup, Weight: 15, Cap: 15, Context: true},
 }
 
 // WAFSignals lists the signals, strongest first.
@@ -97,6 +104,10 @@ const WAFMinSample = 20
 // WAFStrongPercent is the share of the limit score that signals other than the weak ones must give
 // before a client is limited or banned: refused requests alone never do that.
 const WAFStrongPercent = 40
+
+// WAFDayStrongPercent is the same for the 24-hour window: much more goes wrong in a day behind one
+// address than in an hour.
+const WAFDayStrongPercent = 80
 
 // Bounds of a detection policy.
 const (
@@ -121,13 +132,16 @@ type WAFDetectionPolicy struct {
 	// LimitRPM is how many requests a minute a limited client keeps; the rest get 429.
 	LimitRPM int `json:"limit_rpm"`
 	// A first ban lasts BanMinutes, a second within a day RepeatBanMinutes, and later ones
-	// double up to MaxBanMinutes.
+	// MaxBanMinutes.
 	BanMinutes       int `json:"ban_minutes"`
 	RepeatBanMinutes int `json:"repeat_ban_minutes"`
 	MaxBanMinutes    int `json:"max_ban_minutes"`
 	// MinSignals is how many different signals a ban needs.
 	MinSignals      int `json:"min_signals"`
 	MinErrorPercent int `json:"min_error_percent"`
+	// GroupClients is how many clients must go for the same thing in the project within a day for
+	// the group signal.
+	GroupClients int `json:"group_clients"`
 	// Weights overrides WAFSignalSpec.Weight by kind; 0 turns a signal off.
 	Weights map[string]int `json:"weights"`
 	// AllowIPs are never limited or banned. ExemptPaths are neither judged nor refused: exact
@@ -141,7 +155,7 @@ type WAFDetectionPolicy struct {
 // DefaultWAFDetection is the policy of an environment nobody configured.
 func DefaultWAFDetection() WAFDetectionPolicy {
 	p := WAFDetectionPolicy{Mode: WAFDetectObserve, BanScope: WAFBanEnvironment, ObserveScore: 30, LimitScore: 60, BanScore: 100,
-		LimitRPM: 30, BanMinutes: 15, RepeatBanMinutes: 60, MaxBanMinutes: 60, MinSignals: 2, MinErrorPercent: 30,
+		LimitRPM: 30, BanMinutes: 15, RepeatBanMinutes: 60, MaxBanMinutes: WAFMaxBanMinutes, MinSignals: 2, MinErrorPercent: 30, GroupClients: 5,
 		Weights: map[string]int{}, AllowIPs: []string{}, ExemptPaths: []string{}, AppEventsOff: []string{}}
 	for _, s := range wafSignalSpecs {
 		p.Weights[s.Kind] = s.Weight
@@ -167,7 +181,7 @@ func (p *WAFDetectionPolicy) Normalized() WAFDetectionPolicy {
 		def int
 	}{{&out.ObserveScore, d.ObserveScore}, {&out.LimitScore, d.LimitScore}, {&out.BanScore, d.BanScore}, {&out.LimitRPM, d.LimitRPM},
 		{&out.BanMinutes, d.BanMinutes}, {&out.RepeatBanMinutes, d.RepeatBanMinutes}, {&out.MaxBanMinutes, d.MaxBanMinutes},
-		{&out.MinSignals, d.MinSignals}, {&out.MinErrorPercent, d.MinErrorPercent}} {
+		{&out.MinSignals, d.MinSignals}, {&out.MinErrorPercent, d.MinErrorPercent}, {&out.GroupClients, d.GroupClients}} {
 		if *f.v == 0 {
 			*f.v = f.def
 		}
@@ -205,6 +219,9 @@ func (p WAFDetectionPolicy) Validate() error {
 	}
 	if p.MinErrorPercent < 1 || p.MinErrorPercent > 100 {
 		return bad("min_error_percent", "must be 1-100")
+	}
+	if p.GroupClients < 2 || p.GroupClients > WAFMaxGroupClients {
+		return bad("group_clients", fmt.Sprintf("must be 2-%d", WAFMaxGroupClients))
 	}
 	for kind, w := range p.Weights {
 		if !slices.ContainsFunc(wafSignalSpecs, func(s WAFSignalSpec) bool { return s.Kind == kind }) || w < 0 || w > wafMaxSignalWeight {
@@ -427,6 +444,8 @@ type WAFDetectionReport struct {
 	Hits       []WAFBanHits   `json:"hits,omitempty"`
 	// Events are for the other ingress nodes: the client may come in through any of them.
 	Events []WAFAppEventReport `json:"events,omitempty"`
+	// Sightings are for the other nodes too.
+	Sightings []WAFSighting `json:"sightings,omitempty"`
 }
 
 // WAFBanHits is how many more requests a node refused for a ban since it last said so.

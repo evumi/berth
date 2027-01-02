@@ -155,6 +155,7 @@ func wafEnvSummary(e core.WAFEnvironment) map[string]any {
 		"paranoia":    e.Paranoia,
 		"attack_mode": e.AttackMode != nil && e.AttackMode.Enabled,
 		"detection":   e.Detection.Normalized().Mode,
+		"ssrf":        e.SSRF,
 	}
 }
 func wafChanged(old, v core.WAFSettings) []string {

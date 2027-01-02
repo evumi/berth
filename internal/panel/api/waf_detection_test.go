@@ -19,6 +19,9 @@ type fakeDetector struct {
 	kicks int
 }
 
+func (*fakeDetector) ScanGroups(string, string) []core.WAFScanGroup {
+	return []core.WAFScanGroup{{Class: core.WAFScanSSRF, Clients: 6, Nodes: 2}}
+}
 func (*fakeDetector) DetectionNodes(context.Context) ([]waf.DetectionNode, error) {
 	return []waf.DetectionNode{{Node: "n1", State: waf.DetectionOK}, {Node: "n2", State: waf.DetectionUnsupported}}, nil
 }
@@ -64,11 +67,19 @@ func TestWAFDetectionSettings(t *testing.T) {
 	}
 	for name, d := range map[string]map[string]any{
 		"ban_score": {"ban_score": 50}, "mode": {"mode": "always"}, "weights": {"weights": map[string]int{"user_agent": 5}},
-		"allow_ips": {"allow_ips": []string{"0.0.0.0/0"}}, "exempt_paths": {"exempt_paths": []string{"/"}}, "max_ban_minutes": {"max_ban_minutes": 100000},
+		"allow_ips": {"allow_ips": []string{"0.0.0.0/0"}}, "exempt_paths": {"exempt_paths": []string{"/"}}, "max_ban_minutes": {"max_ban_minutes": 100000}, "group_clients": {"group_clients": 1},
 	} {
 		if r := w.owner.do("PUT", base, put(d)); r.status != 422 || !strings.Contains(string(r.body), "detection."+name) {
 			t.Errorf("%s: %d %s", name, r.status, r.body)
 		}
+	}
+	var s view
+	w.owner.must(200, "PUT", base, map[string]any{"production": map[string]any{"ssrf": "block"}}, &s)
+	if s.Settings.Production.SSRF != core.WAFSSRFBlock || s.Settings.Previews.SSRF != "" || s.Settings.Production.Detection.BanMinutes != 20 {
+		t.Errorf("ssrf = %+v", s.Settings)
+	}
+	if r := w.owner.do("PUT", base, map[string]any{"production": map[string]any{"ssrf": "deny"}}); r.status != 422 {
+		t.Errorf("an unknown ssrf mode: %d", r.status)
 	}
 	// Turning the engine on still needs the platform.
 	if r := w.owner.do("PUT", base, map[string]any{"production": map[string]any{"enabled": true}}); r.status != 409 {

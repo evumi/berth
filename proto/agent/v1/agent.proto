@@ -379,6 +379,8 @@ message Hello {
   bool attack_detection = 477;
   // Takes WAFBan.block.
   bool waf_ip_blocks = 478;
+  // Takes PanelMessage.waf_sightings_json.
+  bool waf_scan_groups = 479;
 }
 
 message RunningJob {
@@ -1153,6 +1155,9 @@ message PanelMessage {
     // []core.WAFAppEventReport: security events an application reported to another ingress node.
     // Only sent to agents with Hello.attack_detection. Applying one twice changes nothing.
     bytes waf_app_events_json = 105;
+    // []core.WAFSighting: clients other ingress nodes saw attacking. Applying one twice changes
+    // nothing. Only sent to agents with Hello.waf_scan_groups.
+    bytes waf_sightings_json = 106;
   }
 }
 // HelloAck: this stream is now the node's control stream.

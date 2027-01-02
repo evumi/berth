@@ -39,6 +39,9 @@ type WAFEnvironment struct {
 	AttackMode      *WAFAttackMode `json:"attack_mode,omitempty"`
 	// Detection is the attack detection policy; nil means DefaultWAFDetection (observe).
 	Detection *WAFDetectionPolicy `json:"detection,omitempty"`
+	// SSRF is what the rules for URLs that point into a network do: off, log or block (only in
+	// block mode). Empty means log, so an upgrade refuses nothing it did not refuse before.
+	SSRF string `json:"ssrf,omitempty"`
 }
 type WAFSettings struct {
 	Production       WAFEnvironment `json:"production"`
@@ -84,6 +87,8 @@ type WAFProfile struct {
 	// APICompat changes how CRS is compiled, so it is part of the profile ID; omitempty keeps
 	// the ID of every profile without it unchanged, so upgrading recompiles nothing.
 	APICompat bool `json:"api_compat,omitempty"`
+	// SSRF: see WAFEnvironment; omitted for the default, for the same reason.
+	SSRF string `json:"ssrf,omitempty"`
 	// Rules are the enabled custom rules of this environment kind, judged by the edge. They are
 	// left out of the profile ID and are not sent to the engine: editing a rule must not
 	// recompile CRS. Names and preset origins are dropped; events report codes only.
@@ -223,6 +228,9 @@ func (s WAFSettings) Validate() error {
 		if e.Mode != "log" && e.Mode != "block" || e.Paranoia < 1 || e.Paranoia > 4 || e.FailMode != "inherit" && e.FailMode != "open" && e.FailMode != "closed" {
 			return wafInvalid("environment")
 		}
+		if !validSSRFMode(e.SSRF) {
+			return wafInvalid("ssrf")
+		}
 		if e.AttackMode != nil {
 			if _, err := NormalizeAttackMode(e.AttackMode); err != nil {
 				return err
@@ -285,6 +293,9 @@ func EffectiveWAF(p WAFPlatform, s WAFSettings, kind EnvKind, repo *WAFRepo) *WA
 		fail = p.FailMode
 	}
 	out := &WAFProfile{ResponseHeaders: e.ResponseHeaders, Paranoia: min(e.Paranoia, p.MaxParanoia), Block: e.Mode == "block" && p.AllowBlockMode, FailClosed: fail == "closed", AnomalyThreshold: s.AnomalyThreshold, BodyLimitKB: min(s.BodyLimitKB, p.BodyLimitKB), TimeoutMS: p.InspectTimeoutMS, Exclusions: xs, ClientIP: p.ClientIP, APICompat: s.APICompat}
+	if e.SSRF != WAFSSRFLog {
+		out.SSRF = e.SSRF // the default stays out of the ID
+	}
 	b, _ := json.Marshal(out)
 	h := sha256.Sum256(b)
 	out.ID = hex.EncodeToString(h[:])
@@ -354,6 +365,9 @@ func (p WAFProfile) Validate() error {
 	s.Exclusions = p.Exclusions
 	if err := s.Validate(); err != nil {
 		return err
+	}
+	if !validSSRFMode(p.SSRF) {
+		return wafInvalid("ssrf")
 	}
 	if p.TimeoutMS < 10 || p.TimeoutMS > 500 || len(p.ID) != 64 {
 		return wafInvalid("profile")

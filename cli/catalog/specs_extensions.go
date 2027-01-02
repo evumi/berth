@@ -32,6 +32,8 @@ var extensionSpecs = []*spec{
 			str("production-ban-scope", "production.detection.ban_scope", "What a production ban covers: environment, project or organization (owners only)"),
 			str("previews-detection", "previews.detection.mode", "Preview attack detection: off, observe (default) or enforce"),
 			str("previews-ban-scope", "previews.detection.ban_scope", "What a preview ban covers: environment, project or organization (owners only)"),
+			str("production-ssrf", "production.ssrf", "Production rules for URLs that point into a network: off, log (default) or block (in block mode)"),
+			str("previews-ssrf", "previews.ssrf", "The same for previews: off, log (default) or block (in block mode)"),
 			boolean("allow-repo-config", "allow_repo_config", "Let the repository's berth config tighten the policy"),
 			boolean("api-compat", "api_compat", "Allow PUT/PATCH/DELETE and common API body types (CRS 911100, 920420)")},
 		before: needsBody("one of the setting flags or --data-file is required")},

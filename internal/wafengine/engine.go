@@ -108,8 +108,9 @@ func compileKey(p core.WAFProfile) string {
 	b, _ := json.Marshal(struct {
 		Paranoia, Threshold, BodyLimitKB int
 		ResponseHeaders, APICompat       bool
+		SSRF                             string
 		Exclusions                       []core.WAFExclusion
-	}{p.Paranoia, p.AnomalyThreshold, p.BodyLimitKB, p.ResponseHeaders, p.APICompat, p.Exclusions})
+	}{p.Paranoia, p.AnomalyThreshold, p.BodyLimitKB, p.ResponseHeaders, p.APICompat, p.SSRFMode(), p.Exclusions})
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
@@ -167,6 +168,7 @@ SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,
 			fmt.Fprintf(&directives, "SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,pass,nolog,%s\"\n", pattern, 10001+i, action)
 		}
 	}
+	directives.WriteString(ssrfDirectives(p.SSRFMode()))
 	directives.WriteString("Include @owasp_crs/*.conf\n")
 	if p.ResponseHeaders {
 		directives.WriteString(`SecRule TX:BLOCKING_OUTBOUND_ANOMALY_SCORE "@ge 4" "id:10250,phase:3,deny,status:403,nolog"` + "\n")
