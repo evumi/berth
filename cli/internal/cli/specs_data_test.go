@@ -16,6 +16,8 @@ var dataCases = []specCase{
 	{spec: "database external-dns-check", args: []string{"database", "external-dns-check", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/external-access/dns-check"},
 	{spec: "database members", args: []string{"database", "members", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/members"},
 	{spec: "database browse", args: []string{"database", "browse", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "POST", uri: svc + "/data?environment=env_1", body: `{}`},
+	{spec: "database browse", args: []string{"database", "browse", "--org", "org_1", "--service", "svc_1", "--database", "3"}, method: "POST", uri: svc + "/data", body: `{"database":"3"}`},
+	{spec: "database names", args: []string{"database", "names", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/data/databases?environment=env_1"},
 	{spec: "database browse", args: []string{"database", "browse", "--org", "org_1", "--service", "svc_1", "--collection", "users", "--offset", "40"}, method: "POST", uri: svc + "/data", body: `{"collection":"users","offset":40}`},
 	{spec: "database query", args: []string{"database", "query", "--org", "org_1", "--service", "svc_1", "--sql", "select 1"}, method: "POST", uri: svc + "/query", body: `{"sql":"select 1"}`},
 	{spec: "database query", args: []string{"database", "query", "--org", "org_1", "--service", "svc_1", "--sql", "delete from t", "--mode", "write", "--confirm-write"}, method: "POST", uri: svc + "/query", body: `{"sql":"delete from t","mode":"write","confirm_write":true}`},

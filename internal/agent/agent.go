@@ -1229,6 +1229,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		DbIngress:               a.dbIngress(),
 		DbReadRoutes:            true,
 		DbWriteRoute:            true,
+		DbSelect:                true,
 		RegionalCells:           true,
 		Dataplane:               dataplaneStatus(),
 		DbForwarderOffReason:    a.dbForwarderOffReason(),

@@ -383,6 +383,7 @@ var bearerScopes = map[string]string{
 	"GET /orgs/{org}/services/{service}/connection":                                     oauth.ScopeServicesRead,
 	"POST /orgs/{org}/services/{service}/connection/reveal":                             oauth.ScopeSecretsReveal,
 	"POST /orgs/{org}/services/{service}/data":                                          oauth.ScopeDatabasesRead,
+	"GET /orgs/{org}/services/{service}/data/databases":                                 oauth.ScopeDatabasesRead,
 	"GET /orgs/{org}/services/{service}/deployments":                                    oauth.ScopeServicesRead,
 	"POST /orgs/{org}/services/{service}/deployments":                                   oauth.ScopeDeploy,
 	"GET /orgs/{org}/deployments/{deployment}/static-files":                             oauth.ScopeServicesRead,

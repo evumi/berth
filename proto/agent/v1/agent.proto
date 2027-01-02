@@ -296,6 +296,10 @@ message Hello {
   // Understands the DatabaseControl op proxy_route (compare, correct and verify a PgBouncer's
   // write route). False (older agents): the panel sends proxy_primary once per proxy start.
   bool db_write_route = 241;
+  // Serves DatabaseBrowse.database, DatabaseBrowse.list_databases and DatabaseQuery.database.
+  // False (older agents): they would ignore the field and use the default database, so the panel
+  // refuses to send a request that names one.
+  bool db_select = 242;
   // Serves EdgeHost.storage: a public bucket's domain is an edge storage host (request
   // allow-list, path rewrite to the bucket, bucket cache defaults; docs/EDGE-CACHE.md "Storage
   // hosts"). Unset (older agents): the panel keeps routing those domains to its own anonymous
@@ -2632,6 +2636,8 @@ message DatabaseBrowse {
  int32 offset = 9;
  string cursor = 10;
  string token = 11; // short-lived libSQL read credential, only over mTLS
+ string database = 12; // another database of the instance (Redis: its index); empty = the default
+ bool list_databases = 13; // list the instance's databases instead (Hello.db_select)
 }
 message DatabaseBrowseResult { bytes json = 1; }
 
@@ -2647,6 +2653,7 @@ message DatabaseQuery {
  bool write = 8;
  string token = 9;
  bool reset_preview = 10; // Fixed libSQL schema reset; only on a durable preview resource host.
+ string database = 11; // as in DatabaseBrowse; postgres and mysql only (Hello.db_select)
 }
 message DatabaseQueryResult { bytes json = 1; string error_code = 2; }
 

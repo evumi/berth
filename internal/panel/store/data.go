@@ -366,6 +366,9 @@ type DataStore interface {
 	// ServiceLinks lists the links of a database service.
 	ServiceLinks(ctx context.Context, databaseID string) ([]ServiceLink, error)
 	DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error
+	// ForeignRedisIndexes maps each index of a shared Redis that was ever given to an application
+	// of another project to that project. It outlives the link: unlinking keeps the keys.
+	ForeignRedisIndexes(ctx context.Context, databaseID string) (map[int]string, error)
 
 	// AddServiceDependency declares that SourceServiceID depends on TargetServiceID within
 	// the same project (idempotent; when a row already exists and d.EnvKey is non-empty, its

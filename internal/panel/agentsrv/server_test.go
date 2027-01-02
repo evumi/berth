@@ -708,12 +708,15 @@ func TestHelloAdvertisesReadRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := h.srv.Registry()
-	if _, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", DbReadRoutes: true, DbWriteRoute: true}); err != nil {
+	if _, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", DbReadRoutes: true, DbWriteRoute: true, DbSelect: true}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "capability", func() bool { return reg.SupportsDBReadRoutes(e.id) })
 	if !reg.SupportsDBWriteRoute(e.id) || reg.SupportsDBWriteRoute("node_unknown") {
 		t.Fatal("Hello.db_write_route did not reach the registry")
+	}
+	if !reg.SupportsDBSelect(e.id) || reg.SupportsDBSelect("node_unknown") {
+		t.Fatal("Hello.db_select did not reach the registry")
 	}
 	if reg.SupportsDBReadRoutes("node_unknown") {
 		t.Fatal("an unknown node supports read routes")

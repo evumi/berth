@@ -47,6 +47,7 @@ func (s *server) runDatabaseQuery(ctx context.Context, w http.ResponseWriter, r 
 		SQL          string `json:"sql"`
 		Mode         string `json:"mode"`
 		ConfirmWrite bool   `json:"confirm_write"`
+		Database     string `json:"database"`
 	}
 	if err = requireJSON(r); err != nil {
 		s.writeError(w, r, err)
@@ -102,7 +103,11 @@ func (s *server) runDatabaseQuery(ctx context.Context, w http.ResponseWriter, r 
 		s.writeError(w, r, unavailable("running database instance"))
 		return
 	}
-	req := &agentpb.DatabaseQuery{ContainerId: inst.ContainerID, InstanceId: inst.ID, OrgId: os.OrgID(), ServiceId: svc.ID, EnvironmentId: env.ID, Kind: svc.Source.DatabaseKind, Sql: body.SQL, Write: write}
+	if err := s.checkDatabaseName(ctx, r, os, svc, inst.NodeID, body.Database, write); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	req := &agentpb.DatabaseQuery{ContainerId: inst.ContainerID, InstanceId: inst.ID, OrgId: os.OrgID(), ServiceId: svc.ID, EnvironmentId: env.ID, Kind: svc.Source.DatabaseKind, Sql: body.SQL, Write: write, Database: body.Database}
 	if req.Kind == "libsql" {
 		if s.d.P2.Databases == nil {
 			s.writeError(w, r, unavailable("database credentials"))
@@ -114,7 +119,7 @@ func (s *server) runDatabaseQuery(ctx context.Context, w http.ResponseWriter, r 
 			return
 		}
 	}
-	if err = audit.Record(ctx, os, s.user(r).ID, "database.query_requested", "service:"+svc.ID, map[string]any{"environment_id": env.ID, "mode": body.Mode}); err != nil {
+	if err = audit.Record(ctx, os, s.user(r).ID, "database.query_requested", "service:"+svc.ID, databaseAuditMeta(map[string]any{"environment_id": env.ID, "mode": body.Mode}, body.Database)); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

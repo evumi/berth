@@ -3,6 +3,7 @@ package memstore
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"time"
 
@@ -13,16 +14,17 @@ import (
 
 // P2 tables, mirroring store/sqlite/data.go.
 type dataTables struct {
-	targets        map[string]*store.BackupTarget // org -> target
-	backupKeys     map[string][]store.OrgBackupKey // org -> keys
+	targets        map[string]*store.BackupTarget          // org -> target
+	backupKeys     map[string][]store.OrgBackupKey         // org -> keys
 	backupSettings map[string]*store.ServiceBackupSettings // service -> settings
 	backupRestores map[string]*store.BackupRestore
 	backups        map[string]*store.Backup
-	schedules      map[string]*store.BackupSchedule  // service -> schedule
-	links          map[[2]string]*store.ServiceLink        // (database, service)
-	deps           map[[2]string]*store.ServiceDependency  // (source, target)
-	previewDB      map[string]*store.PreviewDatabase       // service id
-	sharedDB       map[string]*store.SharedDatabase  // service id
+	schedules      map[string]*store.BackupSchedule       // service -> schedule
+	links          map[[2]string]*store.ServiceLink       // (database, service)
+	deps           map[[2]string]*store.ServiceDependency // (source, target)
+	previewDB      map[string]*store.PreviewDatabase      // service id
+	sharedDB       map[string]*store.SharedDatabase       // service id
+	foreignRedis   map[string]map[int]string              // database id -> index -> project
 	channels       map[string][]store.NotificationChannel
 	langs          map[string]string
 	messages       map[[3]string]store.NotificationMessage // (org, channel, ref)
@@ -34,10 +36,10 @@ func (s *Store) tables() *dataTables {
 		s.data = &dataTables{
 			targets: map[string]*store.BackupTarget{}, backupKeys: map[string][]store.OrgBackupKey{},
 			backupSettings: map[string]*store.ServiceBackupSettings{}, backupRestores: map[string]*store.BackupRestore{},
-			backups: map[string]*store.Backup{},
+			backups:   map[string]*store.Backup{},
 			schedules: map[string]*store.BackupSchedule{}, links: map[[2]string]*store.ServiceLink{},
-			deps: map[[2]string]*store.ServiceDependency{},
-			previewDB: map[string]*store.PreviewDatabase{}, sharedDB: map[string]*store.SharedDatabase{},
+			deps:      map[[2]string]*store.ServiceDependency{},
+			previewDB: map[string]*store.PreviewDatabase{}, sharedDB: map[string]*store.SharedDatabase{}, foreignRedis: map[string]map[int]string{},
 			channels: map[string][]store.NotificationChannel{}, langs: map[string]string{},
 			messages: map[[3]string]store.NotificationMessage{},
 		}
@@ -242,7 +244,23 @@ func (o *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) (bo
 	}
 	l.OrgID = o.org
 	d.links[k] = cp(l)
+	if l.RedisDB > 0 && db.ProjectID != sv.ProjectID {
+		if d.foreignRedis[db.ID] == nil {
+			d.foreignRedis[db.ID] = map[int]string{}
+		}
+		d.foreignRedis[db.ID][l.RedisDB] = sv.ProjectID
+	}
 	return true, nil
+}
+
+func (o *orgStore) ForeignRedisIndexes(_ context.Context, databaseID string) (map[int]string, error) {
+	defer o.lock()()
+	if _, err := o.svc(databaseID); err != nil {
+		return map[int]string{}, nil
+	}
+	out := map[int]string{}
+	maps.Copy(out, o.s.tables().foreignRedis[databaseID])
+	return out, nil
 }
 
 func (o *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store.ServiceLink, error) {

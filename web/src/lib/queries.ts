@@ -10,6 +10,7 @@ import { CELL, cellsBusy, sameQueryOtherCell } from './valkey-cells'
 
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
+  instanceDatabases: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instance-databases', env] as const,
   buildIntegration: (org: string, s: string) => ['org', org, 'service', s, 'build-integration'] as const,
   buildWorkflow: (org: string, s: string) => ['org', org, 'service', s, 'build-workflow'] as const,
   registryCredentials: (org: string) => ['org', org, 'registry-credentials'] as const,
