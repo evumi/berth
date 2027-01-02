@@ -3197,7 +3197,7 @@ export const es: Messages = {
     previewTabs: { label: 'Vistas previas y protección', previews: 'Configuración de vistas previas', protection: 'Protección de acceso', waf: 'Firewall', share: 'Uso compartido externo' },
     title: 'Configuración del proyecto',
     sections: 'Secciones de configuración',
-    nav: { https: "Certificados HTTPS", general: 'General', members: 'Miembros y acceso', previews: 'Vistas previas y acceso', config: 'Configuración', capabilities: 'Capacidades', apiTokens: 'Tokens de API', extensions: 'Extensiones', advanced: 'Zona de peligro', release: 'Controles de publicación' },
+    nav: { https: "Certificados HTTPS", general: 'General', members: 'Miembros y acceso', previews: 'Vistas previas y acceso', browserCheck: 'Verificación del navegador', config: 'Configuración', capabilities: 'Capacidades', apiTokens: 'Tokens de API', extensions: 'Extensiones', advanced: 'Zona de peligro', release: 'Controles de publicación' },
     nameHint: 'El nombre que se muestra en el panel. Cambiar el nombre no modifica las direcciones ya generadas.',
     idTitle: 'ID del proyecto',
     idHint: 'Se utiliza al llamar a la API o al diagnosticar problemas.',

@@ -117,10 +117,12 @@ var withoutCommand = map[string]bool{
 	"PUT /platform/telemetry/":                     true,
 	"POST /platform/telemetry/duckdb/install":      true,
 	"GET /orgs/{org}/projects/{project}/waf/trend": true,
-	"GET /orgs/{org}/telemetry/archives":           true,
-	"POST /orgs/{org}/telemetry/archives/export":   true,
-	"POST /orgs/{org}/telemetry/query":             true,
-	"POST /orgs/{org}/telemetry/compact":           true,
+	// Browser check counts (the settings page, or `berth api`).
+	"GET /orgs/{org}/projects/{project}/waf/browser-check": true,
+	"GET /orgs/{org}/telemetry/archives":                   true,
+	"POST /orgs/{org}/telemetry/archives/export":           true,
+	"POST /orgs/{org}/telemetry/query":                     true,
+	"POST /orgs/{org}/telemetry/compact":                   true,
 	// Compatibility twin of /resume; `preview wake` is an alias of `preview resume`.
 	"POST /orgs/{org}/environments/{env}/wake": true,
 	// Public status page management is driven from the Uptime UI and REST API.

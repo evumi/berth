@@ -355,3 +355,51 @@ func TestWakeHandlerSyncHoldAndProxy(t *testing.T) {
 		t.Fatalf("awake service should not be intercepted: livePass=%v code=%d", livePass, liveRec.Code)
 	}
 }
+
+// Checking by visitor grades nobody on a sleeping host, so callers are still held until it is up.
+func TestBrowserCheckAndHeldCallers(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	st := memstore.New()
+	if err := st.System().CreateOrg(ctx, &core.Org{ID: "org_1", Name: "Org", Slug: "org", CreatedAt: now}, "usr_1", &core.OrgKey{OrgID: "org_1"}); err != nil {
+		t.Fatal(err)
+	}
+	os := st.Org("org_1")
+	prod, err := os.CreateProject(ctx, &core.Project{ID: "prj_1", OrgID: "org_1", Slug: "app", Name: "App", CreatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CreateService(ctx, &core.Service{ID: "svc_1", OrgID: "org_1", ProjectID: "prj_1", Slug: "hook", Name: "Hook", Kind: core.ServiceHTTP,
+		Port: 8080, Public: true, Replicas: 1, ScaleToZero: &core.ScaleToZero{Enabled: true, IdleMinutes: 15}, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.SetServiceSleeping(ctx, "svc_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CreateDomain(ctx, &core.Domain{ID: "dom_1", OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: prod.ID, Hostname: "hook.example.com", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	m := New(Config{Store: st, Controller: &fakeCtrl{st: st, now: func() time.Time { return now }}, Now: func() time.Time { return now }})
+	for _, tc := range []struct {
+		name  string
+		check *core.WAFAttackMode
+		edge  bool
+	}{
+		{"off", nil, false},
+		{"observe", &core.WAFAttackMode{Adaptive: core.AttackModeAdaptiveObserve}, false},
+		{"by visitor", &core.WAFAttackMode{Adaptive: core.AttackModeAdaptiveOn}, false},
+		{"spikes", &core.WAFAttackMode{Adaptive: core.AttackModeAdaptiveOn, AutoTriggerRPS: 500}, true},
+		{"always", &core.WAFAttackMode{Enabled: true}, true},
+	} {
+		if _, err := os.UpdateWAFSettings(ctx, "prj_1", func(s *core.WAFSettings) error { s.Production.AttackMode = tc.check; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		hosts, err := m.buildHostTable(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, ok := hosts["hook.example.com"]; !ok || e.hasEdgeSecurity != tc.edge {
+			t.Errorf("%s: %+v (found %t), want edge security %t", tc.name, e, ok, tc.edge)
+		}
+	}
+}

@@ -92,6 +92,18 @@ func TestRenderServiceKinds(t *testing.T) {
 			want: want{url: "h2c://10.0.0.1:32001", hcMode: "grpc", middlewares: []string{"berth-hdr-svc_k-env_p"}},
 		},
 		{
+			name: "grpc with the browser check by visitor is routed",
+			svc:  core.Service{Kind: core.ServiceGRPC, Port: 50051, Public: true},
+			edge: &EdgeHost{AttackMode: &core.AttackModeProfile{Adaptive: core.AttackModeAdaptiveOn, V2: true}},
+			want: want{url: "h2c://10.0.0.1:32001", hcMode: "grpc", middlewares: []string{"berth-hdr-svc_k-env_p"}},
+		},
+		{
+			name: "grpc with the browser check for everyone fails closed",
+			svc:  core.Service{Kind: core.ServiceGRPC, Port: 50051, Public: true},
+			edge: &EdgeHost{AttackMode: &core.AttackModeProfile{Enabled: true, Adaptive: core.AttackModeAdaptiveOn, V2: true}},
+			want: want{url: "h2c://10.0.0.1:32001", hcMode: "grpc", middlewares: []string{"berth-page-edge-unavailable", compressMiddleware}},
+		},
+		{
 			name: "background has no route",
 			svc:  core.Service{Kind: core.ServiceBackground},
 			want: want{},

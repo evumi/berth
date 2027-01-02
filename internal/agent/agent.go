@@ -1183,6 +1183,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		WafRateLimit:            true,
 		EdgeStorage:             true,
 		EdgePow:                 true,
+		EdgeCheckV2:             true,
 		AttackDetection:         true,
 		WafIpBlocks:             true,
 		WafScanGroups:           true,
@@ -1385,9 +1386,12 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		legacy, legacyKnown := a.legacyResolvers(ctx)
 		edgeSt := a.edgeStatus()
 		var trafficDeltas []*agentpb.EdgeTrafficDelta
+		var checkDeltas []*agentpb.EdgeCheckDelta
 		if edgeSt != nil {
 			trafficDeltas = a.edge.drainTrafficDeltas()
 			edgeSt.TrafficDeltas = trafficDeltas
+			checkDeltas = a.edge.drainCheckDeltas()
+			edgeSt.CheckDeltas = checkDeltas
 		}
 		hb := &agentpb.Heartbeat{
 			ControlDialAddr:        dialAddr,
@@ -1454,12 +1458,14 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		}
 		if ctx.Err() != nil {
 			a.edge.requeueTrafficDeltas(trafficDeltas)
+			a.edge.requeueCheckDeltas(checkDeltas)
 			return
 		}
 		select {
 		case s.beats <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
 		case <-ctx.Done():
 			a.edge.requeueTrafficDeltas(trafficDeltas)
+			a.edge.requeueCheckDeltas(checkDeltas)
 			return
 		}
 	}

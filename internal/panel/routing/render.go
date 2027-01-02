@@ -1066,7 +1066,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 					}
 					h.WafProfileJson, _ = json.Marshal(prof)
 				}
-				if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
+				if attackModeSent(eh.AttackMode) {
 					h.AttackModeJson, _ = json.Marshal(eh.AttackMode)
 				}
 				if eh.Detection != nil {
@@ -1171,7 +1171,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 				}
 				h.WafProfileJson, _ = json.Marshal(prof)
 			}
-			if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
+			if attackModeSent(eh.AttackMode) {
 				h.AttackModeJson, _ = json.Marshal(eh.AttackMode)
 			}
 			if eh.Detection != nil {

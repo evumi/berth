@@ -52,10 +52,12 @@ func applyDetection(cur core.WAFSettings, next *core.WAFSettings, role core.Role
 	return nil
 }
 
-// onlyDetectionChanged: detection does not need the WAF engine, so it can be set while the
-// platform WAF is off.
-func onlyDetectionChanged(a, b core.WAFSettings) bool {
-	a.Production.Detection, a.Previews.Detection, b.Production.Detection, b.Previews.Detection = nil, nil, nil, nil
+// engineUnchanged: detection and the browser check do not need the WAF engine, so they can be set
+// while the platform WAF is off.
+func engineUnchanged(a, b core.WAFSettings) bool {
+	for _, e := range []*core.WAFEnvironment{&a.Production, &a.Previews, &b.Production, &b.Previews} {
+		e.Detection, e.AttackMode = nil, nil
+	}
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
 	return string(x) == string(y)

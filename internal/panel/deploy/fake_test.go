@@ -41,6 +41,7 @@ type fakeAgents struct {
 	tlsPrints   map[string]string // container: BERTH_EXTERNAL_TLS_FINGERPRINT it started with
 	legacyBuild map[string]bool   // agents that did not advertise preview cache isolation
 	offline     map[string]bool
+	notIsolated map[string]string // node -> why its container network isolation is not enforced
 	// hook may answer a command itself (handled=true).
 	hook func(node string, m *agentpb.PanelMessage) (res *agentpb.CommandResult, err error, handled bool)
 	// onRoutes observes the store at each ApplyRoutes.
@@ -627,7 +628,12 @@ func (f *fakeAgents) DiskMB(id string) (int, int, bool) {
 	return d[0], d[1], ok
 }
 
-func (f *fakeAgents) Isolation(string) (bool, string) { return true, "" }
+func (f *fakeAgents) Isolation(id string) (bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	why, off := f.notIsolated[id]
+	return !off, why
+}
 func (f *fakeAgents) PreviewBuildIsolation(id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

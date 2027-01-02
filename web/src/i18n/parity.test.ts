@@ -5,6 +5,7 @@ import { ja } from './ja'
 import { es } from './es'
 import { LANG_META, SUPPORTED_LANGS, fmtDate, fmtDateTime, localeFor, pickLang, pickLangWithFallback, relTime, type Lang } from './index'
 import { accountText } from './accounts'
+import { browserCheckText } from './browser-check'
 import { ciText } from './ci'
 import { cloudComputeText } from './cloud-compute'
 import { dbImportEn, dbImportEs, dbImportJa, dbImportZh } from './db-import'
@@ -41,6 +42,7 @@ const DICTS = { zh, en, ja, es } as const
 
 const DOMAIN_MODULES: readonly { name: string; map: Record<Lang, unknown>; allowedEmpty?: readonly string[] }[] = [
   { name: 'accounts', map: accountText },
+  { name: 'browser-check', map: browserCheckText },
   { name: 'ci', map: ciText },
   { name: 'cloud-compute', map: cloudComputeText },
   { name: 'db-import', map: { zh: dbImportZh, en: dbImportEn, ja: dbImportJa, es: dbImportEs }, allowedEmpty: ['.notes.mariadb_dump'] },

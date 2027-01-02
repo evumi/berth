@@ -151,6 +151,29 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal(buckets)
 			}
 		},
+		"AddBrowserCheckCounts": func(t *testing.T) {
+			hour := time.Now().UTC().Truncate(time.Hour)
+			c := core.BrowserCheckCount{OrgID: a.org.ID, EnvironmentID: a.prod.ID, Hour: hour, Kind: core.CheckPages, Count: 5}
+			notFound(t, sb.AddBrowserCheckCounts(ctx, []core.BrowserCheckCount{c}))
+			// One of A's environments in a batch writes nothing at all.
+			own := core.BrowserCheckCount{EnvironmentID: b.prod.ID, Hour: hour, Kind: core.CheckPages, Count: 1}
+			notFound(t, sb.AddBrowserCheckCounts(ctx, []core.BrowserCheckCount{own, c}))
+			for org, project := range map[string]string{a.org.ID: a.project.ID, b.org.ID: b.project.ID} {
+				got, err := db.Org(org).BrowserCheckCounts(ctx, project, core.EnvProduction, hour, hour.Add(time.Hour))
+				must(t, err)
+				if len(got) != 0 {
+					t.Fatalf("counts written for %s: %+v", org, got)
+				}
+			}
+		},
+		"BrowserCheckCounts": func(t *testing.T) {
+			_, err := sb.BrowserCheckCounts(ctx, a.project.ID, core.EnvProduction, time.Now().Add(-time.Hour), time.Now())
+			notFound(t, err)
+		},
+		"BrowserCheckSince": func(t *testing.T) {
+			_, err := sb.BrowserCheckSince(ctx, a.project.ID, core.EnvProduction)
+			notFound(t, err)
+		},
 		"StaticSites": func(t *testing.T) {
 			inv, err := sb.StaticSites(ctx, []string{a.project.ID})
 			must(t, err)

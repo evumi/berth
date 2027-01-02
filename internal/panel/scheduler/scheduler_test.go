@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -426,6 +427,11 @@ func TestIsolationFailsClosed(t *testing.T) {
 	s = New(ns, usage{open: map[string]string{"n1": "", "n2": "x"}})
 	if _, err := s.BuildNode(ctx, BuildOpts{}); !errors.Is(err, ErrNotIsolated) || !strings.Contains(err.Error(), "us: isolation rules are not in force") {
 		t.Fatalf("build: %v", err)
+	} else {
+		var ni *NotIsolatedError
+		if !errors.As(err, &ni) || !errors.Is(err, ErrNoNode) || !slices.Equal(ni.Nodes, []string{"hk: x", "us: isolation rules are not in force"}) {
+			t.Fatalf("refused nodes: %#v", err)
+		}
 	}
 	s = New(ns, usage{down: map[string]bool{"n1": true, "n2": true}})
 	if _, err := s.Place(ctx, 1, 512, nil); errors.Is(err, ErrNotIsolated) || !errors.Is(err, ErrNoNode) {

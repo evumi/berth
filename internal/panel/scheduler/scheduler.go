@@ -40,6 +40,16 @@ type Usage interface {
 // isolation, so none gets user code.
 var ErrNotIsolated = errors.New("no node that enforces container network isolation is online")
 
+// NotIsolatedError is the ErrNotIsolated (and ErrNoNode) the scheduler returns; Nodes says which
+// connected nodes were refused and why, as sorted "name: reason" entries.
+type NotIsolatedError struct{ Nodes []string }
+
+func (e *NotIsolatedError) Error() string {
+	return fmt.Sprintf("%v (%s): %v", ErrNotIsolated, strings.Join(e.Nodes, "; "), ErrNoNode)
+}
+
+func (e *NotIsolatedError) Unwrap() []error { return []error{ErrNotIsolated, ErrNoNode} }
+
 // Candidate is a node eligible for placement with its estimated free memory.
 type Candidate struct {
 	Node   core.Node
@@ -95,7 +105,7 @@ func (s *Scheduler) isolated(nodeID string) bool {
 	return ok
 }
 
-// noNode explains an empty choice: ErrNotIsolated, naming the nodes and why, when nodes would
+// noNode explains an empty choice: a NotIsolatedError, naming the nodes and why, when nodes would
 // have qualified but for isolation.
 func (s *Scheduler) noNode(nodes []core.Node, would func(core.Node) bool) error {
 	if s.usage == nil {
@@ -114,7 +124,7 @@ func (s *Scheduler) noNode(nodes []core.Node, would func(core.Node) bool) error 
 		return ErrNoNode
 	}
 	sort.Strings(why)
-	return fmt.Errorf("%w (%s): %w", ErrNotIsolated, strings.Join(why, "; "), ErrNoNode)
+	return &NotIsolatedError{Nodes: why}
 }
 
 // Schedulable is the worker eligibility policy shared with capacity reporting. Hardware

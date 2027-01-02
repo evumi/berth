@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="%%LANG%%">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>%%HOST%%</title>
+<style>
+:root{color-scheme:light dark;--bg:#fbfaf9;--card:#fff;--line:#ece5e1;--title:#161616;--text:#7a6f6b;--btn:#1d1d1c;--on-btn:#faf7f7;--ok:#008a69;--bad:#d93831;--warn:#b86200}
+@media(prefers-color-scheme:dark){:root{--bg:#1d1d1c;--card:#242321;--line:#3a3632;--title:#e5dcd9;--text:#ab9e9a;--btn:#faf7f7;--on-btn:#1d1d1c;--ok:#22c79d;--bad:#ff6f69;--warn:#ffa64d}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;align-items:center;background:var(--bg);color:var(--text);font:14px/22px system-ui,-apple-system,"PingFang SC","Hiragino Sans","Microsoft YaHei","Noto Sans CJK SC",sans-serif;padding:24px;visibility:hidden;animation:show 0s .8s forwards}
+body.now{animation:none;visibility:visible}
+@keyframes show{to{visibility:visible}}
+main,footer{width:100%;max-width:400px}
+main{margin:auto 0;padding:32px 0}
+main p{margin:0}
+.row+p{min-height:44px}
+h1{margin:2px 0 24px;color:var(--title);font-size:28px;line-height:36px;font-weight:600;letter-spacing:-.02em;overflow-wrap:anywhere}
+.row{display:flex;align-items:center;gap:14px;min-height:64px;margin-bottom:16px;padding:15px 16px 15px 20px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.label{flex:1;min-width:0;color:var(--title);font-size:15px;font-weight:500}
+svg{flex:none;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+svg.i{display:none}
+.boat{width:24px;height:24px;stroke-width:1.7}
+.hull{fill:currentColor;stroke:none}
+button:not([hidden])+.boat{display:none}
+[data-state=run] .run,[data-state=ok] .ok,[data-state=bad] .alert,[data-state=warn] .alert{display:block}
+.run{color:var(--title);animation:spin 1s linear infinite}
+.run circle{stroke:var(--line)}
+[data-state=ok] .ok{color:var(--ok)}
+[data-state=bad] .alert{color:var(--bad)}
+[data-state=warn] .alert{color:var(--warn)}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.run{animation:none}}
+button{flex:none;height:32px;padding:0 16px;border:0;border-radius:16px;background:var(--btn);color:var(--on-btn);font:inherit;font-weight:500;cursor:pointer}
+button:focus-visible{outline:2px solid var(--title);outline-offset:2px}
+[hidden]{display:none!important}
+/* Shown by the noscript style above the body: WebKit may drop a noscript element in the body even
+   when scripts are off. */
+#nojs{display:none}
+footer{font-size:12px;line-height:18px;overflow-wrap:anywhere}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media(max-width:480px){h1{font-size:24px;line-height:32px}}
+</style>
+<noscript><style>body{animation:none;visibility:visible}#check{display:none}#nojs{display:block}</style></noscript>
+</head>
+<body>
+<main>
+<p>%%OPENING%%</p>
+<h1>%%HOST%%</h1>
+<div id="check" data-state="run">
+<div class="row">
+<svg class="i run" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 10 10"/></svg>
+<svg class="i ok" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m8 12.3 2.8 2.8L16 9.6"/></svg>
+<svg class="i alert" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 7.5v5M12 16.4v.01"/></svg>
+<span class="label" id="label" role="status">%%RUN_LABEL%%</span>
+<button type="button" id="retry" hidden>%%RETRY%%</button>
+<svg class="boat" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 11.2V8.4a.9.9 0 0 1 .9-.9h3.2l2.6 3.7"/><path class="hull" d="M4.9 11.2h14.2l-1.75 3.9a1.6 1.6 0 0 1-1.46.95H8.11a1.6 1.6 0 0 1-1.46-.95Z"/><path d="M4.6 18.9c1.23.85 2.47.85 3.7 0s2.47-.85 3.7 0 2.47-.85 3.7 0 2.47-.85 3.7 0"/></svg>
+</div>
+<p id="text" aria-live="polite">%%RUN_TEXT%%</p>
+</div>
+<div id="nojs" data-state="warn">
+<div class="row">
+<svg class="i alert" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 7.5v5M12 16.4v.01"/></svg>
+<span class="label">%%NOSCRIPT_LABEL%%</span>
+<svg class="boat" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 11.2V8.4a.9.9 0 0 1 .9-.9h3.2l2.6 3.7"/><path class="hull" d="M4.9 11.2h14.2l-1.75 3.9a1.6 1.6 0 0 1-1.46.95H8.11a1.6 1.6 0 0 1-1.46-.95Z"/><path d="M4.6 18.9c1.23.85 2.47.85 3.7 0s2.47-.85 3.7 0 2.47-.85 3.7 0 2.47-.85 3.7 0"/></svg>
+</div>
+<p>%%NOSCRIPT_TEXT%%</p>
+</div>
+</main>
+<footer>Berth · %%REQUEST_ID%% <code>%%RID%%</code></footer>
+<script>
+(function(){
+  var CHALLENGE=%%CHALLENGE%%;
+  var DIFF=%%DIFF%%;
+  var TEXT=%%MESSAGES%%;
+  var box=document.getElementById("check");
+  var label=document.getElementById("label");
+  var text=document.getElementById("text");
+  var retry=document.getElementById("retry");
+  var finished=false;
+  // Failures in a row, and passes that led straight back here. Kept for this tab only; a browser
+  // that refuses storage just gets the plain messages.
+  var seen={fails:0,passes:0,at:0};
+  try{
+    var saved=JSON.parse(sessionStorage.getItem("berth_check"));
+    if(saved&&Date.now()-saved.at<60000) seen=saved;
+  }catch(e){}
+  function remember(){
+    seen.at=Date.now();
+    try{sessionStorage.setItem("berth_check",JSON.stringify(seen));}catch(e){}
+  }
+  function show(state,msg,canRetry){
+    box.setAttribute("data-state",state);
+    label.textContent=msg[0];
+    text.textContent=msg[1];
+    retry.hidden=!canRetry;
+  }
+  function stop(state,msg){
+    if(finished) return;
+    finished=true;
+    show(state,msg,true);
+    document.body.className="now";
+  }
+  function fail(msg){
+    seen.fails++;seen.passes=0;remember();
+    stop("bad",seen.fails>1?TEXT.again:msg);
+  }
+  retry.onclick=function(){location.reload();};
+
+  // Cookies work, yet passing led back here every time, for instance because the address changes
+  // with each request. Stop instead of solving forever.
+  if(seen.passes>=3){
+    seen.passes=0;remember();
+    stop("bad",TEXT.again);
+    return;
+  }
+  // The style sheet does this too, for when scripts fail, but animations stand still in a background tab.
+  setTimeout(function(){document.body.className="now";},800);
+  setTimeout(function(){if(!finished) show("run",TEXT.slow,false);},8000);
+
+  function passed(){
+    finished=true;
+    seen.passes++;seen.fails=0;remember();
+    show("ok",TEXT.done,false);
+    location.reload();
+  }
+  function submitNonce(nonce){
+    fetch("/_berth/pow/verify",{
+      method:"POST",
+      credentials:"same-origin",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({challenge:CHALLENGE,nonce:String(nonce),probe:true})
+    }).then(function(r){
+      if(r.ok) return passed();
+      if(r.status>=500) return fail(TEXT.network);
+      return r.json().catch(function(){return {};}).then(function(body){
+        // The check was switched off while this page was open.
+        if(body.error==="attack_mode_disabled") return passed();
+        if(body.error==="cookies_blocked") return stop("warn",TEXT.cookies);
+        if(body.error==="challenge_expired") return stop("bad",TEXT.expired);
+        fail(TEXT.rejected);
+      });
+    }).catch(function(){fail(TEXT.network);});
+  }
+  function unsolvable(){fail(TEXT.again);}
+  function countZeroBits(u8){
+    var n=0;
+    for(var i=0;i<u8.length;i++){
+      var b=u8[i];
+      if(b===0){n+=8;continue;}
+      return n+(Math.clz32(b)-24);
+    }
+    return n;
+  }
+  function pause(){return new Promise(function(res){setTimeout(res,0);});}
+  async function solveJS(){
+    if(!window.crypto||!crypto.subtle) throw new Error("no WebCrypto");
+    var enc=new TextEncoder();
+    var prefix=CHALLENGE+":";
+    for(var nonce=0;;nonce++){
+      var buf=await crypto.subtle.digest("SHA-256",enc.encode(prefix+nonce));
+      if(countZeroBits(new Uint8Array(buf))>=DIFF) return nonce;
+    }
+  }
+  async function solveWasmMain(wasmBytes){
+    var inst=(await WebAssembly.instantiate(wasmBytes)).instance;
+    var mem=new Uint8Array(inst.exports.memory.buffer);
+    var enc=new TextEncoder().encode(CHALLENGE+":");
+    mem.set(enc,0x400);
+    for(var start=0;start<0x7fffffff;start+=50000){
+      var found=inst.exports.solve(enc.length,DIFF,start,Math.min(50000,0x7fffffff-start));
+      if(found>=0) return found;
+      await pause();
+    }
+    throw new Error("exhausted");
+  }
+  function solveWorker(wasmBytes){
+    return new Promise(function(resolve,reject){
+      var src="self.onmessage=async function(ev){"+
+        "try{"+
+          "var d=ev.data;"+
+          "var inst=(await WebAssembly.instantiate(d.wasmBytes)).instance;"+
+          "var mem=new Uint8Array(inst.exports.memory.buffer);"+
+          "var enc=new TextEncoder().encode(d.challenge+':');"+
+          "mem.set(enc,0x400);"+
+          "for(var start=0;start<0x7fffffff;start+=50000){"+
+            "var found=inst.exports.solve(enc.length,d.diff,start,Math.min(50000,0x7fffffff-start));"+
+            "if(found>=0){self.postMessage({nonce:found});return;}"+
+          "}"+
+          "self.postMessage({error:'exhausted'});"+
+        "}catch(e){self.postMessage({error:String(e)});}"+
+      "};";
+      var url=URL.createObjectURL(new Blob([src],{type:"application/javascript"}));
+      var worker=new Worker(url);
+      function end(){URL.revokeObjectURL(url);worker.terminate();}
+      worker.onmessage=function(ev){
+        end();
+        if(ev.data.error) reject(new Error(ev.data.error));else resolve(ev.data.nonce);
+      };
+      worker.onerror=function(){end();reject(new Error("worker"));};
+      worker.postMessage({wasmBytes:wasmBytes,challenge:CHALLENGE,diff:DIFF});
+    });
+  }
+  async function solve(){
+    try{
+      var resp=await fetch("/_berth/pow.wasm",{credentials:"same-origin"});
+      if(!resp.ok) throw new Error("wasm "+resp.status);
+      var wasmBytes=await resp.arrayBuffer();
+      try{return await solveWorker(wasmBytes);}catch(e){return await solveWasmMain(wasmBytes);}
+    }catch(e){return solveJS();}
+  }
+  solve().then(submitNonce,unsolvable);
+})();
+</script>
+</body>
+</html>

@@ -354,6 +354,9 @@ func (s *Server) pruneLoop(ctx context.Context, first, period time.Duration) {
 		if err := s.st.System().PruneEdgeTraffic(ctx, s.now().Add(-core.EdgeTrafficRetention)); err != nil && ctx.Err() == nil {
 			s.log.Warn("prune edge traffic", "err", err)
 		}
+		if err := s.st.System().PruneBrowserCheckCounts(ctx, s.now().Add(-store.BrowserCheckRetention)); err != nil && ctx.Err() == nil {
+			s.log.Warn("prune browser check counts", "err", err)
+		}
 		t.Reset(period)
 	}
 }
@@ -567,7 +570,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
 		isolation:             hello.GetIsolation(),
 		isolationErr:          hello.GetIsolationError(),
-		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), EdgePow: hello.GetEdgePow(), AttackDetection: hello.GetAttackDetection(), WAFIPBlocks: hello.GetWafIpBlocks(), WAFScanGroups: hello.GetWafScanGroups(), WAFAPIRoutes: hello.GetWafApiRoutes(), FeatureFlags: hello.GetFeatureFlags(), StaticEdge: hello.GetStaticEdge(), StaticWaiting: hello.GetStaticWaiting(), StaticBuild: hello.GetStaticBuild(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), EdgePow: hello.GetEdgePow(), EdgeCheckV2: hello.GetEdgeCheckV2(), AttackDetection: hello.GetAttackDetection(), WAFIPBlocks: hello.GetWafIpBlocks(), WAFScanGroups: hello.GetWafScanGroups(), WAFAPIRoutes: hello.GetWafApiRoutes(), FeatureFlags: hello.GetFeatureFlags(), StaticEdge: hello.GetStaticEdge(), StaticWaiting: hello.GetStaticWaiting(), StaticBuild: hello.GetStaticBuild(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			ContainerHealthcheck:  hello.GetContainerHealthcheck(),
 			ServiceConfig:         hello.GetServiceConfig(),

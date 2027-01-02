@@ -116,6 +116,9 @@ type detRecord struct {
 	signal     uint32 // minute of the last signal
 	// The limited client's allowance, by minute.
 	limitMinute, limitUsed uint32
+	// The browser check's pages in pageMinute.
+	pageMinute uint32
+	pages      uint8
 	// rev counts the states of the detection id.
 	rev uint32
 	// share is what the other nodes have not heard of: there from the first piece of evidence.
@@ -284,7 +287,9 @@ type detRequest struct {
 	rateLimited bool // over a custom rate rule, whatever its action
 	// reached: the request got past the edge, so a refusal is the application's own.
 	reached bool
-	minute  uint32 // when it finished
+	// graded: the check by standing turned it away, so the application never answered.
+	graded bool
+	minute uint32 // when it finished
 }
 
 // detectedCRS reports whether a CRS rule belongs to the families that mean an attack rather than
@@ -469,6 +474,9 @@ func signalOf(r *http.Request, det *detRequest, status int) (kind int, route boo
 	case !det.reached:
 		if det.rateLimited {
 			return detRateLimited, false
+		}
+		if det.graded && scanClass(r, det, detProbe) == core.WAFScanFiles {
+			return detProbe, true // nobody's business anywhere, or the check would shield a scan from its ban
 		}
 		return detNone, false // the edge's own refusal: a custom rule, a challenge, no backend
 	case !refused || r.Method == http.MethodOptions:

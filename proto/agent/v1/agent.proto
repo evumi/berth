@@ -383,6 +383,9 @@ message Hello {
   bool waf_scan_groups = 479;
   // Understands WAF profiles with api_routes and path_match, and EdgeHost.waf_gateway_json.
   bool waf_api_routes = 480;
+  // Understands AttackModeProfile.adaptive and v2: takes other nodes' browser check challenges of
+  // any difficulty and their renewable clearances, and reports EdgeStatus.check_deltas.
+  bool edge_check_v2 = 481;
 }
 
 message RunningJob {
@@ -436,6 +439,8 @@ message EdgeStatus {
   repeated EdgeTrafficDelta traffic_deltas = 29;
   // Attack Mode PoW cumulative counters on this ingress node (Hello.edge_pow).
   EdgePoWStatus pow = 30;
+  // What the browser check did since the last heartbeat (Hello.edge_check_v2).
+  repeated EdgeCheckDelta check_deltas = 33;
   // Hosts whose pool has backends but none this edge can use: every one failed its checks or
   // refused the connection, so visitors get the platform 503 page here while the containers
   // may be healthy on their own node (the mesh link between this ingress and theirs is down).
@@ -464,6 +469,14 @@ message EdgePoWStatus {
   uint64 failed = 3;
   uint64 blocked_non_browser = 4;
   uint64 auto_triggered = 5;
+}
+
+// EdgeCheckDelta counts an environment's browser checks in an hour, by kind (core.CheckKinds).
+message EdgeCheckDelta {
+  string org_id = 1;
+  string environment_id = 2;
+  int64 hour_unix = 3;
+  map<string, uint64> counts = 4;
 }
 
 // EdgeTrafficDelta carries incremental per-hour HTTP traffic counters and a mergeable

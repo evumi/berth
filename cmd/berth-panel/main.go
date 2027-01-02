@@ -1832,6 +1832,11 @@ func pruneMetrics(ctx context.Context, db *sqlite.DB, migrated func() bool, log 
 			if err := db.System().PruneEdgeTraffic(ctx, time.Now().Add(-core.EdgeTrafficRetention)); err != nil {
 				log.Warn("prune edge traffic", "err", err)
 			}
+			// ---- browser check counts ----
+			if err := db.System().PruneBrowserCheckCounts(ctx, time.Now().Add(-store.BrowserCheckRetention)); err != nil {
+				log.Warn("prune browser check counts", "err", err)
+			}
+			// ---- end browser check counts ----
 		}
 	}
 }

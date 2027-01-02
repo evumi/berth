@@ -562,8 +562,8 @@ Service body rules:
     `health.path` is 422 (use `grpc_service`). gRPC routes skip the edge proxy (no toolbar,
     analytics, geo routing or response cache) and the HTML error pages, compression and GET
     retries of HTTP routes. A domain whose edge enforces anything — preview protection, a WAF in
-    block mode (its rules, rate limits and client IP rules) or any script, whatever its fail
-    mode — answers `EDGE_UNAVAILABLE` instead of reaching the app unguarded, on every ingress node
+    block mode (its rules, rate limits and client IP rules), a browser check that may ask everyone
+    (`enabled` or `auto_trigger_rps`, not `adaptive`) or any script, whatever its fail mode — answers `EDGE_UNAVAILABLE` instead of reaching the app unguarded, on every ingress node
     (with or without an edge proxy); a log-only WAF is skipped. The `check` hint `grpc_edge_bypass` says so. Streams: Traefik's `websecure`
     entrypoint keeps its default `respondingTimeouts.readTimeout` of 60 s, which bounds how long
     a client may keep sending on one stream, so client-streaming and bidirectional calls whose
@@ -5013,7 +5013,7 @@ Project members read `GET /orgs/{org}/projects/{project}/waf`, `/waf/events`, `/
 member/owner writes use `PUT .../waf`, `POST .../waf/exclusions` and
 `DELETE .../waf/exclusions/{exclusion}`. All paths have the normal `/api/v1` prefix.
 Production/previews independently support `response_headers` (default false), enabled,
-mode, paranoia, fail_mode, and `attack_mode` (`{enabled, difficulty? (14..22, default 18), ttl_minutes? (5..1440, default 30), bypass_paths?: ["/prefix"]}`). `GET/PUT .../waf` also returns `effective_attack_mode: {production, previews}`. `attack_mode` runs natively inside Berth Edge even when the platform Coraza WAF is disabled. The project-wide `api_compat` (default false, also for projects
+mode, paranoia, fail_mode, and `attack_mode` (`{enabled, adaptive? ("off" default, "observe", "on"), difficulty? (14..22, default 18), ttl_minutes? (5..1440, default 30), auto_trigger_rps?, bypass_paths?: ["/prefix"]}`; see "Browser check" below). `GET/PUT .../waf` also returns `effective_attack_mode: {production, previews}`. `attack_mode` runs natively inside Berth Edge even when the platform Coraza WAF is disabled, and like `detection` it can be changed while the platform WAF is off and the project's own is on (other changes then answer 409). The project-wide `api_compat` (default false, also for projects
 saved before it existed) widens two CRS allow-lists for REST APIs in block mode: methods gain
 `PUT`, `PATCH` and `DELETE` (CRS rule 911100) and request body types gain
 `application/octet-stream`, `text/plain`, `application/x-ndjson`, `application/vnd.api+json`,
@@ -5025,6 +5025,26 @@ Platform `client_ip.mode` uses `cloudflare` for automatic direct/Cloudflare dete
 `custom` with an explicit header and trusted CIDRs. Legacy `direct` input and stored values
 normalize to `cloudflare`; the default is automatic. Custom mode remains independent.
 See [WAF.md](WAF.md) for contracts, filters, privacy and effective-policy rules.
+
+### Browser check
+
+`attack_mode.adaptive` checks a visitor by what attack detection makes of them: `observe` only
+counts, `on` asks. `enabled`, which checks everyone, goes before it. `PUT .../waf` merges it like
+the other `attack_mode` fields; `"off"` clears it. Turning it `on` for an environment whose
+detection is `off` (also in the same request) is `422` on `attack_mode.adaptive`. Turning detection
+off while it is on is accepted and answered with `adaptive_warning`.
+
+It needs `Hello.edge_check_v2` on **every** connected ingress node. Until then the panel sends no
+`adaptive` to any of them (`enabled` and `auto_trigger_rps` keep working), nothing is counted by
+visitor, and `pow_warning` says how many nodes are old.
+
+| Method | Path | Body → result |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/waf/browser-check` | Query `env?` (`production` default, `previews`: every other environment summed), `range?` (`24h`, `7d` default, `30d`) → `{range, env, mode, since, items: [{at, counts}], total: {kind: n}, last7d: {total: {kind: n}, observed_days}}`. `mode`: `off\|observe\|on\|always`, what is saved now. `items`: 24 UTC hours or 7/30 UTC days ending with the running one, empty ones zero. `counts` has every kind: `pages, light, full, refused, would_light, would_full, would_refuse, passed_light, passed_full, failed, observed` (`observed`: page views while `observe` applied and detection was on, what `would_*` is a share of); they count page views and requests, never people. `since`: the first hour with counts, or `null`. `last7d`: the 7 UTC days of `range=7d`, whatever the range; `observed_days`: completed UTC days with `observed` page views in the last two weeks, at most 7. Counts are kept 90 days. Same read permission as `GET .../waf`; `422` unknown `env` or `range` |
+
+Agent stream: `Hello.edge_check_v2`, `EdgeStatus.check_deltas` (`{org_id, environment_id,
+hour_unix, counts}`, increments). The panel takes them from ingress nodes only and stores them only
+for an environment of that organization.
 
 ### Custom rules and presets
 
@@ -5051,7 +5071,7 @@ A rule:
 
 | Method | Path | Body → result |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/waf` | `{settings, platform_enabled, max_paranoia, allow_block_mode, effective: {production, previews}, effective_attack_mode?: {production, previews}, geo_available, rule_updates, rules_warning?, pow_warning?, routes_warning?}`. `settings` gains `rules` (list), `next_rule_code`, `api_compat`, per-environment `ssrf` (`""` or `log`, `block`, `off`), `detection` and `attack_mode` (`{enabled, difficulty (14..22), ttl_minutes (5..1440), auto_trigger_rps? (0 or 10..100000), bypass_paths?}`). `effective.*.rules` are the enabled rules of that environment kind (codes, actions, conditions only). `geo_available`: a ready country database exists, so country rules can match. `rule_updates`: rule id → newer catalogue version of its preset (informational). `rules_warning` / `pow_warning`: an ingress node runs an older agent that cannot evaluate custom rules or Edge PoW yet. Cluster-wide Edge PoW counters (`pow_stats`) are exposed strictly on platform-admin `GET /platform/waf` |
+| GET | `/orgs/{org}/projects/{project}/waf` | `{settings, platform_enabled, max_paranoia, allow_block_mode, effective: {production, previews}, effective_attack_mode?: {production, previews}, geo_available, rule_updates, rules_warning?, pow_warning?, adaptive_warning?, routes_warning?}`. `settings` gains `rules` (list), `next_rule_code`, `api_compat`, per-environment `ssrf` (`""` or `log`, `block`, `off`), `detection` and `attack_mode` (`{enabled, adaptive? ("observe"\|"on"; absent is off), difficulty (14..22), ttl_minutes (5..1440), auto_trigger_rps? (0 or 10..100000), bypass_paths?}`). `effective.*.rules` are the enabled rules of that environment kind (codes, actions, conditions only). `geo_available`: a ready country database exists, so country rules can match. `rule_updates`: rule id → newer catalogue version of its preset (informational). `rules_warning` / `pow_warning`: an ingress node runs an older agent that cannot evaluate custom rules or Edge PoW yet; `pow_warning` also says, with the number of nodes, that `adaptive` is held back. `adaptive_warning`: `adaptive` is `on` where detection is off. Cluster-wide Edge PoW counters (`pow_stats`) are exposed strictly on platform-admin `GET /platform/waf` |
 | PUT | `/orgs/{org}/projects/{project}/waf` | Merged into the stored settings as before. `rules`, when present, replaces the list: an entry whose `id` is stored keeps its `code` and `preset`; any other entry becomes a new rule with a new id and the next code. `next_rule_code` in the body is ignored. `422` invalid, `501` only for a feature the build lacks (`api_compat: true`, a rate rule). Returns the GET shape |
 | GET | `/orgs/{org}/projects/{project}/waf/presets` | `{items: [preset]}`, preset: `{id, version, category: "compat\|probes\|bots\|rate\|access\|geo", kind: "rules\|setting", action, recommended, risk: "low\|medium\|high", requires: ["rate_limit"\|"geo"\|"api_compat"], params: [{name, kind: "paths\|cidrs\|countries", required, default?}], available, unavailable_reason?, rules: [rule for the default parameters, empty when a required parameter has no default]}`. Static: no tenant data |
 | POST | `/orgs/{org}/projects/{project}/waf/presets/{preset}/apply` | `{params?: {name: [values]}, action?: "log\|block"}` → `201 {rules: [created rules]}`. Copies the preset; the rules are ordinary rules with `preset.{id,version}`. `404` unknown preset, `422` invalid or missing parameters, `409` more than 50 rules or no codes left, `501` the preset needs a feature this build lacks |

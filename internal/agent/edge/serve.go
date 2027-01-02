@@ -1320,7 +1320,7 @@ func forwarded(in, out *http.Request) {
 func isBerthCookie(name string) bool {
 	n := strings.TrimPrefix(name, hostPrefix)
 	switch n {
-	case gateBase, shareBase, sandboxBase, bindBase, retryBase, powBase, flagsCookieBase, "berth_gate_state":
+	case gateBase, shareBase, sandboxBase, bindBase, retryBase, powBase, powProbeBase, flagsCookieBase, "berth_gate_state":
 		return true
 	}
 	return strings.HasPrefix(n, stateBase)

@@ -271,7 +271,19 @@ func (h EdgeHost) failClosed() bool {
 // whatever its fail mode.
 func (h EdgeHost) guarded() bool {
 	return h.failClosed() || h.Script != nil || (h.WAF != nil && h.WAF.Block) ||
-		(h.AttackMode != nil && (h.AttackMode.Enabled || h.AttackMode.AutoTriggerRPS > 0))
+		AttackModeEnforces(h.AttackMode)
+}
+
+// AttackModeEnforces reports whether the browser check may ask everyone, so nobody may go around
+// the edge. Checking by visitor is left out: it acts on attack detection, which does not close what
+// goes around the edge either (gRPC, callers held while a service wakes up).
+func AttackModeEnforces(p *core.AttackModeProfile) bool {
+	return p != nil && (p.Enabled || p.AutoTriggerRPS > 0)
+}
+
+// attackModeSent reports whether the edge has anything to do with the profile.
+func attackModeSent(p *core.AttackModeProfile) bool {
+	return AttackModeEnforces(p) || p != nil && (p.Adaptive == core.AttackModeAdaptiveObserve || p.Adaptive == core.AttackModeAdaptiveOn)
 }
 
 func (e *EdgeInput) host(domainID string) (EdgeHost, bool) {

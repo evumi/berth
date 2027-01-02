@@ -144,7 +144,16 @@ func TestEngineRestartReportedTwiceStartsOnce(t *testing.T) {
 // panel, says so once, and is looked after again once somebody starts it.
 func TestOperatorStopOutlivesEngineAndPanel(t *testing.T) {
 	const note = "was stopped outside Berth"
-	e := newTestEnv(t, 1)
+	// The restart after a clean exit really waits, as in production, so the stop that follows the
+	// exit finds it pending and cancels it.
+	e := newTestEnv(t, 1, func(c *Config) {
+		c.Sleep = func(ctx context.Context, d time.Duration) error {
+			if d == cleanExitDelay {
+				<-ctx.Done()
+			}
+			return ctx.Err()
+		}
+	})
 	ra, d, inst := liveOne(t, e, "svc_eo", nil)
 	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "die"})
 	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "stop"})

@@ -107,6 +107,25 @@ func (r *edgeRunner) drainTrafficDeltas() []*agentpb.EdgeTrafficDelta {
 	return nil
 }
 
+func (r *edgeRunner) drainCheckDeltas() []*agentpb.EdgeCheckDelta {
+	if r == nil {
+		return nil
+	}
+	if srv := r.server(); srv != nil {
+		return srv.DrainCheckDeltas()
+	}
+	return nil
+}
+
+func (r *edgeRunner) requeueCheckDeltas(deltas []*agentpb.EdgeCheckDelta) {
+	if r == nil || len(deltas) == 0 {
+		return
+	}
+	if srv := r.server(); srv != nil {
+		srv.RequeueCheckDeltas(deltas)
+	}
+}
+
 func (r *edgeRunner) requeueTrafficDeltas(deltas []*agentpb.EdgeTrafficDelta) {
 	if r == nil || len(deltas) == 0 {
 		return
