@@ -83,7 +83,10 @@ func isolatedCommand(root string, listener *os.File, d *agentpb.SetWAFPlugin) (*
 	}
 	cmd := exec.Command("/berth-waf", "serve", "--listen-fd", "3")
 	cmd.Dir = "/"
-	cmd.Env = []string{"GOMAXPROCS=" + strconv.Itoa(int(d.CpuLimit)), "GOMEMLIMIT=" + strconv.Itoa(int(d.MemoryLimitMb)) + "MiB", "GODEBUG=madvdontneed=1"}
+	cmd.Env = []string{"GOMAXPROCS=" + strconv.Itoa(int(d.CpuLimit)), "GOMEMLIMIT=" + strconv.Itoa(int(d.MemoryLimitMb)) + "MiB", "GODEBUG=madvdontneed=1",
+		// An inspection makes megabytes of garbage next to a live heap of some fifty: collecting half as
+		// often saves a tenth of its CPU. GOMEMLIMIT still bounds the process.
+		"GOGC=200"}
 	cmd.ExtraFiles = []*os.File{listener}
 	attr := &syscall.SysProcAttr{Chroot: root, Credential: &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}}, Cloneflags: syscall.CLONE_NEWNET | syscall.CLONE_NEWPID | syscall.CLONE_NEWIPC | syscall.CLONE_NEWNS, Pdeathsig: syscall.SIGKILL, Setpgid: true}
 	cleanup := noop
