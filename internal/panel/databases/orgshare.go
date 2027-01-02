@@ -221,7 +221,7 @@ func (m *Manager) linkShared(ctx context.Context, orgID string, db, t *core.Serv
 		c = Credentials{User: name, Password: pw, Database: name}
 	} else {
 		// Fail fast before touching credentials; the index itself is allocated in the transaction.
-		if _, err := allocateRedisDB(links); err != nil {
+		if _, err := allocateRedisDB(links, nil, t.ProjectID); err != nil {
 			return err
 		}
 		base, err := m.ensureCredentials(ctx, os, db, src)
@@ -253,7 +253,11 @@ func (m *Manager) linkShared(ctx context.Context, orgID string, db, t *core.Serv
 			}
 		}
 		if kind == "redis" {
-			idx, err := allocateRedisDB(cur)
+			foreign, err := tos.ForeignRedisIndexes(ctx, db.ID)
+			if err != nil {
+				return err
+			}
+			idx, err := allocateRedisDB(cur, foreign, t.ProjectID)
 			if err != nil {
 				return err
 			}

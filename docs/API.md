@@ -4357,7 +4357,8 @@ Redis index created for another project's application is listed and opened only 
 query production databases in that project; for anyone else it is 404 `not_found`, as is a
 `t_shared_…` database whose link no longer exists. A Redis index keeps that owner after the
 application is unlinked or deleted, because its keys stay, until the index is given to another
-application. Indexes released before this was recorded are not known and count as the instance's
+application, which happens only when no clean index is left. A Redis restored from a backup as a
+new service keeps the same owners. Indexes released before this was recorded are not known and count as the instance's
 own. The panel checks this on every request.
 
 `supported: false` (with an empty list) means the node's agent is offline or does not advertise

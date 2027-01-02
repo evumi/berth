@@ -19,12 +19,17 @@ export function databaseOptions(list: DatabaseList, selected: string, redis: boo
 /** Engines whose instances hold several databases; a libSQL server is one. */
 export const hasDatabases = (kind: string) => ['postgres', 'mysql', 'mongodb', 'redis'].includes(kind)
 
+/** The list fails while the database is busy or restarting, and an old agent may be updated while
+ *  the page is open: without polling the picker would stay away until the next visit. */
+export const listRefetchInterval = (state: { status: string; data?: DatabaseList }) =>
+  state.status === 'error' || state.data?.supported === false ? 15_000 : false
+
 export function useInstanceDatabases(org: string, service: string, environment: string, enabled: boolean) {
   return useQuery({
     queryKey: qk.instanceDatabases(org, service, environment),
     queryFn: ({ signal }) => api.instanceDatabases(org, service, environment, signal),
-    retry: false,
     enabled,
+    refetchInterval: (query) => listRefetchInterval(query.state),
   })
 }
 

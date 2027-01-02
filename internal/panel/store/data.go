@@ -369,6 +369,8 @@ type DataStore interface {
 	// ForeignRedisIndexes maps each index of a shared Redis that was ever given to an application
 	// of another project to that project. It outlives the link: unlinking keeps the keys.
 	ForeignRedisIndexes(ctx context.Context, databaseID string) (map[int]string, error)
+	// CopyForeignRedisIndexes gives toID the records of fromID, whose keys it was restored from.
+	CopyForeignRedisIndexes(ctx context.Context, fromID, toID string) error
 
 	// AddServiceDependency declares that SourceServiceID depends on TargetServiceID within
 	// the same project (idempotent; when a row already exists and d.EnvKey is non-empty, its

@@ -1,7 +1,6 @@
 package dbbrowse
 
 import (
-	"cmp"
 	"errors"
 	"slices"
 	"strconv"
@@ -35,7 +34,10 @@ func defaultDatabase(kind string, env map[string]string) string {
 	case "mysql":
 		return env["MYSQL_DATABASE"]
 	case "mongodb":
-		return cmp.Or(env[mongoDatabaseKey], "app")
+		if name := env[mongoDatabaseKey]; name != "" && !core.MongoSystemDatabase(name) {
+			return name
+		}
+		return "app"
 	case "redis":
 		return "0"
 	}

@@ -62,12 +62,12 @@ func TestIdentifierFor(t *testing.T) {
 }
 
 func TestAllocateRedisDB(t *testing.T) {
-	idx, err := allocateRedisDB(nil)
+	idx, err := allocateRedisDB(nil, nil, "p")
 	if err != nil || idx != 1 {
 		t.Fatalf("first allocation = %d, %v", idx, err)
 	}
 	links := []store.ServiceLink{{RedisDB: -1}, {RedisDB: 1}, {RedisDB: 3}}
-	idx, err = allocateRedisDB(links)
+	idx, err = allocateRedisDB(links, nil, "p")
 	if err != nil || idx != 2 {
 		t.Fatalf("skips used indices = %d, %v", idx, err)
 	}
@@ -75,8 +75,19 @@ func TestAllocateRedisDB(t *testing.T) {
 	for i := 1; i < 16; i++ {
 		full = append(full, store.ServiceLink{RedisDB: i})
 	}
-	if _, err := allocateRedisDB(full); !errors.Is(err, core.ErrConflict) {
+	if _, err := allocateRedisDB(full, nil, "p"); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("full instance: %v", err)
+	}
+	// An index another project left its keys in is handed out last.
+	foreign := map[int]string{1: "other", 2: "p"}
+	if idx, err := allocateRedisDB(nil, foreign, "p"); err != nil || idx != 3 {
+		t.Fatalf("clean index first = %d, %v", idx, err)
+	}
+	if idx, err := allocateRedisDB(full[2:], foreign, "p"); err != nil || idx != 2 {
+		t.Fatalf("own index next = %d, %v", idx, err)
+	}
+	if idx, err := allocateRedisDB(full[1:], foreign, "p"); err != nil || idx != 1 {
+		t.Fatalf("last one left = %d, %v", idx, err)
 	}
 }
 

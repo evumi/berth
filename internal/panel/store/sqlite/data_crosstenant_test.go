@@ -144,6 +144,10 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 				t.Fatalf("listed A's indexes: %v %v", m, err)
 			}
 		},
+		"CopyForeignRedisIndexes": func(t *testing.T) {
+			notFound(t, sb.CopyForeignRedisIndexes(ctx, fa.db.ID, fb.db.ID))
+			notFound(t, sb.CopyForeignRedisIndexes(ctx, fb.db.ID, fa.db.ID))
+		},
 		"DeleteServiceLink": func(t *testing.T) { notFound(t, sb.DeleteServiceLink(ctx, fa.db.ID, a.service.ID)) },
 		"AddServiceDependency": func(t *testing.T) {
 			notFound(t, linkErr(sb.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: b.project.ID, SourceServiceID: a.service.ID, TargetServiceID: fb.peer.ID})))

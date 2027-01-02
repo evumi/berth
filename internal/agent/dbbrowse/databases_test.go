@@ -51,9 +51,11 @@ func TestSelectDatabase(t *testing.T) {
 }
 
 func TestMongoDefaultIsTheApplicationDatabase(t *testing.T) {
-	args, _, err := plan(&agentpb.DatabaseBrowse{Kind: "mongodb"}, map[string]string{"MONGO_INITDB_DATABASE": "shop"})
-	if err != nil || !strings.Contains(strings.Join(args, "\n"), `c.getDB("shop")`) {
-		t.Fatalf("%v %v", args, err)
+	for value, want := range map[string]string{"shop": "shop", "": "app", "admin": "app", "Local": "app"} {
+		args, _, err := plan(&agentpb.DatabaseBrowse{Kind: "mongodb"}, map[string]string{"MONGO_INITDB_DATABASE": value})
+		if err != nil || !strings.Contains(strings.Join(args, "\n"), `const d=c.getDB("`+want+`")`) {
+			t.Fatalf("%q: %v %v", value, args, err)
+		}
 	}
 }
 

@@ -244,13 +244,27 @@ func (o *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) (bo
 	}
 	l.OrgID = o.org
 	d.links[k] = cp(l)
-	if l.RedisDB > 0 && db.ProjectID != sv.ProjectID {
+	if _, recorded := d.foreignRedis[db.ID][l.RedisDB]; recorded || l.RedisDB > 0 && db.ProjectID != sv.ProjectID {
 		if d.foreignRedis[db.ID] == nil {
 			d.foreignRedis[db.ID] = map[int]string{}
 		}
 		d.foreignRedis[db.ID][l.RedisDB] = sv.ProjectID
 	}
 	return true, nil
+}
+
+func (o *orgStore) CopyForeignRedisIndexes(_ context.Context, fromID, toID string) error {
+	defer o.lock()()
+	for _, id := range []string{fromID, toID} {
+		if _, err := o.svc(id); err != nil {
+			return err
+		}
+	}
+	d := o.s.tables()
+	if from := d.foreignRedis[fromID]; len(from) > 0 {
+		d.foreignRedis[toID] = maps.Clone(from)
+	}
+	return nil
 }
 
 func (o *orgStore) ForeignRedisIndexes(_ context.Context, databaseID string) (map[int]string, error) {

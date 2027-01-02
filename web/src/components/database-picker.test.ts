@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { databaseOptions } from './database-picker'
+import { databaseOptions, listRefetchInterval } from './database-picker'
 
 const list = { databases: ['app', 'postgres', 'ttt_backup'], default: 'app', supported: true, more: false }
 
@@ -20,4 +20,11 @@ it('offers the default even when the engine does not list it', () => {
 
 it('labels Redis indexes', () => {
   expect(databaseOptions({ ...list, databases: ['0', '3'], default: '0' }, '3', true)).toEqual([{ value: '', label: 'db0' }, { value: '3', label: 'db3' }])
+})
+
+it('asks again after a failure or for an agent that may be updated, and not otherwise', () => {
+  expect(listRefetchInterval({ status: 'error' })).toBe(15_000)
+  expect(listRefetchInterval({ status: 'success', data: { ...list, supported: false } })).toBe(15_000)
+  expect(listRefetchInterval({ status: 'success', data: list })).toBe(false)
+  expect(listRefetchInterval({ status: 'pending' })).toBe(false)
 })

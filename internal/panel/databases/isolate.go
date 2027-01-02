@@ -183,16 +183,26 @@ func identifierFor(templateID string) string {
 // Credentials.Database to "0"). Redis ships with 16 logical databases (0-15) by default; running
 // out means the instance already has 15 bound applications, a install-time failure here rather
 // than a silent collision at the server.
-func allocateRedisDB(links []store.ServiceLink) (int, error) {
+//
+// foreign maps the indexes once given to another project (store.ForeignRedisIndexes) to that
+// project; their keys may still be there. project gets a clean index first, then one that was
+// its own, and another project's only when the instance has nothing else left.
+func allocateRedisDB(links []store.ServiceLink, foreign map[int]string, project string) (int, error) {
 	used := map[int]bool{}
 	for _, l := range links {
 		if l.RedisDB >= 0 {
 			used[l.RedisDB] = true
 		}
 	}
-	for i := 1; i < 16; i++ {
-		if !used[i] {
-			return i, nil
+	for _, usable := range []func(owner string, recorded bool) bool{
+		func(_ string, recorded bool) bool { return !recorded },
+		func(owner string, _ bool) bool { return owner == project },
+		func(string, bool) bool { return true },
+	} {
+		for i := 1; i < 16; i++ {
+			if owner, recorded := foreign[i]; !used[i] && usable(owner, recorded) {
+				return i, nil
+			}
 		}
 	}
 	return 0, &LinkConflictError{Message: "this Redis instance has no free database index left for another application"}
@@ -330,7 +340,11 @@ func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, datab
 		return err
 	}
 	if kind == "redis" {
-		if link.RedisDB, err = allocateRedisDB(existing); err != nil {
+		foreign, err := os.ForeignRedisIndexes(ctx, db.ID)
+		if err != nil {
+			return err
+		}
+		if link.RedisDB, err = allocateRedisDB(existing, foreign, t.ProjectID); err != nil {
 			return err
 		}
 	}
