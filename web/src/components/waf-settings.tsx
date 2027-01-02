@@ -63,7 +63,7 @@ function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: n
   const number = (key: NumberKey, label: string) => {
     const [min, max] = LIMITS[key], bad = invalid.includes(key)
     return <Field key={key} label={label} htmlFor={`waf-${key}`} error={bad ? t.range(min, max) : undefined}>
-      <Input id={`waf-${key}`} type="number" inputMode="numeric" min={min} max={max} step={1} aria-invalid={bad || undefined} value={raw[key] ?? String(draft[key])} onChange={e => { const s = e.target.value; setRaw(r => ({ ...r, [key]: s })); patch({ [key]: s.trim() === '' ? NaN : Number(s) }) }} />
+      <Input id={`waf-${key}`} inputMode="numeric" aria-invalid={bad || undefined} value={raw[key] ?? String(draft[key])} onChange={e => { const s = e.target.value; setRaw(r => ({ ...r, [key]: s })); patch({ [key]: s.trim() === '' ? NaN : Number(s) }) }} />
     </Field>
   }
   const [tab, setTab] = React.useState<'overview' | 'logs' | 'blocks' | 'settings'>(view.settings.enabled ? 'overview' : 'settings')
@@ -190,6 +190,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const [focusCode, setFocusCode] = React.useState<number>()
   const ruleCount = view.settings.rules?.length ?? 0
   const ruleName = (code: number) => view.settings.rules?.find(r => r.code === code)?.name
+  const ssrfName = (id: number): string | undefined => T.extensions.waf.detection.ssrfRules[id]
   const openRule = (code: number) => { setFocusCode(code); setTab('rules') }
   const clearFocus = React.useCallback(() => setFocusCode(undefined), [])
   const prepare = (id: number) => { setRule(String(id)); setTab('exclusions'); requestAnimationFrame(() => document.getElementById('waf-rule')?.focus()) }
@@ -203,6 +204,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
     const setRawField = (patch: Partial<AttackEnvRaw>) =>
       setAttackRaw(r => ({ ...r, [key]: { ...r[key], ...patch } }))
     const showAMConfig = !!am.enabled || (am.auto_trigger_rps ?? 0) > 0
+    const ssrf = T.extensions.waf.detection.ssrf
     return <div key={key} className="flex flex-col gap-4 py-4 first:pt-0">
       <SwitchRow id={`waf-${key}`} label={key === 'production' ? t.production : t.previews} checked={env.enabled} disabled={!writable || !view.platform_enabled} onChange={enabled => update({ enabled })} />
       <div className="grid gap-3 sm:grid-cols-3">
@@ -210,15 +212,17 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
         <Choice label={t.paranoia} value={String(env.paranoia)} disabled={!writable} onChange={v => update({ paranoia: Number(v) })}>{[1, 2, 3, 4].map(n => <option key={n} value={n} disabled={n > view.max_paranoia}>{n}{n > view.max_paranoia ? t.platformLimited : ''}</option>)}</Choice>
         <Choice label={t.failMode} value={env.fail_mode} disabled={!writable} onChange={v => update({ fail_mode: v as WAFEnvironment['fail_mode'] })}><option value="inherit">{t.inherit}</option><option value="open">{t.allow}</option><option value="closed">{t.reject}</option></Choice>
       </div>
+      <div className="grid items-end gap-x-3 gap-y-1.5 sm:grid-cols-3">
+        <Choice label={ssrf.label} value={env.ssrf || 'log'} disabled={!writable} onChange={v => update({ ssrf: v as WAFEnvironment['ssrf'] })}><option value="log">{ssrf.modes.log}</option><option value="block" disabled={env.mode !== 'block'}>{ssrf.modes.block}</option><option value="off">{ssrf.modes.off}</option></Choice>
+        <p className="font-desc text-xs text-description sm:col-span-2">{ssrf.hint}{env.mode !== 'block' && <span className="block">{ssrf.needsBlock}</span>}</p>
+      </div>
       <SwitchRow id={`waf-${key}-response`} label={t.responseHeaders} hint={t.responseHeadersHint} checked={env.response_headers} disabled={!writable} onChange={response_headers => update({ response_headers })} />
       <SwitchRow id={`waf-${key}-attack`} label={t.attackMode} hint={t.attackModeHint} checked={!!am.enabled} disabled={!writable} onChange={enabled => updateAM({ enabled })} />
       <div className="grid gap-3 rounded-lg border border-border-light bg-fill-weak p-3.5 sm:grid-cols-2">
         <Field label={t.attackAutoRps} htmlFor={`waf-${key}-attack-rps`} hint={t.attackAutoRpsHint}>
           <Input
             id={`waf-${key}-attack-rps`}
-            type="number"
-            min={0}
-            max={100000}
+            inputMode="numeric"
             disabled={!writable}
             className="font-mono"
             value={rawEnv.rps ?? String(am.auto_trigger_rps ?? 0)}
@@ -249,9 +253,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
           <Field label={t.attackTtl} htmlFor={`waf-${key}-attack-ttl`}>
             <Input
               id={`waf-${key}-attack-ttl`}
-              type="number"
-              min={5}
-              max={1440}
+              inputMode="numeric"
               disabled={!writable}
               className="font-mono"
               value={rawEnv.ttl ?? String(am.ttl_minutes ?? 30)}
@@ -328,6 +330,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
             : <ul className="divide-y divide-border-light border-t border-border-light">{draft.exclusions.map((x, i) => <li key={x.id || i} className="flex flex-wrap items-center justify-between gap-3 py-2.5 last:pb-0">
               <span className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
                 <span className="font-mono font-medium text-title">{x.rule_id}</span>
+                {ssrfName(x.rule_id) && <span className="text-body">{ssrfName(x.rule_id)}</span>}
                 <span className="text-description">{t.path}: {x.path_prefix ? <code className="font-mono text-body">{x.path_prefix}</code> : t.allPaths}</span>
                 <span className="text-description">{t.target}: {x.target ? <code className="font-mono text-body">{x.target}</code> : t.allTargets}</span>
               </span>
@@ -459,7 +462,8 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
             </p>
             {e.matches.length > 0 && <div className="flex flex-wrap gap-2">{e.matches.map(m => isCustomRuleCode(m.rule_id)
               ? <Button key={m.rule_id} type="button" size="sm" variant="outline" onClick={() => openRule(m.rule_id)} title={T.extensions.waf.rules.openRule(m.rule_id)}><span className="font-mono tabular-nums">{m.rule_id}</span>{ruleName(m.rule_id) ?? T.extensions.waf.rules.customRule(m.rule_id)}</Button>
-              : writable && <Button key={m.rule_id} type="button" size="sm" onClick={() => prepare(m.rule_id)}>{t.exclude(m.rule_id)}</Button>)}</div>}
+              : writable ? <Button key={m.rule_id} type="button" size="sm" className="h-auto min-h-8 whitespace-normal py-1" onClick={() => prepare(m.rule_id)}>{t.exclude(m.rule_id)}{ssrfName(m.rule_id) && <span className="font-normal text-description">{ssrfName(m.rule_id)}</span>}</Button>
+              : ssrfName(m.rule_id) && <Badge key={m.rule_id} tone="outline">{m.rule_id} {ssrfName(m.rule_id)}</Badge>)}</div>}
           </li>)}</ul>
           {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setBefore('')}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setBefore(events.data!.next)}>{t.older}</Button>}</div>}
           <ColdArchivePanel org={org} dataset="waf-events" />

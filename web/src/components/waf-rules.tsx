@@ -349,8 +349,8 @@ function RuleDialog({ org, project, rule, onClose }: { org: string; project: str
         {rate && <div className="flex flex-col gap-2 rounded-lg border border-border-light p-3">
           <p className="text-base font-medium text-title">{e.rate}</p>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label={e.rateRequests} htmlFor={`${idp}-rr`}><Input id={`${idp}-rr`} type="number" inputMode="numeric" min={1} max={WAF_LIMITS.rateRequests} value={rate.requests} aria-invalid={(show && !!errors.rate) || undefined} onChange={ev => setRate(r => r && { ...r, requests: ev.target.value })} /></Field>
-            <Field label={e.rateWindow} htmlFor={`${idp}-rw`}><Input id={`${idp}-rw`} type="number" inputMode="numeric" min={1} max={WAF_LIMITS.rateWindow} value={rate.window} aria-invalid={(show && !!errors.rate) || undefined} onChange={ev => setRate(r => r && { ...r, window: ev.target.value })} /></Field>
+            <Field label={e.rateRequests} htmlFor={`${idp}-rr`}><Input id={`${idp}-rr`} inputMode="numeric" value={rate.requests} aria-invalid={(show && !!errors.rate) || undefined} onChange={ev => setRate(r => r && { ...r, requests: ev.target.value })} /></Field>
+            <Field label={e.rateWindow} htmlFor={`${idp}-rw`}><Input id={`${idp}-rw`} inputMode="numeric" value={rate.window} aria-invalid={(show && !!errors.rate) || undefined} onChange={ev => setRate(r => r && { ...r, window: ev.target.value })} /></Field>
           </div>
           {err(errors.rate) && <p role="alert" className="font-desc text-xs text-danger-fg">{err(errors.rate)}</p>}
           <Button type="button" variant="link" size="xs" className="self-start text-xs" onClick={() => setRate(null)}>{e.rateRemove}</Button>

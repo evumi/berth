@@ -563,6 +563,7 @@ its challenge, so solving it is no way around a ban.
 | Signal | Points each | At most | |
 |---|---|---|---|
 | `crs` | 12 | 80 | a CRS attack family matched, and the WAF blocked it or the answer was 4xx |
+| `ssrf` | 12 | 80 | a parameter is a URL that points into a network ("URLs that point inside" below), **whatever the answer was** |
 | `probe` | 8 | 80 | a well-known scanner path (`/.env`, `/wp-login.php`, …) that was refused |
 | `method` | 6 | 30 | a method the application answers with 405 |
 | `rate_limited` | 2 | 30 | over a custom rate rule |
@@ -570,14 +571,16 @@ its challenge, so solving it is no way around a ban.
 | `notfound` | 1 | 30 | 404 from the application, static assets aside (weak) |
 | `app` | 2 | 80 | what the application reports itself ("Events from the application" below) |
 | `routes` | 2 | 45 | each distinct refused route after the first five (weak) |
+| `group` | 15 | 15 | at least `group_clients` addresses went for the same kind of thing ("Many addresses, one scan" below) |
 
 One request gives one signal, the strongest, plus its route. The score is taken over 1, 5, 15 and
-60 minutes; the long windows need slightly more (110 % and 115 % of the threshold), the shortest
-less (90 %). Weak signals count only when the window holds at least 20 requests and at least
+60 minutes and 24 hours; the long windows need more (110 %, 115 % and 130 % of the threshold), the
+shortest less (90 %). The 24-hour window exists for a client from its first strong signal on. Weak signals count only when the window holds at least 20 requests and at least
 `min_error_percent` (30) of them were refused, so a busy API client with a few errors scores
 nothing. **Weak signals alone only watch**, in any amount: twenty colleagues behind one address with
 an expired session look like that too. A limit or a ban needs 40 % of the limit score from the
-other signals (24 points at the defaults: three probe paths, or two CRS matches), and a ban needs
+other signals (24 points at the defaults: three probe paths, or two CRS matches; over 24 hours twice that, as
+much more goes wrong behind one address in a day), and a ban needs
 `min_signals` (2) kinds.
 **`app` alone never bans**, whatever the settings: at least one signal must be the edge's own.
 
@@ -600,8 +603,9 @@ fields keep their value):
 | `ban_scope` | `environment` | `environment`, `project`, or `organization` (only an owner can choose it) |
 | `observe_score`, `limit_score`, `ban_score` | 30, 60, 100 | rising, up to 1000 |
 | `limit_rpm` | 30 | requests a minute a limited client keeps, per node |
-| `ban_minutes`, `repeat_ban_minutes`, `max_ban_minutes` | 15, 60, 60 | first ban; second within 24 hours; later ones double up to the last. Never over 1440: there is no permanent automatic ban |
+| `ban_minutes`, `repeat_ban_minutes`, `max_ban_minutes` | 15, 60, 1440 | first ban; second within 24 hours of the end of the one before; third and later. Never over 1440: there is no permanent automatic ban |
 | `min_signals`, `min_error_percent` | 2, 30 | see above |
+| `group_clients` | 5 | 2–64, see below |
 | `weights` | the table above | 0–50 points by signal; 0 turns one off |
 | `allow_ips` | empty | up to 100 addresses or CIDRs that are never judged, limited or banned |
 | `app_events_off` | empty | event types of the application that do not count |
@@ -612,6 +616,22 @@ it from strong signals: one person scanning from it can get it banned. Put such 
 `allow_ips`, or stay in `observe`. The other side of it: a walk over unknown routes that touches no
 probe path, no odd method and no CRS rule is watched and never refused by itself. Use a rate rule,
 or let the application report it.
+
+### Many addresses, one scan
+
+A scan spread over many addresses gives each of them two or three requests. The nodes therefore
+keep, for each project, which clients went for the same kind of thing in the last 24 hours:
+`files` (secret files and path traversal), `panels` (admin pages and software that is not there),
+`injection` (CRS) and `ssrf`. A node tells the panel about a client once (again after six hours),
+the panel checks the organization, project and environment and passes it to the other ingress
+nodes, and hands a node that restarts the last day.
+
+From `group_clients` (5) on, a client **that did the same itself** gets 15 points more. That is all
+a group does: it is no strong signal, no second kind for `min_signals`, and it says nothing about a
+client that did not probe. Nobody is limited or banned for being one of many, and nothing is ever
+banned as a range. `GET .../waf/detections` lists a project's groups (`groups`: class, clients,
+nodes, first and last time; numbers, no addresses). The panel keeps them in memory; after it
+restarts they fill again. At most 64 clients a group are remembered.
 
 ### Events from the application
 
@@ -692,6 +712,11 @@ earlier bans, and sends every ingress node the change (`SetWAFBans`).
 
 Counting is per node: a client spread over many nodes needs more requests to reach a level.
 
+### What a restart forgets
+
+Bans and IP blocks are on disk. Scores are not: a restart of the edge process starts every window
+anew, the 24-hour one too, so right after an update a slow scan has the day before for free.
+
 ### Bounds and privacy
 
 A node keeps at most 32,768 clients (4,096 per environment), 10,000 bans (1,000 per
@@ -733,6 +758,40 @@ without them at 77 (28 minutes), with only refused and unknown routes at 71 (26 
 
 To go back, choose `observe`: every ban in force ends within seconds on connected nodes. `off` also
 stops the scoring.
+
+## URLs that point inside (SSRF)
+
+An application that fetches a URL a visitor gives it (an image, a webhook, an import) can be talked
+into fetching something only it can reach. CRS has patterns for some of these (931100, 934110,
+934120). Five rules of the engine's own read a parameter as a URL, the way a client library does,
+so that every spelling of an address is that address:
+
+| Rule | The URL | Counts for attack detection |
+|---|---|---|
+| 999911 | a cloud metadata service, or a link-local address | yes |
+| 999912 | a private, shared, reserved or loopback address, `localhost` | no: a developer's own callback looks like this |
+| 999913 | such an address in decimal, hexadecimal, octal, shortened or IPv4-in-IPv6 form | yes |
+| 999914 | `file:`, `gopher:`, `dict:`, `ldap:`, `jar:`, `phar:`, … | yes |
+| 999915 | a service made for reporting server-side callbacks (interactsh, Burp Collaborator, …) | yes |
+
+They look at the query, form fields and JSON values, at any depth, when the **whole value** is a
+URL; a prompt or a post that mentions one is not. Percent-encoding (up to twice), user names before
+an `@`, backslashes, full-width characters and names that carry an address (`10.0.0.1.nip.io`) are
+seen through. OAuth redirect parameters (`redirect_uri`, `redirect_url`) are left out of 999912 and
+999913: those go to the visitor's browser. Exclusions work as for CRS rules. An event holds the
+rule's number and the request ID, never the URL.
+
+`production.ssrf` and `previews.ssrf` are `log` (the default, also for a project in block mode, so
+an upgrade refuses nothing new), `block` (refuses in block mode) or `off`. A value other than the
+default compiles a rule set of its own, which costs the plugin's memory once more. The rules need
+the plugin and a switched-on environment.
+
+**Recognizing is not preventing.** The edge cannot see where a name leads in DNS, a redirect the
+application follows, a URL put together from parts or stored earlier, or what a third-party model
+provider fetches from its own network when the application passes the URL on. The application still
+has to check the URL, every address its name resolves to, and every redirect, and connect to the
+address it checked. What containers can reach at all is a separate matter:
+[egress policy](proposals/egress-policy.md).
 
 ## IP blocks
 
@@ -834,3 +893,9 @@ by itself on time, and a lifted one at once; a permanent platform entry held for
 node cut off from the other (where the service runs) still refused by itself. With the previous
 agent on one node, that node was shown as not protected and received nothing; after its upgrade it
 had the entry within seconds. IPv6 is covered by tests only: the machines had no IPv6.
+
+SSRF rules and groups, the same nodes, rules in log mode, an application that fetches nothing: the
+metadata address in a query, in decimal form in JSON and a callback host in a form were recorded
+and scored; a public image URL and a prompt that mentions `localhost` were not; no event held the
+URL. Two addresses that probed through different nodes made one group. No metadata service and no
+foreign address was contacted.

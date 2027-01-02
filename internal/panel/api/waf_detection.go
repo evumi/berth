@@ -19,6 +19,7 @@ import (
 // wafDetector is the WAF manager's part of attack detection.
 type wafDetector interface {
 	DetectionNodes(context.Context) ([]waf.DetectionNode, error)
+	ScanGroups(org, project string) []core.WAFScanGroup
 	DetectionUnsupported(context.Context) ([]string, error)
 	KickDetections()
 	ReleaseBan(ctx context.Context, os store.OrgStore, id, by string) (*core.WAFDetection, []string, error)
@@ -124,7 +125,7 @@ func (s *server) getWAFDetections(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	out := map[string]any{"nodes": nodes}
+	out := map[string]any{"nodes": nodes, "groups": det.ScanGroups(s.org(r).OrgID(), f.ProjectID)}
 	views := make([]detectionView, 0, len(items))
 	for _, d := range items {
 		views = append(views, viewDetection(d, f.ProjectID))

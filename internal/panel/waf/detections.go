@@ -27,8 +27,9 @@ import (
 // reordered message, a restart of either side and a second panel all end at the same set.
 
 const (
-	detectionTick    = 30 * time.Second
-	detectionStrikes = 24 * time.Hour // how long a ban counts against its client
+	detectionTick = 30 * time.Second
+	// detectionStrikes is how long a ban counts against its client once it is over.
+	detectionStrikes = 24 * time.Hour
 	detectionMerge   = 10 * time.Minute
 	detectionPrune   = 20 // ticks
 	banPushTimeout   = 10 * time.Second
@@ -66,6 +67,7 @@ type nodeBans struct {
 	confirmed  []string
 	redo       map[banKey]bool            // tell again: the node may have replaced what it was told
 	sentBlocks map[string]core.WAFIPBlock // by ID
+	sightings  []core.WAFSighting         // to tell it
 	lift       map[banKey]string          // bans only this node made and the panel does not accept
 }
 
@@ -83,6 +85,7 @@ type detections struct {
 	wake   chan struct{}
 	now    func() time.Time
 	events eventRelay
+	groups map[groupKey]map[string]sighting // what the nodes saw within a day; guarded by mu
 }
 
 func newDetections() detections {
@@ -109,7 +112,9 @@ func (n *nodeBans) reset() {
 // hello: a new connection knows nothing of what the old one was told.
 func (d *detections) hello(node string) {
 	d.mu.Lock()
-	d.node(node).reset()
+	nb := d.node(node)
+	nb.reset()
+	nb.sightings = d.sightings() // a restarted node remembers none
 	d.mu.Unlock()
 	d.kick()
 }
@@ -374,16 +379,16 @@ func banLength(p core.WAFDetectionPolicy, strike int) time.Duration {
 	n := p.BanMinutes
 	if strike >= 2 {
 		n = p.RepeatBanMinutes
-		for i := 2; i < strike && n < p.MaxBanMinutes; i++ {
-			n *= 2
-		}
+	}
+	if strike >= 3 {
+		n = p.MaxBanMinutes
 	}
 	return time.Duration(min(n, p.MaxBanMinutes, core.WAFMaxBanMinutes)) * time.Minute
 }
 
 func (m *Manager) ingestDetections(ctx context.Context, b batch) {
 	var rep core.WAFDetectionReport
-	if json.Unmarshal(b.data, &rep) != nil || len(rep.Detections) > core.WAFMaxReportDetections || len(rep.Hits) > core.WAFMaxReportHits || len(rep.Events) > core.WAFMaxReportEvents {
+	if json.Unmarshal(b.data, &rep) != nil || len(rep.Detections) > core.WAFMaxReportDetections || len(rep.Hits) > core.WAFMaxReportHits || len(rep.Events) > core.WAFMaxReportEvents || len(rep.Sightings) > core.WAFMaxReportSightings {
 		return
 	}
 	n, err := m.c.Store.System().Node(ctx, b.node)
@@ -391,6 +396,7 @@ func (m *Manager) ingestDetections(ctx context.Context, b batch) {
 		return
 	}
 	m.relayEvents(ctx, b.node, rep.Events)
+	m.takeSightings(ctx, b.node, rep.Sightings)
 	trusted, err := m.trustedProxies(ctx)
 	if err != nil {
 		return
@@ -539,7 +545,7 @@ func (m *Manager) storeDetection(ctx context.Context, node string, d *core.WAFDe
 		}
 		return cur, nil
 	}
-	past, err := os.WAFClientBans(ctx, d.ScopeID, d.Client, now.Add(-detectionStrikes))
+	past, err := os.WAFClientBans(ctx, d.ScopeID, d.Client, now.Add(-detectionStrikes-core.WAFMaxBanMinutes*time.Minute))
 	if err != nil {
 		return none, err
 	}
@@ -548,7 +554,7 @@ func (m *Manager) storeDetection(ctx context.Context, node string, d *core.WAFDe
 		switch {
 		case b.ReleasedAt != nil && !d.UpdatedAt.After(*b.ReleasedAt):
 			return none, nil // decided before someone lifted the client's ban: it was on its way here
-		case b.ReleasedAt == nil && b.ID != d.ID:
+		case b.ReleasedAt == nil && b.ID != d.ID && b.ExpiresAt != nil && now.Sub(*b.ExpiresAt) < detectionStrikes:
 			d.Strike++
 		}
 	}
@@ -688,6 +694,7 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 	m.det.mu.Unlock()
 	nb.send.Lock()
 	defer nb.send.Unlock()
+	m.pushSightings(ctx, node, nb)
 	reason := ""
 	// Once more when the node says it is out of step: that push is the full set.
 	for range 2 {

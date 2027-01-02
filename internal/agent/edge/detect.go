@@ -20,7 +20,7 @@ import (
 
 // Attack detection (docs/WAF.md "Attack detection"): which clients of an environment behave like
 // a scanner, judged from what the application and the WAF refused them over 1, 5, 15 and 60
-// minutes. Everything here is in memory and local to the node; nothing on a request waits for
+// minutes and 24 hours. Everything here is in memory and local to the node; nothing on a request waits for
 // the panel. Bans are in detect_bans.go.
 //
 // A client gets a record with its first signal, so ordinary visitors cost one lookup that finds
@@ -33,8 +33,13 @@ const (
 	detMaxPerEnv  = 4_096
 	detFineSlots  = 5  // of one minute
 	detWideSlots  = 12 // of five minutes
+	detDaySlots   = 8  // of three hours
+	detDayMinutes = 180
 	// detLimitHold is how long a client stays limited after it last scored enough for it.
 	detLimitHold = 5 * time.Minute
+	// detEpisodeGap is how many minutes without a signal end an episode: what comes after it is
+	// reported anew although the day before still counts.
+	detEpisodeGap = 180
 	// detEvictSample bounds the work of making room: full shards are the sign of a flood.
 	detEvictSample = 16
 )
@@ -42,6 +47,7 @@ const (
 // The signals as indexes; routes has no count of its own. In the order of core.WAFSignals.
 const (
 	detCRS = iota
+	detSSRF
 	detProbe
 	detMethod
 	detRateLimited
@@ -49,6 +55,7 @@ const (
 	detNotFound
 	detApp
 	detRoutes
+	detGroup
 	detKinds
 	detNone = -1
 )
@@ -59,8 +66,10 @@ var detSpecs = core.WAFSignals()
 // took to collect, so the thresholds rise a little with the window (percent).
 var detWindows = [...]struct {
 	minutes, slots, percent int
-	wide                    bool
-}{{1, 1, 90, false}, {5, 5, 100, false}, {15, 3, 110, true}, {60, 12, 115, true}}
+	strong                  int // percent of the limit score that must come from strong signals
+	slot                    uint32
+}{{1, 1, 90, core.WAFStrongPercent, 1}, {5, 5, 100, core.WAFStrongPercent, 1}, {15, 3, 110, core.WAFStrongPercent, 5},
+	{60, 12, 115, core.WAFStrongPercent, 5}, {1440, 8, 130, core.WAFDayStrongPercent, detDayMinutes}}
 
 type detBucket struct {
 	slot     uint32 // the minute (or five minutes) it counts, since the epoch
@@ -86,6 +95,10 @@ type detKey struct {
 type detRecord struct {
 	fine [detFineSlots]detBucket
 	wide [detWideSlots]detBucket
+	// day is there from the first strong signal: most clients with a few errors never need it.
+	day *[detDaySlots]detBucket
+	// groupAt is the minute the client was last found in a group, 0 for never.
+	groupAt uint32
 	// The episode: set when the client reaches its first level, cleared when it calms down.
 	id         string
 	started    time.Time
@@ -95,6 +108,7 @@ type detRecord struct {
 	// what keeps the client from being reported again and again).
 	quietUntil time.Time
 	seen       uint32 // minute of the last request
+	signal     uint32 // minute of the last signal
 	// The limited client's allowance, by minute.
 	limitMinute, limitUsed uint32
 }
@@ -119,6 +133,7 @@ type detector struct {
 	bans    banTable
 	reports detReports
 	events  appEvents
+	groups  scanGroups
 
 	overflow atomic.Uint64
 	signals  [detKinds]atomic.Uint64
@@ -246,6 +261,8 @@ type detRequest struct {
 	h      *hostDetect
 	client netip.Addr // the first address of the client's block
 	crs    bool       // a high-confidence CRS family matched
+	class  string     // what that family is after (core.WAFScan*)
+	ssrf   bool       // a parameter is a URL into a network
 	// wafRefused: the WAF answered 403 because of it.
 	wafRefused  bool
 	rateLimited bool // over a custom rate rule, whatever its action
@@ -262,6 +279,17 @@ func detectedCRS(rule int) bool {
 		return true
 	}
 	return false
+}
+
+// crsClass says what a family of detectedCRS is after.
+func crsClass(rule int) string {
+	switch rule / 1000 {
+	case 930: // file access
+		return core.WAFScanFiles
+	case 931: // remote file inclusion
+		return core.WAFScanSSRF
+	}
+	return core.WAFScanInjection
 }
 
 // literalPath is the cleaned request path, or false when the path carries traversal, path
@@ -385,11 +413,15 @@ func (d *detector) arrive(h *hostDetect, client netip.Addr) (limited bool, retry
 	rec.seen = m
 	rec.fineAt(m).requests++
 	rec.wideAt(m).requests++
+	if rec.day != nil {
+		rec.dayAt(m).requests++
+	}
 	return false, 0
 }
 
 func (r *detRecord) fineAt(m uint32) *detBucket { return slotOf(r.fine[:], m) }
 func (r *detRecord) wideAt(m uint32) *detBucket { return slotOf(r.wide[:], m/5) }
+func (r *detRecord) dayAt(m uint32) *detBucket  { return slotOf(r.day[:], m/detDayMinutes) }
 
 func slotOf(bs []detBucket, slot uint32) *detBucket {
 	b := &bs[int(slot)%len(bs)]
@@ -400,10 +432,13 @@ func slotOf(bs []detBucket, slot uint32) *detBucket {
 }
 
 // signalOf names the one signal a finished request gives, and whether its route counts as
-// refused. A request that succeeded gives none, whatever it looked like.
+// refused. A request that succeeded gives none, but for an SSRF attempt.
 func signalOf(r *http.Request, det *detRequest, status int) (kind int, route bool) {
 	refused := status >= 400 && status < 500
 	switch {
+	case det.ssrf:
+		// The attack is in the URL, and it works best when the application answers 200.
+		return detSSRF, false
 	case det.crs && (det.wafRefused || refused):
 		return detCRS, false
 	case !det.reached:
@@ -490,7 +525,11 @@ func (s *Server) detectFinish(r *http.Request, e *hostEntry, det *detRequest, st
 	if route {
 		bit = d.routeBit(r.URL.Path)
 	}
-	if rep := d.score(det.h, det.client, detSignal{kind: kind, route: bit}); rep != nil {
+	sig := detSignal{kind: kind, route: bit}
+	if det.h.weights[detGroup] > 0 {
+		sig.group = s.seen(det.h, e, det.client, scanClass(r, det, kind))
+	}
+	if rep := d.score(det.h, det.client, sig); rep != nil {
 		rep.ServiceID, rep.Host = e.cfg.GetServiceId(), e.cfg.GetHost()
 		d.report(det.h, rep, det.client)
 	}
@@ -502,6 +541,24 @@ type detSignal struct {
 	route uint64
 	units uint16
 	types uint8
+	group bool // others did the same
+}
+
+// scanClass is what a signal is about, for the groups; "" for one that says nothing.
+func scanClass(r *http.Request, det *detRequest, kind int) string {
+	switch kind {
+	case detCRS:
+		return det.class
+	case detSSRF:
+		return core.WAFScanSSRF
+	case detProbe:
+		raw := r.URL.RawPath
+		if raw == "" {
+			raw = r.URL.Path
+		}
+		return probeClass(raw, strings.ToLower(r.URL.Path))
+	}
+	return ""
 }
 
 // score adds one signal to a client's record and returns the detection when the client reached a
@@ -531,7 +588,25 @@ func (d *detector) score(h *hostDetect, client netip.Addr, sig detSignal) *core.
 	if now.Before(rec.quietUntil) {
 		return nil
 	}
-	for _, b := range []*detBucket{rec.fineAt(m), rec.wideAt(m)} {
+	if rec.level > 0 && m-rec.signal >= detEpisodeGap {
+		rec.level, rec.id = 0, ""
+	}
+	rec.signal = m
+	if sig.group {
+		rec.groupAt = m
+	}
+	bs := [3]*detBucket{rec.fineAt(m), rec.wideAt(m)}
+	n := 2
+	if rec.day == nil && !detSpecs[sig.kind].Weak {
+		rec.day = new([detDaySlots]detBucket)
+		if sig.kind != detApp {
+			rec.dayAt(m).requests++
+		}
+	}
+	if rec.day != nil {
+		bs[2], n = rec.dayAt(m), 3
+	}
+	for _, b := range bs[:n] {
 		if sig.kind == detApp {
 			b.appUnits = uint16(min(int(b.appUnits)+int(sig.units), 1<<16-1))
 			b.appTypes |= sig.types
@@ -581,9 +656,18 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 	bestShare := -1
 	for _, w := range detWindows {
 		var sum detBucket
-		bs, slot := rec.fine[:], m
-		if w.wide {
-			bs, slot = rec.wide[:], m/5
+		slot := m / w.slot
+		var bs []detBucket
+		switch w.slot {
+		case 1:
+			bs = rec.fine[:]
+		case 5:
+			bs = rec.wide[:]
+		default:
+			if rec.day == nil {
+				continue
+			}
+			bs = rec.day[:]
 		}
 		var counts [detKinds]int
 		units := 0
@@ -604,6 +688,9 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 		total, kinds, strong := 0, 0, 0
 		var points [detKinds]int
 		for j, spec := range detSpecs {
+			if spec.Context {
+				continue
+			}
 			n := counts[j]
 			if j == detRoutes {
 				n = max(n-core.WAFFreeRoutes, 0)
@@ -622,10 +709,15 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 				}
 			}
 		}
+		if strong > points[detApp] && rec.groupAt != 0 && m-rec.groupAt < uint32(core.WAFGroupWindow/time.Minute) {
+			counts[detGroup] = 1
+			points[detGroup] = min(h.weights[detGroup], detSpecs[detGroup].Cap)
+			total += points[detGroup]
+		}
 		at := func(score int) bool { return total*100 >= score*w.percent }
 		// An office behind one address gives plenty of 401 and 404: they add to what is there, but
 		// only watch a client by themselves.
-		backed := func(score int) bool { return at(score) && strong*100 >= h.LimitScore*core.WAFStrongPercent }
+		backed := func(score int) bool { return at(score) && strong*100 >= h.LimitScore*w.strong }
 		level := 0
 		switch {
 		case backed(h.BanScore) && kinds >= h.MinSignals && total > points[detApp]:
@@ -754,11 +846,15 @@ func (d *detector) makeRoom(sh *detShard, scope *detScope, m uint32) bool {
 	return true
 }
 
-// purge drops the records whose last hour is empty.
+// purge drops the records whose windows are empty.
 func (d *detector) purge(sh *detShard, m uint32) {
 	now := d.now()
 	for k, rec := range sh.records {
-		if m-rec.seen > 65 && !now.Before(rec.quietUntil) {
+		idle := uint32(65)
+		if rec.day != nil {
+			idle = detDaySlots * detDayMinutes
+		}
+		if m-rec.seen > idle && !now.Before(rec.quietUntil) {
 			d.remove(sh, k)
 		}
 	}
@@ -778,6 +874,7 @@ func (d *detector) sweep() {
 	}
 	d.bans.expire(d.now())
 	d.events.sweep(d.now())
+	d.groups.sweep(d.now())
 }
 
 // tracked is the number of records held.

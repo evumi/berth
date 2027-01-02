@@ -30,10 +30,11 @@ type testNode struct {
 	old  bool // an agent without attack detection
 	// noBlocks: one with it that does not know the IP block list yet.
 	noBlocks bool
+	noGroups bool // one that does not take what other nodes saw
 	// loseAnswer applies a push and loses the answer; twice delivers it a second time.
 	loseAnswer, twice bool
 	pushes            []*agentpb.SetWAFBans
-	events            int // deliveries of security events
+	events, sightings int // deliveries
 }
 
 type world struct {
@@ -61,6 +62,9 @@ func (w *world) SupportsAttackDetection(id string) bool {
 func (w *world) SupportsWAFIPBlocks(id string) bool {
 	return w.SupportsAttackDetection(id) && !w.nodes[id].noBlocks
 }
+func (w *world) SupportsWAFScanGroups(id string) bool {
+	return w.SupportsAttackDetection(id) && !w.nodes[id].noGroups
+}
 func (w *world) LastHeartbeat(string) (*agentpb.Heartbeat, bool) { return nil, false }
 func (w *world) Send(_ context.Context, id string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	n := w.nodes[id]
@@ -72,6 +76,15 @@ func (w *world) Send(_ context.Context, id string, m *agentpb.PanelMessage) (*ag
 		n.events++
 		w.mu.Unlock()
 		if err := n.srv.ApplyAppEvents(evs); err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}, nil
+		}
+		return &agentpb.CommandResult{Ok: true}, nil
+	}
+	if b := m.GetWafSightingsJson(); b != nil {
+		w.mu.Lock()
+		n.sightings++
+		w.mu.Unlock()
+		if err := n.srv.ApplySightings(b); err != nil {
 			return &agentpb.CommandResult{Error: err.Error()}, nil
 		}
 		return &agentpb.CommandResult{Ok: true}, nil
@@ -344,7 +357,7 @@ func TestRepeatedBansGetLongerUpToTheMaximum(t *testing.T) {
 	w := newWorld(t, "n1", "n2")
 	w.policy("org_a", "app", func(p *core.WAFDetectionPolicy) { p.MaxBanMinutes = 180 })
 	w.routes()
-	for i, want := range []time.Duration{15, 60, 120, 180, 180} {
+	for i, want := range []time.Duration{15, 60, 180, 180, 180} {
 		w.attack("n1", "app.example", badClient)
 		w.tick()
 		d := w.list("org_a", "app")[0]

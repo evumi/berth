@@ -563,7 +563,10 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if st := reqStateOf(r); st != nil && v.Action != "allow" {
 		// A match alone is not a signal: the request must be refused as well (signalOf), so a
 		// post that merely quotes SQL and succeeds never counts against its author.
-		st.det.crs = slices.ContainsFunc(v.Matches, func(m core.WAFMatch) bool { return detectedCRS(m.RuleID) })
+		if i := slices.IndexFunc(v.Matches, func(m core.WAFMatch) bool { return detectedCRS(m.RuleID) }); i >= 0 {
+			st.det.crs, st.det.class = true, crsClass(v.Matches[i].RuleID)
+		}
+		st.det.ssrf = slices.ContainsFunc(v.Matches, func(m core.WAFMatch) bool { return core.WAFSSRFSignal(m.RuleID) })
 		st.det.wafRefused = v.Action == "block" && p.Block
 	}
 	if len(ruleCodes) > 0 && v.Action == "allow" {

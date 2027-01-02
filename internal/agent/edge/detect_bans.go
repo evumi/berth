@@ -302,8 +302,8 @@ func (s *Server) DetectionsReady() <-chan struct{} { return s.detect.reports.rea
 // sent, ReturnDetectionReport takes it back.
 func (s *Server) DetectionReport() *core.WAFDetectionReport {
 	r := &core.WAFDetectionReport{SentAt: s.cfg.Now().UTC(), Detections: s.detect.reports.due(s.cfg.Now(), core.WAFMaxReportDetections), Hits: s.detect.bans.takeHits(core.WAFMaxReportHits),
-		Events: s.detect.events.take(s.cfg.Now(), core.WAFMaxReportEvents)}
-	if len(r.Detections) == 0 && len(r.Hits) == 0 && len(r.Events) == 0 {
+		Events: s.detect.events.take(s.cfg.Now(), core.WAFMaxReportEvents), Sightings: s.detect.groups.take(core.WAFMaxReportSightings)}
+	if len(r.Detections) == 0 && len(r.Hits) == 0 && len(r.Events) == 0 && len(r.Sightings) == 0 {
 		return nil
 	}
 	return r
@@ -315,6 +315,7 @@ func (s *Server) ReturnDetectionReport(r *core.WAFDetectionReport) {
 	}
 	s.detect.bans.returnHits(r.Hits)
 	s.detect.events.giveBack(r.Events)
+	s.detect.groups.tell(r.Sightings...)
 	q := &s.detect.reports
 	q.mu.Lock()
 	defer q.mu.Unlock()

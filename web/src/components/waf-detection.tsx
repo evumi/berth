@@ -6,8 +6,8 @@ import { ApiError } from '@/lib/api'
 import { q as queries } from '@/lib/queries'
 import { wafAPI, type WAFProjectView } from '@/lib/waf'
 import {
-  DETECTION_NUMBERS, WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, topSignals,
-  type DetectionForm, type DetectionNumber, type WAFDetection, type WAFDetectionFilters, type WAFDetectionLevel, type WAFDetectionMode, type WAFDetectionNode, type WAFDetectionPolicy, type WAFEventKey,
+  DETECTION_NUMBERS, WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_MAX_GROUP_CLIENTS, WAF_SIGNALS, banActive, banState, detectionError, detectionForm, detectionFormErrors, detectionPatch, signalSummary, topSignals,
+  type DetectionForm, type DetectionNumber, type WAFScanGroup, type WAFDetection, type WAFDetectionFilters, type WAFDetectionLevel, type WAFDetectionMode, type WAFDetectionNode, type WAFDetectionPolicy, type WAFEventKey,
 } from '@/lib/waf-detection'
 import { BlockDialog, BlockTable, EmptyList, EndedBlocks, EndedToggle, Facts, useActiveBlocks, useManualBlocks, useNodeName, useNow, usePage, useTimeLeft, type BlockPrefill, type BlockRow } from './waf-ip-blocks'
 import { blockActive, blockReason, type WAFIPBlock } from '@/lib/waf-ip-blocks'
@@ -95,7 +95,7 @@ function EnvPolicy({ org, project, kind, policy, writable, owner }: { org: strin
       <Tooltip content={t.advanced}><Button type="button" size="icon-sm" aria-label={t.settingsTitle(name)} onClick={() => setEditing(true)}><SlidersHorizontal /></Button></Tooltip>
     </div>
     <p className="font-desc text-xs text-description">{t.modeHint[policy.mode]}</p>
-    <ConfirmDialog open={confirming} onOpenChange={setConfirming} title={t.enforceTitle(name)} body={t.enforceBody(policy.ban_minutes, policy.max_ban_minutes)}
+    <ConfirmDialog open={confirming} onOpenChange={setConfirming} title={t.enforceTitle(name)} body={t.enforceBody(policy.ban_minutes, policy.repeat_ban_minutes, policy.max_ban_minutes)}
       confirmLabel={t.enforceConfirm} loading={save.isPending} onConfirm={() => setMode('enforce')} />
     <Dialog open={editing} onOpenChange={setEditing}>
       {editing && <PolicyDialog org={org} project={project} kind={kind} policy={policy} writable={writable} owner={owner} onSaved={() => setEditing(false)} />}
@@ -166,8 +166,9 @@ function PolicyDialog({ org, project, kind, policy, writable, owner, onSaved }: 
         {row(t.scores, <>{number('observe_score')}{number('limit_score')}{number('ban_score')}</>)}
         {row(t.durations, <>{number('ban_minutes')}{number('repeat_ban_minutes')}{number('max_ban_minutes')}</>)}
         <div className="flex flex-col gap-2">
-          <div className="grid gap-3 sm:grid-cols-3">{number('limit_rpm')}{number('min_signals')}{number('min_error_percent')}</div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">{number('limit_rpm')}{number('min_signals')}{number('min_error_percent')}{number('group_clients')}</div>
           <p className="font-desc text-sm text-description">{t.minErrorHint}</p>
+          <p className="font-desc text-sm text-description">{t.groupHint}</p>
         </div>
       </>}
       {group === 'weights' && <div className="flex flex-col gap-3">
@@ -388,11 +389,14 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
               </>}
         <EndedToggle ended={ended} onChange={setEnded} />
       </>
-      : recent.isPending ? <Skeleton className="h-40 w-full rounded" />
+      : <>
+        <ScanGroups groups={active.data?.pages[0]?.groups} />
+        {recent.isPending ? <Skeleton className="h-40 w-full rounded" />
         : recent.isError && !recent.data ? <ErrorState error={recent.error} onRetry={() => recent.refetch()} />
           : history.items.length === 0 && !history.hasPrevious ? <EmptyList>{env || level ? t.recentFiltered : t.recentEmpty}</EmptyList>
             : <div data-testid="waf-detections"><DataTable columns={recentColumns} data={history.items} getRowId={(d) => d.id} onRowClick={(d) => setOpenId(d.id)} meta={meta} />
               {(history.hasNext || history.hasPrevious) && <Pagination {...history} loading={recent.isFetchingNextPage} onPrevious={history.previous} onNext={history.next} />}</div>}
+      </>}
 
     <Dialog open={!!opened} onOpenChange={(v) => { if (!v) setOpenId(null) }}>
       {opened && <DialogContent title={<span className="break-all font-mono">{opened.client}</span>}
@@ -410,6 +414,17 @@ function Detections({ org, project, writable, owner, active, blocks }: { org: st
     <BlockDialog open={!!adding} onOpenChange={(v) => { if (!v) setAdding(null) }} owner={{ org, project }} prefill={adding ?? undefined}
       project={{ environments: envs.data?.items ?? [] }} isOwner={owner} />
   </section>
+}
+
+/** One line, not a list: who is in a group is not told, and being in one blocks nobody. */
+function ScanGroups({ groups }: { groups?: WAFScanGroup[] }) {
+  const t = useT().extensions.waf.detection.groups
+  if (!groups?.length) return null
+  const count = (n: number) => n >= WAF_MAX_GROUP_CLIENTS ? `${n}+` : String(n)
+  return <p className="font-desc text-xs text-description" data-testid="waf-groups">
+    {t.lead}<span className="text-body">{groups.map((g) => t.classes[g.class]?.(count(g.clients))).filter(Boolean).join(' · ')}</span>
+    <span className="ml-2">{t.note}</span>
+  </p>
 }
 
 function LevelBadge({ d }: { d: WAFDetection }) {

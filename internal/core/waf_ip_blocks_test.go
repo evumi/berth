@@ -19,3 +19,26 @@ func TestParseWAFBlock(t *testing.T) {
 		}
 	}
 }
+
+// The SSRF rules record by default, and the default leaves profile IDs as they were: an upgrade
+// neither refuses anything new nor recompiles the rule set of a project for it.
+func TestSSRFSetting(t *testing.T) {
+	p, s := DefaultWAFPlatform(), DefaultWAFSettings()
+	p.Enabled, s.Production.Enabled = true, true
+	base := EffectiveWAF(p, s, EnvProduction, nil)
+	if base.SSRF != "" || base.SSRFMode() != WAFSSRFLog {
+		t.Fatalf("default = %q", base.SSRF)
+	}
+	s.Production.SSRF = WAFSSRFLog
+	if x := EffectiveWAF(p, s, EnvProduction, nil); x.ID != base.ID {
+		t.Error("log has another ID than the default")
+	}
+	s.Production.SSRF = WAFSSRFBlock
+	if x := EffectiveWAF(p, s, EnvProduction, nil); x.ID == base.ID || x.SSRF != WAFSSRFBlock || x.Validate() != nil {
+		t.Errorf("%+v", x)
+	}
+	s.Production.SSRF = "deny"
+	if s.Validate() == nil {
+		t.Error("an unknown mode is valid")
+	}
+}

@@ -112,7 +112,7 @@ func TestReusedRulesStillValidateTheProfile(t *testing.T) {
 // core.WAFProfile this fails until it is listed on one side, and the check below proves that
 // every field on the "compiled" side does change the key.
 func TestCompileKeyCoversProfileFields(t *testing.T) {
-	compiled := map[string]bool{"Paranoia": true, "AnomalyThreshold": true, "BodyLimitKB": true, "ResponseHeaders": true, "APICompat": true, "Exclusions": true}
+	compiled := map[string]bool{"Paranoia": true, "AnomalyThreshold": true, "BodyLimitKB": true, "ResponseHeaders": true, "APICompat": true, "SSRF": true, "Exclusions": true}
 	// Rules are judged by the edge and stripped before the engine is configured.
 	ignored := map[string]bool{"ID": true, "Block": true, "FailClosed": true, "TimeoutMS": true, "ClientIP": true, "Rules": true}
 	typ := reflect.TypeOf(core.WAFProfile{})
@@ -128,7 +128,8 @@ func TestCompileKeyCoversProfileFields(t *testing.T) {
 		"Paranoia": func(p *core.WAFProfile) { p.Paranoia = 3 }, "AnomalyThreshold": func(p *core.WAFProfile) { p.AnomalyThreshold = 7 },
 		"BodyLimitKB": func(p *core.WAFProfile) { p.BodyLimitKB = 1 }, "ResponseHeaders": func(p *core.WAFProfile) { p.ResponseHeaders = true },
 		"APICompat": func(p *core.WAFProfile) { p.APICompat = true }, "Exclusions": func(p *core.WAFProfile) { p.Exclusions = []core.WAFExclusion{{RuleID: 920420}} },
-		"ID": func(p *core.WAFProfile) { p.ID = "x" }, "Block": func(p *core.WAFProfile) { p.Block = !p.Block },
+		"SSRF": func(p *core.WAFProfile) { p.SSRF = core.WAFSSRFBlock },
+		"ID":   func(p *core.WAFProfile) { p.ID = "x" }, "Block": func(p *core.WAFProfile) { p.Block = !p.Block },
 		"FailClosed": func(p *core.WAFProfile) { p.FailClosed = !p.FailClosed }, "TimeoutMS": func(p *core.WAFProfile) { p.TimeoutMS = 99 },
 		"ClientIP": func(p *core.WAFProfile) { p.ClientIP.TrustedCIDRs = []string{"198.51.100.0/24"} },
 	}

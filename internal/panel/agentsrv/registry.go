@@ -509,6 +509,8 @@ type Capabilities struct {
 	AttackDetection bool
 	// WAFIPBlocks: takes entries of the IP block list (WAFBan.block).
 	WAFIPBlocks bool
+	// WAFScanGroups: takes PanelMessage.waf_sightings_json.
+	WAFScanGroups bool
 	// FeatureFlags: serves /v1/flags on the config listener and /_berth/flags on Berth Edge.
 	FeatureFlags bool
 	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
@@ -1542,4 +1544,9 @@ func hasUDPExternalPort(ports []*agentpb.ExternalPort) bool {
 		}
 	}
 	return false
+}
+
+// SupportsWAFScanGroups reports whether the node counts the clients other nodes saw.
+func (r *Registry) SupportsWAFScanGroups(nodeID string) bool {
+	return r.Capabilities(nodeID).WAFScanGroups
 }

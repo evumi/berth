@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/wafwire"
 )
 
 // handlerTransport serves the edge's upstream requests from a handler, without a network.
@@ -574,6 +576,20 @@ func TestThresholdBoundaries(t *testing.T) {
 
 // With the WAF on, CRS and rate rules are signals as well; what the edge refuses for other
 // reasons is not.
+// ruleWAF is an engine that always matches one rule.
+type ruleWAF struct {
+	countingWAF
+	rule int
+}
+
+func (f *ruleWAF) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdict, error) {
+	v, err := f.countingWAF.Inspect(ctx, r)
+	if f.rule != 0 {
+		v.Matches = []core.WAFMatch{{RuleID: f.rule}}
+	}
+	return v, err
+}
+
 func TestWAFSignals(t *testing.T) {
 	profile := func(block bool, rules ...core.WAFRule) []byte {
 		pl, s := core.DefaultWAFPlatform(), core.DefaultWAFSettings()
@@ -595,15 +611,19 @@ func TestWAFSignals(t *testing.T) {
 		profile []byte
 		path    string
 		want    string
+		rule    int // the engine's, 0 for a CRS one
 	}{
-		{"CRS block", "block", profile(true), "/v1/models", core.WAFSignalCRS},
-		{"CRS log on a request that succeeds", "log", profile(false), "/v1/models", ""},
-		{"CRS log on a request the application refuses", "log", profile(false), "/nope", core.WAFSignalCRS},
-		{"custom block rule", "allow", profile(true, country), "/v1/models", ""},
-		{"rate rule in log mode", "allow", profile(false, limit), "/v1/models", core.WAFSignalRateLimited},
+		{"CRS block", "block", profile(true), "/v1/models", core.WAFSignalCRS, 0},
+		{"CRS log on a request that succeeds", "log", profile(false), "/v1/models", "", 0},
+		{"CRS log on a request the application refuses", "log", profile(false), "/nope", core.WAFSignalCRS, 0},
+		{"custom block rule", "allow", profile(true, country), "/v1/models", "", 0},
+		// An SSRF attempt counts when the application answers 200: that is when it worked.
+		{"SSRF, metadata", "log", profile(false), "/v1/models", core.WAFSignalSSRF, core.WAFRuleSSRFMetadata},
+		{"SSRF, private address", "log", profile(false), "/v1/models", "", core.WAFRuleSSRFPrivate},
+		{"rate rule in log mode", "allow", profile(false, limit), "/v1/models", core.WAFSignalRateLimited, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f := newDetFixture(t, Config{WAF: &countingWAF{fakeWAF: fakeWAF{action: tt.verdict}}}, detHost{rateHost: hostA, project: "prj_a",
+			f := newDetFixture(t, Config{WAF: &ruleWAF{countingWAF{fakeWAF: fakeWAF{action: tt.verdict}}, tt.rule}}, detHost{rateHost: hostA, project: "prj_a",
 				mod: func(h *agentpb.EdgeHost) { h.WafProfileJson = tt.profile }})
 			for range 5 {
 				f.send(call{host: hostA.host, client: attacker, path: tt.path})
@@ -720,8 +740,13 @@ func TestFloodOfAddressesStaysBounded(t *testing.T) {
 	}
 	f.clk.Advance(2 * time.Hour)
 	d.sweep()
-	if n := d.tracked(); n != 0 {
+	if n := d.tracked(); n != 1 { // the one with an attack in its day
 		t.Fatalf("%d records left after two idle hours", n)
+	}
+	f.clk.Advance(25 * time.Hour)
+	d.sweep()
+	if n := d.tracked(); n != 0 {
+		t.Fatalf("%d records left after an idle day", n)
 	}
 }
 

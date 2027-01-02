@@ -201,3 +201,31 @@ test('lists and adds platform blocks', async ({ page }) => {
   await dialog.getByRole('button', { name: 'Block', exact: true }).click()
   await expect(list).toContainText('203.0.113.99')
 })
+
+test('shows scan groups as a note, and the 24-hour window in words', async ({ page }) => {
+  await openTab(page)
+  await page.getByRole('radio', { name: 'Recent detections' }).click()
+  const groups = page.getByTestId('waf-groups')
+  await expect(groups).toContainText('6 probing secret files')
+  await expect(groups).toContainText('nobody was blocked')
+  await page.getByRole('button', { name: 'Detection settings for Production' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByLabel('Addresses that make a group')).toHaveValue('5')
+  await expect(dialog.getByLabel('Third on')).toHaveValue('1440')
+  await dialog.getByRole('radio', { name: 'Signals' }).click()
+  await expect(dialog.getByLabel('Internal URL')).toHaveValue('12')
+})
+
+test('sets what the firewall does with internal URLs, and names its rules', async ({ page }) => {
+  await page.goto(URL)
+  const select = page.getByLabel('Internal URLs (SSRF)').first()
+  await expect(select).toContainText('Record')
+  // Blocking needs the environment in block mode.
+  await selectOption(page.getByLabel('Mode', { exact: true }).first(), 'log')
+  await select.click()
+  await expect(page.getByRole('option', { name: 'Block', exact: true })).toHaveAttribute('data-disabled', '')
+  await page.keyboard.press('Escape')
+  await expect(page.getByText('Recognizing a URL does not prevent SSRF').first()).toBeVisible()
+  await page.getByRole('radio', { name: /^Events/ }).click()
+  await expect(page.getByRole('button', { name: /999911 ?Cloud metadata address/ }).first()).toBeVisible()
+})

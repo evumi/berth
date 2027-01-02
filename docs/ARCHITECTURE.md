@@ -7172,6 +7172,13 @@ edge before the preview gate and the WAF (`internal/agent/edge/appevents.go`). T
 detection report and back down to the other ingress nodes as `PanelMessage.waf_app_events_json`;
 every node counts an event ID once.
 
+Clients that go for the same kind of thing in a project travel the same two ways:
+`WAFDetectionReport.sightings` up, `PanelMessage.waf_sightings_json` down (gate `waf_scan_groups`);
+every node counts the last 24 hours itself (`internal/agent/edge/detect_groups.go`). The IP block
+list (`waf_ip_blocks`, migration 0135) shares `SetWAFBans`, its numbering and the nodes' ban file
+with the automatic bans, and is checked before everything else a host does
+(`internal/agent/edge/ipblocks.go`, gate `waf_ip_blocks`).
+
 
 ## Optional JavaScript extensions
 
