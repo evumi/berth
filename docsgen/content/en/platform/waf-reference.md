@@ -120,7 +120,7 @@ The shared address of Cloudflare Workers calling another zone is `2a06:98c0:3600
 | `buffer_full` | Too many bodies being received at once | |
 | `body_timeout` | Client sent its body too slowly | |
 | `queue_full` | Queue full | |
-| `queue_timeout` | Timed out in the queue | Yes |
+| `queue_timeout` | Timed out in the queue, or too little time was left when its turn came | Yes |
 | `engine_wait` | Timed out waiting inside the engine | Yes |
 | `engine_run` | Timed out while rules ran | Yes |
 | `reload` | Timed out while new rules loaded | Yes |

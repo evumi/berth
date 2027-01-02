@@ -120,7 +120,7 @@ Cloudflare Worker 跨域请求的公共地址是 `2a06:98c0:3600::103`。
 | `buffer_full` | 同时接收的请求体太多 | |
 | `body_timeout` | 客户端请求体发送超时 | |
 | `queue_full` | 排队已满 | |
-| `queue_timeout` | 排队时超时 | 是 |
+| `queue_timeout` | 排队时超时，或轮到时剩余时间已不够检查 | 是 |
 | `engine_wait` | 在引擎里等待时超时 | 是 |
 | `engine_run` | 执行规则时超时 | 是 |
 | `reload` | 加载新规则时超时 | 是 |

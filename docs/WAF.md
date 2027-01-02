@@ -549,10 +549,16 @@ patterns that match. Its states are kept, at most 128 KiB a pattern; a text that
 by Go's engine. An inspection of 1 KB of JSON costs about a ninth of what it did
 (`BenchmarkInspectBody`: 11.1 to 1.25 ms on an Apple M4).
 
-**What remains.** The budget is time, so requests arriving together still run out of it once their
-inspections add up to more CPU than the node has in that time: on a slow shared 2 vCPU node that
-also serves the application, about eight bodies of 1 KB at once are all inspected, sixteen of 3 KB
-are not. More CPU helps; a longer timeout trades latency for it.
+**Under load, only what can still finish.** A request that has waited for its place starts only if
+the rest of its budget covers what bodies of its size have been taking (a moving average) and a
+quarter more (`internal/agent/edge/waf_cost.go`). Otherwise it ends at once as `queue_timeout`. The
+engine used to start it, run out of time and throw the work away, and as Coraza does not stop, that
+took the next one's time too: an engine at its CPU limit finished a sixth of what it began. A
+request that did not wait is always inspected, so the average keeps learning.
+
+**What remains.** When more arrives than the plugin's CPU can inspect, the excess still follows the
+failure policy. Compare the plugin's CPU with its limit before raising anything: the limit, not the
+machine, may be what is used up. Two hyperthreads of one core are not two cores.
 
 **Places.** The engine inspects `min(max(cpu,1)+1, 64)` requests at once: one more than its CPU
 limit. Inspecting is pure CPU work, so more at once finish no sooner; they share the CPU and reach
@@ -582,7 +588,7 @@ request followed its failure policy, unless its client was gone.
 | `buffer_full` | Too many bodies being received at once (256 a node, 192 an organization) | |
 | `body_timeout` | The body did not arrive within the receive deadline (5 s); answered 408 whatever the policy | |
 | `queue_full` | The edge queue is full, or (fail-closed) no response transaction is free | |
-| `queue_timeout` | The budget ended waiting at the edge | yes |
+| `queue_timeout` | The budget ended waiting at the edge, or too little was left for the rules | yes |
 | `engine_wait` | The budget ended waiting for an engine slot | yes |
 | `engine_run` | The budget ended while the rules ran | yes |
 | `reload` | The budget ended while the engine was compiling rules | yes |

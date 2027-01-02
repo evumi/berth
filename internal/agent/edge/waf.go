@@ -145,7 +145,8 @@ const (
 	// inspected instead of immediately failing closed (503) or silently bypassing (fail-open).
 	wafQueueMax = 256
 	// wafPerKiB is the inspection time allowed per KiB of body on top of the configured
-	// timeout: measured at ~17 ms per KiB for JSON bodies on 2 vCPU nodes at paranoia level 1.
+	// timeout: an inspection takes ~5 ms per KiB of JSON on a slow shared 2 vCPU node at paranoia
+	// level 1, and shares the CPU with the others.
 	wafPerKiB = 20 * time.Millisecond
 )
 
@@ -200,8 +201,8 @@ func (s *Server) setWAFCapacity(c int64) {
 	s.wafLarge.wake()
 }
 
-// wafLargeBody is the inspected size from which a body counts as large. It takes some fifty
-// milliseconds of CPU.
+// wafLargeBody is the inspected size from which a body counts as large. It takes some twenty
+// milliseconds of CPU on a slow node.
 const wafLargeBody = 4 << 10
 
 // wafLargeLimit is how many large bodies are inspected at once: all places but one, so small
@@ -413,7 +414,13 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 			return unavailable(core.WAFOutcomeError)
 		}
 		saved, err := readBoundedBody(r.Body, int64(p.BodyLimitKB*1024), r.ContentLength)
-		_ = controller.SetReadDeadline(time.Time{})
+		if err == nil {
+			// Otherwise it stays, and the server closes the connection. For Go a read that ran out
+			// of time ends the connection's context: with the deadline cleared, the server read the
+			// rest of the body and kept the connection, and every later request on it (the ingress
+			// shares them among all sites) arrived as if its client had already left.
+			_ = controller.SetReadDeadline(time.Time{})
+		}
 		s.endWAFBuffering(org)
 		original := r.Body
 		r.Body = &replayedBody{Reader: io.MultiReader(bytes.NewReader(saved), original), Closer: original}
@@ -423,6 +430,9 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 				sample.outcome, sample.refused = core.WAFOutcomeCanceled, false // the upload broke off
 			}
 			record()
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
 			http.Error(w, "request body unavailable", http.StatusRequestTimeout)
 			return false
 		}
@@ -448,6 +458,12 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		return unavailable(refused)
 	}
 	defer release()
+	if !s.wafCost.fits(len(req.Body), sample.wait, budget) {
+		// It would use the engine until its time is over and come to no verdict, and so would the
+		// next one in the queue: an overloaded engine was busy all the time and finished nothing.
+		return unavailable(core.WAFOutcomeQueueTimeout)
+	}
+	started := time.Now()
 	state := wafResponseOf(r)
 	if state != nil {
 		// The engine keeps this request's transaction until its response headers arrive, and
@@ -480,6 +496,9 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if v.Timing != nil {
 		sample.wait += time.Duration(v.Timing.WaitUS) * time.Microsecond
 		sample.run, sample.ran = time.Duration(v.Timing.RunUS)*time.Microsecond, true
+	}
+	if err == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		s.wafCost.add(len(req.Body), time.Since(started))
 	}
 	if err != nil {
 		outcome := wafwire.Outcome(ctx, err)
