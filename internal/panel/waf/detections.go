@@ -29,13 +29,25 @@ import (
 const (
 	detectionTick    = 30 * time.Second
 	detectionStrikes = 24 * time.Hour // how long a ban counts against its client
-	detectionPrune   = 20             // ticks
+	detectionMerge   = 10 * time.Minute
+	detectionPrune   = 20 // ticks
 	banPushTimeout   = 10 * time.Second
 	maxReportBytes   = 2 << 20
 	releaseWait      = 5 * time.Second // for the nodes to confirm a lifted ban
 )
 
 type banKey struct{ scopeID, client string }
+
+type recentKey struct {
+	banKey
+	env    string
+	shadow bool
+}
+
+type recentLevel struct {
+	id string
+	at time.Time
+}
 
 type sentBan struct {
 	id    string
@@ -61,6 +73,9 @@ type detections struct {
 	mu    sync.Mutex
 	bans  map[banKey]core.WAFDetection // in force
 	nodes map[string]*nodeBans
+	// The latest level below a ban by client, to keep one entry when several nodes see the same
+	// thing: every node scores what an application reports. Guarded by work.
+	recent map[recentKey]recentLevel
 
 	ingest chan batch
 	wake   chan struct{}
@@ -69,7 +84,7 @@ type detections struct {
 }
 
 func newDetections() detections {
-	return detections{bans: map[banKey]core.WAFDetection{}, nodes: map[string]*nodeBans{}, ingest: make(chan batch, 64), wake: make(chan struct{}, 1), now: time.Now}
+	return detections{bans: map[banKey]core.WAFDetection{}, recent: map[recentKey]recentLevel{}, nodes: map[string]*nodeBans{}, ingest: make(chan batch, 64), wake: make(chan struct{}, 1), now: time.Now}
 }
 
 // node returns the node's state. The caller holds mu.
@@ -486,7 +501,7 @@ func (m *Manager) storeDetection(ctx context.Context, node string, d *core.WAFDe
 	ended := d.ExpiresAt
 	d.ExpiresAt = nil
 	if d.Level != core.WAFLevelBan {
-		if err := os.PutWAFDetection(ctx, *d); err != nil {
+		if err := m.putLevel(ctx, os, key, d, prev == nil, now); err != nil {
 			return refuse(err)
 		}
 		// Another node may have the client banned already.
@@ -541,6 +556,43 @@ func (m *Manager) storeDetection(ctx context.Context, node string, d *core.WAFDe
 		return none, nil // over before the panel heard of it; kept as history
 	}
 	return outcome{inForce: true, key: key, ban: *d}, nil
+}
+
+// putLevel stores a level below a ban, on the entry another node made for the same client within
+// detectionMerge if there is one.
+func (m *Manager) putLevel(ctx context.Context, os store.OrgStore, key banKey, d *core.WAFDetection, fresh bool, now time.Time) error {
+	rk := recentKey{key, d.EnvironmentID, d.Shadow}
+	if r, ok := m.det.recent[rk]; ok && fresh && r.id != d.ID && now.Sub(r.at) < detectionMerge {
+		old, err := os.WAFDetection(ctx, r.id)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		if err == nil && old.Level != core.WAFLevelBan {
+			if !slices.Contains(old.Nodes, d.Nodes[0]) && len(old.Nodes) < 64 {
+				old.Nodes = append(slices.Clone(old.Nodes), d.Nodes[0])
+			}
+			if d.Score > old.Score {
+				old.Score, old.WindowMinutes, old.Requests, old.Signals = d.Score, d.WindowMinutes, d.Requests, d.Signals
+			}
+			if core.WAFLevelRank(d.Level) > core.WAFLevelRank(old.Level) {
+				old.Level = d.Level
+			}
+			if d.UpdatedAt.After(old.UpdatedAt) {
+				old.UpdatedAt = d.UpdatedAt
+			}
+			return os.PutWAFDetection(ctx, *old)
+		}
+	}
+	if err := os.PutWAFDetection(ctx, *d); err != nil {
+		return err
+	}
+	if len(m.det.recent) >= 4096 {
+		maps.DeleteFunc(m.det.recent, func(_ recentKey, r recentLevel) bool { return now.Sub(r.at) >= detectionMerge })
+	}
+	if len(m.det.recent) < 4096 {
+		m.det.recent[rk] = recentLevel{d.ID, now}
+	}
+	return nil
 }
 
 func (m *Manager) inForce(k banKey, now time.Time) outcome {

@@ -31,12 +31,13 @@ func TestSlowScanWithoutTheGiveaways(t *testing.T) {
 			}
 			return call{host: hostA.host, client: attacker, path: fmt.Sprintf("/v1/keys/k%c", 'a'+i%26)}
 		}, core.WAFLevelBan},
+		// Twenty colleagues with an expired session look the same.
 		{"only refused and unknown routes", func(i int) call {
 			if i%2 == 0 {
 				return call{host: hostA.host, client: attacker, path: fmt.Sprintf("/v1/orgs/%d/invitations", 1000+i)}
 			}
 			return call{host: hostA.host, client: attacker, path: fmt.Sprintf("/internal/r%c%c", 'a'+i%26, 'a'+i/26%26)}
-		}, core.WAFLevelBan},
+		}, core.WAFLevelObserve},
 		{"only a paid model that is refused", func(int) call {
 			return call{host: hostA.host, client: attacker, path: "/v1/chat/completions", method: http.MethodPost, hdr: map[string]string{"X-Model": "paid"}}
 		}, core.WAFLevelObserve},

@@ -94,6 +94,10 @@ const WAFFreeRoutes = 5
 // WAFMinSample is the number of requests in a window under which weak signals count for nothing.
 const WAFMinSample = 20
 
+// WAFStrongPercent is the share of the limit score that signals other than the weak ones must give
+// before a client is limited or banned: refused requests alone never do that.
+const WAFStrongPercent = 40
+
 // Bounds of a detection policy.
 const (
 	WAFMaxBanMinutes     = 1440 // an automatic ban is always temporary

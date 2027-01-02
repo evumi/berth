@@ -594,3 +594,26 @@ func TestShadow(t *testing.T) {
 		t.Fatalf("%+v", ds)
 	}
 }
+
+// Every node scores what an application reports: one client is one entry, not one for each node.
+func TestTwoNodesOneLevel(t *testing.T) {
+	w := newWorld(t, "n1", "n2")
+	probe := func(node string, n int) {
+		for range n {
+			w.get(node, "app.example", badClient, "/.env")
+		}
+		w.tick()
+	}
+	probe("n1", 4)
+	probe("n2", 4)
+	probe("n2", 4) // climbs
+	ds := w.list("org_a", "app")
+	if len(ds) != 1 || len(ds[0].Nodes) != 2 || ds[0].Level != core.WAFLevelLimit {
+		t.Fatalf("entries = %+v", ds)
+	}
+	w.nowAt = w.nowAt.Add(3 * time.Hour)
+	probe("n1", 4)
+	if ds := w.list("org_a", "app"); len(ds) != 2 {
+		t.Fatalf("a later episode was folded into the old one: %d entries", len(ds))
+	}
+}

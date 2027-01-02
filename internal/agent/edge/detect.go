@@ -600,7 +600,7 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 		}
 		counts[detRoutes] = bits.OnesCount64(sum.routes)
 		weak := sum.requests >= core.WAFMinSample && int(sum.refused)*100 >= int(sum.requests)*h.MinErrorPercent
-		total, kinds := 0, 0
+		total, kinds, strong := 0, 0, 0
 		var points [detKinds]int
 		for j, spec := range detSpecs {
 			n := counts[j]
@@ -616,15 +616,21 @@ func (h *hostDetect) judge(rec *detRecord, m uint32) detVerdict {
 			if points[j] = min(n*h.weights[j], spec.Cap); points[j] > 0 {
 				total += points[j]
 				kinds++
+				if !spec.Weak {
+					strong += points[j]
+				}
 			}
 		}
 		at := func(score int) bool { return total*100 >= score*w.percent }
+		// An office behind one address gives plenty of 401 and 404: they add to what is there, but
+		// only watch a client by themselves.
+		backed := func(score int) bool { return at(score) && strong*100 >= h.LimitScore*core.WAFStrongPercent }
 		level := 0
 		switch {
-		case at(h.BanScore) && kinds >= h.MinSignals && total > points[detApp]:
+		case backed(h.BanScore) && kinds >= h.MinSignals && total > points[detApp]:
 			// Something the edge saw itself: an application's word alone bans nobody.
 			level = 3
-		case at(h.LimitScore):
+		case backed(h.LimitScore):
 			level = 2
 		case at(h.ObserveScore):
 			level = 1

@@ -342,6 +342,34 @@ func TestSharedNATWithOneNoisyUser(t *testing.T) {
 	}
 }
 
+// Found on a real host: twenty people open the application at once, each with an expired session
+// and a few missing pages. Refused requests alone never limit or ban, in any amount or variety.
+func TestRefusedRequestsAloneOnlyWatch(t *testing.T) {
+	f := newDetFixture(t, Config{}, detHost{rateHost: hostA, project: "prj_a", policy: enforce})
+	top := ""
+	for i := range 600 {
+		c := call{host: hostA.host, client: "198.51.100.9", path: fmt.Sprintf("/internal/r%c%c", 'a'+i%26, 'a'+i/26%26)}
+		if i%2 == 0 {
+			c.path = fmt.Sprintf("/gone/r%c%c", 'a'+i%26, 'a'+i/26%26)
+		}
+		if i == 300 || i == 301 {
+			c.path = "/.env" // one colleague's curiosity changes nothing
+		}
+		if w := f.send(c); w.Code == 429 || w.Header().Get("Retry-After") != "" {
+			t.Fatalf("request %d refused with %d", i, w.Code)
+		}
+		f.clk.Advance(50 * time.Millisecond)
+	}
+	for _, d := range f.reports() {
+		if core.WAFLevelRank(d.Level) > core.WAFLevelRank(top) {
+			top = d.Level
+		}
+	}
+	if top != core.WAFLevelObserve {
+		t.Fatalf("level = %q, want it watched", top)
+	}
+}
+
 // burst is enough varied refusals to get a client banned at once.
 func burst(f *detFixture, host, client string, hdr map[string]string) {
 	for i := range 60 {

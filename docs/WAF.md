@@ -575,7 +575,10 @@ One request gives one signal, the strongest, plus its route. The score is taken 
 60 minutes; the long windows need slightly more (110 % and 115 % of the threshold), the shortest
 less (90 %). Weak signals count only when the window holds at least 20 requests and at least
 `min_error_percent` (30) of them were refused, so a busy API client with a few errors scores
-nothing. No weak signal reaches the ban score alone, and a ban needs `min_signals` (2) kinds.
+nothing. **Weak signals alone only watch**, in any amount: twenty colleagues behind one address with
+an expired session look like that too. A limit or a ban needs 40 % of the limit score from the
+other signals (24 points at the defaults: three probe paths, or two CRS matches), and a ban needs
+`min_signals` (2) kinds.
 **`app` alone never bans**, whatever the settings: at least one signal must be the edge's own.
 
 Total request rate, the user agent and a single 4xx are never a reason. 5xx answers, CORS preflights,
@@ -606,8 +609,9 @@ fields keep their value):
 
 An office, a school or a mobile carrier can share one address. Requests that succeed do not protect
 it from strong signals: one person scanning from it can get it banned. Put such addresses in
-`allow_ips`, or stay in `observe`. An integration that keeps running over many routes with a dead key
-and also gets 404s looks like a scan; raise `min_signals` to 4 or `ban_score` to avoid that.
+`allow_ips`, or stay in `observe`. The other side of it: a walk over unknown routes that touches no
+probe path, no odd method and no CRS rule is watched and never refused by itself. Use a rate rule,
+or let the application report it.
 
 ### Events from the application
 
