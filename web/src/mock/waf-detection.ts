@@ -1,6 +1,8 @@
 // Mock of attack detection: the settings that travel with the WAF settings, detections and releases.
 // Addresses are documentation ranges only.
 import type { WAFSettings } from '@/lib/waf'
+import type { BlockProblem } from '@/lib/api'
+import type { WAFIPBlock } from '@/lib/waf-ip-blocks'
 import { WAF_APP_EVENTS, WAF_MAX_EVENT_KEYS, WAF_SIGNALS, banActive, type WAFDetection, type WAFEventKey, type WAFDetectionNode, type WAFDetectionPolicy } from '@/lib/waf-detection'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
@@ -37,7 +39,7 @@ export function detectionProblem(p: WAFDetectionPolicy): string {
 
 export function installWAFDetectionMock(
   on: (method: string, path: string, h: Handler) => void,
-  deps: { fail: Err; json: (body: unknown, status?: number) => Response; role: () => string; flag: (name: string, fallback: string) => string },
+  deps: { fail: Err; json: (body: unknown, status?: number) => Response; role: () => string; flag: (name: string, fallback: string) => string; admin: () => boolean },
 ) {
   const { fail, json, role, flag } = deps
   const now = Date.now()
@@ -61,6 +63,8 @@ export function installWAFDetectionMock(
   ]
   const of = (project: string) => (project === 'prj_shop' ? seeded : [])
   const nodes = (project: string): WAFDetectionNode[] => project !== 'prj_shop' ? [] : [{ node: 'node_tokyo1', state: 'ok' }, { node: 'node_tokyo2', state: 'unsupported' }]
+
+  installBlockMock(on, deps, () => seeded)
 
   let keys: (WAFEventKey & { project: string })[] = []
   const shown = ({ id, environment_id, created_by, created_at }: WAFEventKey): WAFEventKey => ({ id, environment_id, created_by, created_at })
@@ -111,4 +115,105 @@ export function applyDetection(old: WAFSettings, body: any, next: WAFSettings, r
     next[key].detection = merged
   }
   return null
+}
+
+// ---------- IP blocks ----------
+
+// The addresses the mock refuses to block, and the caller's own.
+const OWN_NODE = '198.51.100.250'
+const OWN_PROXY = '203.0.113.250'
+const SELF = '198.51.100.77'
+
+type Block = WAFIPBlock & { project: string }
+
+/** A public address or range, as [address, prefix length], or null. */
+function readBlock(value: string): [string, number] | null {
+  const [address = '', bits, extra] = value.trim().split('/')
+  const v6 = address.includes(':')
+  const size = v6 ? 128 : 32
+  const n = bits === undefined ? size : Number(bits)
+  if (extra !== undefined || !isIPOrRange(address) || !Number.isInteger(n) || n > size || n < (v6 ? 32 : 16)) return null
+  if (/^(10|127)\.|^192\.168\.|^(fd|fe80|::1$)/i.test(address)) return null
+  return [address, n]
+}
+
+const covers = (address: string, bits: number, ip: string) => address.includes(':') ? address === ip : bits === 32 ? address === ip
+  : address.split('.').slice(0, Math.floor(bits / 8)).join('.') === ip.split('.').slice(0, Math.floor(bits / 8)).join('.')
+
+function installBlockMock(
+  on: (method: string, path: string, h: Handler) => void,
+  { fail, json, role, admin, flag }: { fail: Err; json: (body: unknown, status?: number) => Response; role: () => string; flag: (name: string, fallback: string) => string; admin: () => boolean },
+  detections: () => WAFDetection[],
+) {
+  const now = Date.now()
+  const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString()
+  const entry = (n: number, p: Partial<Block>): Block => ({
+    id: `wib_${String(900 - n).padStart(3, '0')}`, project: 'prj_shop', project_id: 'prj_shop', scope: 'project', address: '203.0.113.66',
+    reason: '', created_by: 'usr_lin', created_at: at(-n - 1), blocked: 0, ...p,
+  })
+  let blocks: Block[] = flag('waf-blocks', 'seeded') === 'empty' ? [] : [
+    entry(0, { address: '203.0.113.66', reason: 'Credential stuffing on sign-in', expires_at: at(23 * 60), blocked: 1284, last_hit_at: at(-2), scope: 'environment', environment_id: 'env_shop_prod' }),
+    entry(40, { address: '2001:db8:77::/64', reason: 'Card testing', scope: 'organization', project_id: undefined, blocked: 96, last_hit_at: at(-55) }),
+    entry(3000, { address: '198.51.100.90', reason: 'Load test from a partner', expires_at: at(-2000), blocked: 12 }),
+    entry(5000, { address: '203.0.113.12', reason: 'Wrong office address', expires_at: at(1000), removed_at: at(-4900), removed_by: 'usr_lin' }),
+    entry(70, { project: '', project_id: undefined, scope: 'platform', address: '198.51.100.140', reason: 'Abuse report', expires_at: at(6 * 24 * 60), blocked: 40210, last_hit_at: at(-1) }),
+  ]
+  const nodes: WAFDetectionNode[] = [{ node: 'node_tokyo1', state: 'ok' }, { node: 'node_tokyo2', state: 'unsupported' }]
+  const active = (b: Block) => !b.removed_at && (!b.expires_at || Date.parse(b.expires_at) > Date.now())
+  const view = ({ project: _project, ...b }: Block): WAFIPBlock => b
+  const answer = (b: Block, status = 200) => json({ ...view(b), unsupported_nodes: ['node_tokyo2'] }, status)
+
+  const install = (base: string, project: (m: RegExpMatchArray) => string, guard: () => Response | null) => {
+    const id = (m: RegExpMatchArray) => m[m.length - 1]!
+    on('GET', base, (m, _b, url) => {
+      if (!admin() && !project(m)) return fail(403, 'forbidden', 'Platform admin required')
+      const q = url.searchParams, limit = Number(q.get('limit') || 50)
+      const all = blocks.filter((b) => b.project === project(m) && (q.get('active') !== '1' || active(b)) && (!q.get('before') || b.id < q.get('before')!))
+        .sort((a, b) => a.id < b.id ? 1 : -1)
+      return json({ items: all.slice(0, limit).map(view), ...(all.length > limit ? { next_before: all[limit - 1]!.id } : {}), nodes })
+    })
+    on('POST', base, (m, body) => {
+      const denied = guard()
+      if (denied) return denied
+      const owner = !project(m) || role() === 'owner'
+      if (body.scope === 'organization' && !owner) return fail(403, 'forbidden', 'only owners can block an address for the whole organization', 'scope')
+      if (body.permanent && !owner) return fail(403, 'forbidden', 'only owners can block an address permanently', 'permanent')
+      const parsed = readBlock(String(body.address ?? ''))
+      if (!parsed) return fail(422, 'invalid_argument', 'not an IP address or a range in CIDR notation: invalid argument', 'address')
+      const [address, bits] = parsed, problems: BlockProblem[] = []
+      if (covers(address, bits, OWN_PROXY)) problems.push({ kind: 'proxy', hard: true, value: `${OWN_PROXY}/32` })
+      if (covers(address, bits, OWN_NODE)) problems.push({ kind: 'node', hard: true })
+      const allowed = detections().length ? ['198.51.100.9'] : []
+      for (const ip of allowed) if (project(m) && body.scope !== 'organization' && covers(address, bits, ip)) problems.push({ kind: 'allow_list', hard: bits === 32, value: ip })
+      if (covers(address, bits, SELF)) problems.push({ kind: 'self', hard: false, value: SELF })
+      if (bits < (address.includes(':') ? 48 : 24)) problems.push({ kind: 'wide', hard: false })
+      const hard = problems.some((p) => p.hard)
+      if (hard || (problems.length && !body.confirm)) {
+        return json({ error: { code: hard ? 'ip_block_refused' : 'ip_block_confirm', message: 'read the warnings', field: 'address', problems } }, 409)
+      }
+      const full = bits === (address.includes(':') ? 128 : 32) ? address : `${address}/${bits}`
+      const scope = project(m) ? body.scope : 'platform'
+      if (blocks.some((b) => active(b) && b.address === full && b.scope === scope && b.project === project(m))) return fail(409, 'conflict', 'this address is blocked already in this scope')
+      const created = entry(0, {
+        id: `wib_${Date.now()}`, project: project(m), project_id: scope === 'project' || scope === 'environment' ? project(m) : undefined, scope,
+        environment_id: scope === 'environment' ? body.environment_id : undefined, address: full, reason: String(body.reason ?? '').trim(),
+        created_at: new Date().toISOString(), ...(body.permanent ? {} : { expires_at: new Date(Date.now() + (body.duration_minutes ?? 60) * 60_000).toISOString() }),
+      })
+      blocks = [created, ...blocks]
+      return answer(created, 201)
+    })
+    on('DELETE', `${base}/:block`, (m) => {
+      const denied = guard()
+      if (denied) return denied
+      const b = blocks.find((x) => x.id === id(m) && x.project === project(m))
+      if (!b) return fail(404, 'not_found', 'not found')
+      if (!active(b)) return fail(409, 'conflict', 'this block is no longer in force')
+      if (b.scope === 'organization' && role() !== 'owner') return fail(403, 'forbidden', 'only owners can lift a block of the whole organization')
+      b.removed_at = new Date().toISOString()
+      b.removed_by = 'usr_lin'
+      return answer(b)
+    })
+  }
+  install('/orgs/:org/projects/:project/waf/ip-blocks', (m) => m[2]!, () => role() === 'viewer' ? fail(403, 'forbidden', 'member role required') : null)
+  install('/platform/waf/ip-blocks', () => '', () => admin() ? null : fail(403, 'forbidden', 'Platform admin required'))
 }

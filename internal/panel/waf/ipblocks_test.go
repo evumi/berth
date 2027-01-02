@@ -188,8 +188,8 @@ func TestCheckBlock(t *testing.T) {
 	for address, want := range map[string][]string{
 		badClient:         nil,
 		"203.0.113.0/24":  {"allow_list"},
-		"203.0.113.9":     {"allow_list!"},
-		"192.0.2.7":       {"allow_list!"},
+		"203.0.113.9":     {"allow_list"},
+		"192.0.2.7":       {"allow_list"},
 		"203.0.114.5":     {"self"},
 		"203.0.0.0/16":    {"allow_list", "self", "wide"},
 		"198.51.100.0/24": {"node!"},
@@ -213,6 +213,41 @@ func TestCheckBlock(t *testing.T) {
 			t.Errorf("%s: %v, want %v", address, got, want)
 		}
 	}
+}
+
+// A project's block that only one kind of environment allows still works for the other.
+func TestCheckBlockAllowLists(t *testing.T) {
+	w := newWorld(t, "n1")
+	env := inProject("app", "203.0.113.9")
+	env.Scope, env.EnvironmentID = core.WAFBanEnvironment, w.env("org_a", "app")
+	whole := inProject("app", "203.0.113.9")
+	check := func(b core.WAFIPBlock, want ...bool) {
+		t.Helper()
+		b.OrgID = "org_a"
+		ps, err := w.m.CheckBlock(w.ctx, &b, netip.Addr{})
+		w.check(err)
+		if len(ps) != len(want) || len(want) > 0 && (ps[0].Kind != "allow_list" || ps[0].Hard != want[0]) {
+			t.Errorf("%s: %+v, want hard %v", b.Scope, ps, want)
+		}
+	}
+	allow := func(production, previews []string) {
+		_, err := w.db.Org("org_a").UpdateWAFSettings(w.ctx, "prj_app", func(s *core.WAFSettings) error {
+			a, b := core.DefaultWAFDetection(), core.DefaultWAFDetection()
+			a.AllowIPs, b.AllowIPs = production, previews
+			s.Production.Detection, s.Previews.Detection = &a, &b
+			return nil
+		})
+		w.check(err)
+	}
+	list := []string{"203.0.113.9"}
+	allow(nil, list)
+	check(whole, false)
+	check(env)
+	allow(list, nil)
+	check(whole, false)
+	check(env, true)
+	allow(list, list)
+	check(whole, true)
 }
 
 // A domain that nothing else puts behind the edge has to go through it while a block covers it.

@@ -263,6 +263,7 @@ import {
   readCSRFCookie,
   readCookie,
   type ApiErrorReason,
+  type BlockProblem,
   type ErrorCode,
 } from './http'
 
@@ -275,6 +276,7 @@ export {
   readCookie,
   type ErrorCode,
 }
+export type { BlockProblem }
 
 const MOCK = import.meta.env.VITE_MOCK === '1'
 
@@ -392,7 +394,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   const seconds = header === null ? NaN : /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000)
   const retryAfter = Number.isFinite(seconds) ? Math.max(0, seconds) : undefined
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string; candidates?: string[]; conflicts?: PlacementConflict[]; reason?: ApiErrorReason } }
+    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string; candidates?: string[]; conflicts?: PlacementConflict[]; reason?: ApiErrorReason; problems?: BlockProblem[] } }
     if (body?.error) {
       const code = body.error.code && KNOWN_CODES.has(body.error.code) ? (body.error.code as ErrorCode) : fallback
       return new ApiError(
@@ -405,6 +407,7 @@ async function toApiError(res: Response): Promise<ApiError> {
         body.error.candidates,
         Array.isArray(body.error.conflicts) ? body.error.conflicts : undefined,
         body.error.reason?.code ? body.error.reason : undefined,
+        Array.isArray(body.error.problems) ? body.error.problems : undefined,
       )
     }
   } catch {

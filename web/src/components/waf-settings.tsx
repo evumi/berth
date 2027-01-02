@@ -21,6 +21,7 @@ import { Field, Input, NativeSelect } from './ui/input'
 import { Callout, Skeleton, toast } from './ui/feedback'
 import { WAFRules } from './waf-rules'
 import { WAFDetectionPanel } from './waf-detection'
+import { PlatformBlocks } from './waf-ip-blocks'
 import { ColdArchivePanel } from './cold-archive-panel'
 import { isCustomRuleCode } from '@/lib/waf-rules'
 
@@ -65,9 +66,9 @@ function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: n
       <Input id={`waf-${key}`} type="number" inputMode="numeric" min={min} max={max} step={1} aria-invalid={bad || undefined} value={raw[key] ?? String(draft[key])} onChange={e => { const s = e.target.value; setRaw(r => ({ ...r, [key]: s })); patch({ [key]: s.trim() === '' ? NaN : Number(s) }) }} />
     </Field>
   }
-  const [tab, setTab] = React.useState<'overview' | 'logs' | 'settings'>(view.settings.enabled ? 'overview' : 'settings')
+  const [tab, setTab] = React.useState<'overview' | 'logs' | 'blocks' | 'settings'>(view.settings.enabled ? 'overview' : 'settings')
   return <div className="flex flex-col gap-5">
-    <Segmented aria-label={t.views.label} value={tab} onChange={setTab} className="self-start" options={[{ value: 'overview', label: t.views.overview }, { value: 'logs', label: t.views.logs }, { value: 'settings', label: t.views.settings }]} />
+    <Segmented aria-label={t.views.label} value={tab} onChange={setTab} className="self-start" options={[{ value: 'overview', label: t.views.overview }, { value: 'logs', label: t.views.logs }, { value: 'blocks', label: T.extensions.waf.detection.blocks.platformTab }, { value: 'settings', label: t.views.settings }]} />
     {tab === 'overview' && <>
     <WAFOverview view={view} updatedAt={updatedAt} />
     {view.pow_stats && (view.pow_stats.issued > 0 || view.pow_stats.blocked_non_browser > 0 || view.pow_stats.auto_triggered > 0) && (
@@ -93,6 +94,7 @@ function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: n
     </Card>
     </>}
     {tab === 'logs' && <PlatformWAFLogs />}
+    {tab === 'blocks' && <PlatformBlocks />}
     {tab === 'settings' && <form noValidate onSubmit={e => { e.preventDefault(); if (invalid.length) { toast(t.fixErrors, 'info'); document.getElementById(`waf-${invalid[0]}`)?.focus(); return } save.mutate() }}>
       <Card>
         <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={t.description} />

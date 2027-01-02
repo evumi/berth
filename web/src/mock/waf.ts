@@ -179,5 +179,5 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
   list.splice(i,1);return new Response(null,{status:204})})
  on('GET','/orgs/:org/projects/:project/waf/events',m=>json({items:events(m[2]!),next:''}))
  on('GET','/orgs/:org/projects/:project/waf/stats',m=>{const e=events(m[2]!);return json({total:e.length,blocked:e.filter(x=>x.action==='block').length,logged:e.filter(x=>x.action==='log').length,blocked_requests:e.filter(x=>x.action==='block').reduce((n,x)=>n+(x.count??1),0),logged_requests:e.filter(x=>x.action==='log').reduce((n,x)=>n+(x.count??1),0)})})
- installWAFDetectionMock(on, { fail, json, role: () => opts.role?.() ?? 'owner', flag })
+ installWAFDetectionMock(on, { fail, json, role: () => opts.role?.() ?? 'owner', flag, admin: () => opts.admin?.() ?? true })
 }

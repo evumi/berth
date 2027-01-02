@@ -151,16 +151,26 @@ func (m *Manager) CheckBlock(ctx context.Context, b *core.WAFIPBlock, self netip
 		}
 	}
 	if b.OrgID != "" {
-		list, err := m.allowLists(ctx, b)
+		lists, err := m.allowLists(ctx, b)
 		if err != nil {
 			return nil, err
 		}
-		for _, s := range list {
-			if x, err := core.ParseIPOrPrefix(s); err == nil && x.Overlaps(p) {
-				// All of it allowed: the block would do nothing.
-				out = append(out, BlockProblem{Kind: "allow_list", Hard: x.Bits() <= p.Bits(), Value: s})
-				break
+		// Allowed as a whole everywhere the block is for, it would do nothing.
+		value, whole := "", len(lists) > 0
+		for _, list := range lists {
+			covered := false
+			for _, s := range list {
+				if x, err := core.ParseIPOrPrefix(s); err == nil && x.Overlaps(p) {
+					if value == "" {
+						value = s
+					}
+					covered = covered || x.Bits() <= p.Bits()
+				}
 			}
+			whole = whole && covered
+		}
+		if value != "" {
+			out = append(out, BlockProblem{Kind: "allow_list", Hard: whole, Value: value})
 		}
 	}
 	if self.IsValid() && p.Contains(self.Unmap()) {
@@ -174,7 +184,7 @@ func (m *Manager) CheckBlock(ctx context.Context, b *core.WAFIPBlock, self netip
 
 // allowLists are the allow lists of the environments b is for. An organization's block passes
 // over those of its projects: they open it again for themselves.
-func (m *Manager) allowLists(ctx context.Context, b *core.WAFIPBlock) ([]string, error) {
+func (m *Manager) allowLists(ctx context.Context, b *core.WAFIPBlock) ([][]string, error) {
 	if b.ProjectID == "" {
 		return nil, nil
 	}
@@ -184,13 +194,13 @@ func (m *Manager) allowLists(ctx context.Context, b *core.WAFIPBlock) ([]string,
 		return nil, err
 	}
 	if b.EnvironmentID == "" {
-		return s.Production.Detection.Normalized().AllowIPs, nil
+		return [][]string{s.Production.Detection.Normalized().AllowIPs, s.Previews.Detection.Normalized().AllowIPs}, nil
 	}
 	env, err := os.Environment(ctx, b.EnvironmentID)
 	if err != nil {
 		return nil, err
 	}
-	return detectionPolicy(s, env.Kind).AllowIPs, nil
+	return [][]string{detectionPolicy(s, env.Kind).AllowIPs}, nil
 }
 
 // AddBlock stores an entry and tells the nodes. nodes are their states afterwards.

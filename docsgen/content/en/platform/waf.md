@@ -1,12 +1,14 @@
 ---
 nav: Firewall
-summary: Stop attacks before they reach your program with built-in attack rules, your own rules, attack mode, attack detection and temporary bans, and what to do when a real visitor is blocked
+summary: Stop attacks before they reach your program with built-in attack rules, your own rules, IP blocks, attack mode, attack detection and temporary bans, and what to do when a real visitor is blocked
 ---
 # Firewall
 
 The firewall stands in front of your site. A request passes through it before it reaches your program.
 
 **When you first turn it on, it refuses nothing.** It only records what it would have stopped. Once you have read the records and found no mistakes, you switch it to blocking, and only then does it act.
+
+There is one exception: an [IP you block yourself](#ip-blocks) is refused at once, with no mode to switch.
 
 ## What a request passes through {#order}
 
@@ -17,6 +19,8 @@ title: The order in which the firewall handles a request
 start: A visitor sends a request
 step: Is this domain served here
   exit: Not configured -> 404
+step: Block list | Addresses you blocked yourself
+  exit: On the list -> 403
 step: Preview protection | Only protected previews check this
   exit: Not signed in and no share link -> Not let in
 step: Attack detection | What this visitor did lately
@@ -34,7 +38,7 @@ end: Your program handles the request
 note: What your program answers, such as 404 or 401, counts towards the visitor's score
 ```
 
-The 403 and 429 above happen only when that feature is set to block or enforce.
+The 403 and 429 above happen only when that feature is set to block or enforce. The block list is the exception: it returns 403 as soon as an address is added.
 
 ## The parts {#parts}
 
@@ -42,6 +46,7 @@ The 403 and 429 above happen only when that feature is set to block or enforce.
 |---|---|---|---|
 | [Attack rules](#setup) | Attacks inside one request, such as SQL injection and cross-site scripting | Yes | Off. Records only once on |
 | [Custom rules](#rules) | Paths, IPs, countries and request rates you choose | Yes | No rules |
+| [IP blocks](#ip-blocks) | Addresses you have decided to keep out | No | Empty list |
 | [Attack mode](#attack-mode) | A flood of bots | No | Off |
 | [Attack detection](#detection) | What one visitor does over time | No | Observe (records only) |
 | [App events](#app-events) | Things only your program knows, such as sign-up abuse | No | No key |
@@ -97,15 +102,56 @@ Useful presets:
 | WordPress probes | Safe to turn on if you do not use WordPress |
 | Login rate limit | One IP may submit a sign-in at most 10 times a minute |
 | Admin allowlist | Only listed IPs reach the admin pages. A mistake locks you out |
-| IP denylist | Blocks the IPs or ranges you list |
+| IP denylist | Matches the IPs or ranges you list. It blocks only in **Block** mode |
 
 **Good to know:**
 
 - A **Block** rule acts only in an environment whose mode is **Block**. Elsewhere it records.
+- To keep an address out right now, do not use **IP denylist**. [Block the IP](#ip-blocks).
 - Country conditions need the [Geographic routing](/docs/platform/geo-routing) plugin, or they never match.
 - Each ingress server counts rates on its own. With 3 ingress servers a visitor may reach up to 3 times the limit.
 - People in one office or behind one mobile carrier share an IP, and so share a count.
 - A project holds up to 50 rules. They are checked in list order.
+
+## Block an IP {#ip-blocks}
+
+When you know an address is attacking you, block it. Every ingress server returns 403 at once. It does not depend on the firewall or detection mode, needs no plugin and no redeploy.
+
+1. Open the project's **Firewall → Attack detection**.
+2. Select **Block IP**.
+3. Under **Address or range**, enter a public IP or a range. For a single IPv6 address you can select **Block the whole /64 instead**, because one person usually has the whole /64.
+4. Choose the **Scope** and **Duration**. The **Reason** is for your colleagues.
+5. Select **Block**. If a warning appears, read it before you select **Block anyway**.
+
+Open an entry under **Recent detections** and select **Block this IP** to fill the form in.
+
+**How long:** 1 hour by default. Choose 15 minutes, 1 hour, 24 hours, custom (up to 366 days) or permanent. A temporary block ends by itself.
+
+**Scope:** one environment (**Environment**), the **Whole project** or the **Whole organization**. Only an organization owner can block for the whole organization or permanently. A platform administrator can also block under **Plugins → Firewall → Blocked IPs**, which covers every domain of every organization.
+
+**Addresses it refuses to block:**
+
+| Address | Why |
+|---|---|
+| Private, shared and special addresses | They are proxies, the network between your servers, or Berth itself |
+| The public address of a Berth server | Your servers need to reach each other |
+| A trusted proxy range | Every visitor behind that proxy would be shut out |
+| An address wholly on the allow list | The block would do nothing. Remove it from the allow list first |
+| A range too wide (IPv4 wider than /16, IPv6 wider than /32) | It would shut out too many people |
+
+For a fairly wide range, one that is partly on the allow list, or one with your own address in it, you get a warning and decide.
+
+**The allow list wins:** **Allowed IPs** in the detection settings still get in despite your block. A platform block is the exception: no allow list overrides it.
+
+**To lift a block:** select **Release** under **Active bans**. Manual blocks and automatic bans share this list. Select a row to see who added it, when, and how much it refused. Ended ones are under **Show ended manual blocks**.
+
+> Offices, schools and mobile carriers often put hundreds of people behind one IP. Think before you block it.
+
+**What it does not cover:**
+
+- WebSocket and SSE connections that are already open are not cut. New connections are refused.
+- Requests that do not pass the edge, such as public TCP ports.
+- Servers whose agent is too old. The page names them.
 
 ## Attack mode {#attack-mode}
 
@@ -252,6 +298,8 @@ Rate limits, bans and countries all depend on the visitor's IP.
 | What you see | What to do |
 |---|---|
 | "A platform administrator hasn't enabled the WAF yet" | Ask them to do the first part of [Turn on basic protection](#setup) |
+| You want to stop an attacking address right now | [Block the IP](#ip-blocks). No mode has to change |
+| One visitor cannot open the site at all and always gets 403 | Find the address under **Attack detection → Active bans** and select **Release**. If it is not there, ask a platform administrator to check the platform block list |
 | **Block** is greyed out | A platform administrator must turn on **Let projects turn on blocking** |
 | A real visitor sees 403 | Ask for the request ID on the page, filter **Events** by it and exclude that rule. If there is no event, find the address under **Attack detection**, **Release** it and add it to the allow list |
 | Every `PUT` and `DELETE` gets 403 | Turn on **Allow PUT/PATCH/DELETE and common API bodies** |
@@ -289,4 +337,4 @@ Most points one behaviour can add: 80 for attack patterns, scanner paths and app
 - Events are kept for 7 days by default. They hold the rule number, time, host, method, IP and request ID, never paths or content.
 - Reports go to `POST /_berth/security-events`, at most 50 events and 16 KB at a time, signed in the `Berth-Signature` header. Each key may send 20 events a second.
 
-**Command line:** [waf get](/docs/commands/waf-get), [waf set](/docs/commands/waf-set), [waf events](/docs/commands/waf-events), [waf rule-add](/docs/commands/waf-rule-add), [waf presets](/docs/commands/waf-presets), [waf detections](/docs/commands/waf-detections), [waf release](/docs/commands/waf-release), [waf event-key-create](/docs/commands/waf-event-key-create). The platform switch is [platform waf-set](/docs/commands/platform-waf-set).
+**Command line:** [waf get](/docs/commands/waf-get), [waf set](/docs/commands/waf-set), [waf events](/docs/commands/waf-events), [waf rule-add](/docs/commands/waf-rule-add), [waf presets](/docs/commands/waf-presets), [waf detections](/docs/commands/waf-detections), [waf release](/docs/commands/waf-release), [waf ip-blocks](/docs/commands/waf-ip-blocks), [waf ip-block](/docs/commands/waf-ip-block), [waf ip-unblock](/docs/commands/waf-ip-unblock), [waf event-key-create](/docs/commands/waf-event-key-create). The platform switch is [platform waf-set](/docs/commands/platform-waf-set).

@@ -39,6 +39,8 @@ export type ErrorCode =
   | 'bad_code'
   | 'two_factor_required'
   | 'data_migration_required'
+  | 'ip_block_confirm'
+  | 'ip_block_refused'
   | 'release_frozen'
   | 'pitr_unsupported'
   | 'pitr_unavailable'
@@ -82,6 +84,8 @@ export const KNOWN_CODES = new Set<string>([
   'database_permission',
   'query_timeout',
   'data_migration_required',
+  'ip_block_confirm',
+  'ip_block_refused',
   'release_frozen',
   'pitr_unsupported',
   'pitr_unavailable',
@@ -109,6 +113,8 @@ export const STATUS_CODES: Record<number, ErrorCode> = {
 /** Why a request was refused, as a code the page can translate (docs/API.md "Mesh"). */
 export interface ApiErrorReason { code: string; message: string; params?: Record<string, string> }
 
+export interface BlockProblem { kind: 'proxy' | 'node' | 'allow_list' | 'self' | 'wide'; hard: boolean; value?: string }
+
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
 export class ApiError extends Error {
   readonly status: number
@@ -123,6 +129,8 @@ export class ApiError extends Error {
   readonly conflicts?: PlacementConflict[]
   /** Mesh routes only. */
   readonly reason?: ApiErrorReason
+  /** `ip_block_confirm` and `ip_block_refused` only: why the address should or cannot be blocked. */
+  readonly problems?: BlockProblem[]
   constructor(
     status: number,
     code: ErrorCode,
@@ -133,6 +141,7 @@ export class ApiError extends Error {
     candidates?: string[],
     conflicts?: PlacementConflict[],
     reason?: ApiErrorReason,
+    problems?: BlockProblem[],
   ) {
     super(message)
     this.name = 'ApiError'
@@ -144,6 +153,7 @@ export class ApiError extends Error {
     this.candidates = candidates
     this.conflicts = conflicts
     this.reason = reason
+    this.problems = problems
   }
 }
 
