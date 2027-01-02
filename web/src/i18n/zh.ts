@@ -2994,6 +2994,9 @@ export const zh = {
     rotated: '已轮换。记得在 10 分钟内重新部署服务。',
   },
   databaseData: {
+  "database": "数据库",
+  "databaseUpdate": "更新节点 agent 后可选择数据库。",
+  "databaseDefault": "使用默认数据库",
   "title": "数据",
   "hint": "只读浏览数据库内容，每页最多 50 行（Redis 使用游标扫描）。查询 10 秒超时，结果最大 512 KiB。数据可能随应用写入变化。",
   "open": "读取数据",

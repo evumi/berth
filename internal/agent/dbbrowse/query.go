@@ -78,7 +78,7 @@ func queryErrorCode(err error) string {
 			return "syntax_error"
 		case 1044, 1045, 1142, 1143, 1227:
 			return "permission_denied"
-		case 1146, 1054, 1305, 1109, 1051, 1046:
+		case 1146, 1054, 1305, 1109, 1051, 1046, 1049:
 			return "query_error"
 		case 3024, 1205:
 			return "timeout"
@@ -126,6 +126,9 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 		if k, x, ok := strings.Cut(v, "="); ok {
 			env[k] = x
 		}
+	}
+	if q.GetKind() != "postgres" && q.GetKind() != "mysql" && q.GetDatabase() != "" || selectDatabase(q.GetKind(), q.GetDatabase(), env) != nil {
+		return fail("invalid")
 	}
 	out := &QueryResult{DatabaseQueryResult: core.DatabaseQueryResult{Columns: []string{}, Rows: [][]*string{}, Mode: "read"}}
 	if q.GetWrite() {
@@ -395,7 +398,7 @@ func (r *Runner) queryPostgresRead(ctx context.Context, addr string, env map[str
 		}
 		clean, err := execPostgresOnConn(ctx, conn, q, out)
 		if err == nil && clean {
-			r.putPGReadConn(key, conn, wire)
+			r.keepPGReadConn(q.GetDatabase(), key, conn, wire)
 			return nil
 		}
 		closePGConn(conn)

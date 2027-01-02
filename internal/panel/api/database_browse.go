@@ -50,6 +50,7 @@ func (s *server) runDatabaseBrowse(ctx context.Context, w http.ResponseWriter, r
 		Schema     string `json:"schema"`
 		Offset     int    `json:"offset"`
 		Cursor     string `json:"cursor"`
+		Database   string `json:"database"`
 	}
 	if err := decode(w, r, &body, 4096); err != nil {
 		s.writeError(w, r, err)
@@ -75,7 +76,11 @@ func (s *server) runDatabaseBrowse(ctx context.Context, w http.ResponseWriter, r
 		s.writeError(w, r, unavailable("running database instance"))
 		return
 	}
-	req := &agentpb.DatabaseBrowse{ContainerId: inst.ContainerID, InstanceId: inst.ID, OrgId: os.OrgID(), ServiceId: svc.ID, EnvironmentId: env.ID, Kind: svc.Source.DatabaseKind, Collection: body.Collection, Schema: body.Schema, Offset: int32(body.Offset), Cursor: body.Cursor}
+	if err := s.checkDatabaseName(ctx, r, os, svc, inst.NodeID, body.Database, false); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	req := &agentpb.DatabaseBrowse{ContainerId: inst.ContainerID, InstanceId: inst.ID, OrgId: os.OrgID(), ServiceId: svc.ID, EnvironmentId: env.ID, Kind: svc.Source.DatabaseKind, Collection: body.Collection, Schema: body.Schema, Offset: int32(body.Offset), Cursor: body.Cursor, Database: body.Database}
 	if req.Kind == "libsql" {
 		if s.d.P2.Databases == nil {
 			s.writeError(w, r, unavailable("database credentials"))
@@ -88,7 +93,7 @@ func (s *server) runDatabaseBrowse(ctx context.Context, w http.ResponseWriter, r
 		}
 		req.Token = token
 	}
-	if err := audit.Record(ctx, os, s.user(r).ID, "database.browsed", "service:"+svc.ID, map[string]any{"environment_id": env.ID}); err != nil {
+	if err := audit.Record(ctx, os, s.user(r).ID, "database.browsed", "service:"+svc.ID, databaseAuditMeta(map[string]any{"environment_id": env.ID}, body.Database)); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

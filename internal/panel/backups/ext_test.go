@@ -707,6 +707,22 @@ func TestRestoreRedisFailsClosedOnNodeMismatch(t *testing.T) {
 	}
 	_ = e.ms.Org(e.org).CreateBackup(ctx, bak)
 
+	// Another project once had index 1 of the source.
+	other := &core.Project{Slug: "other", Name: "Other"}
+	if _, err := e.ms.Org(e.org).CreateProject(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	app := &core.Service{ProjectID: other.ID, Slug: "app", Name: "app", Source: core.Source{Type: core.SourceImage, Image: "a:1"}}
+	if err := e.ms.Org(e.org).CreateService(ctx, app); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ms.Org(e.org).ShareDatabase(ctx, &store.SharedDatabase{ServiceID: db.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ms.Org(e.org).AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: app.ID, RedisDB: 1}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Simulate orchestrator mistakenly placing the restored Redis on node2 instead of pinned node1.
 	e.m.cfg.Kick = func() {
 		svcs, _ := e.ms.Org(e.org).Services(ctx, e.project.ID)
@@ -732,6 +748,9 @@ func TestRestoreRedisFailsClosedOnNodeMismatch(t *testing.T) {
 	final, err := e.m.GetBackupRestore(ctx, e.org, db.ID, bak.ID, res.ID)
 	if err != nil || final.Status != store.BackupRestoreFailed || !strings.Contains(final.Error, "instead of pinned node") {
 		t.Fatalf("expected fail-closed node mismatch error, got %+v (err=%v)", final, err)
+	}
+	if got, err := e.ms.Org(e.org).ForeignRedisIndexes(ctx, final.TargetServiceID); err != nil || got[1] != other.ID {
+		t.Fatalf("the restored copy lost the owner of index 1: %v %v", got, err)
 	}
 }
 

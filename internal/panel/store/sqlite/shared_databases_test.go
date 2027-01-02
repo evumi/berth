@@ -132,5 +132,45 @@ func TestSharedDatabases(t *testing.T) {
 	}
 }
 
+// The keys of a Redis index stay after unlinking, so its owner must outlive the link, the
+// application and the share. An index of the database's own project is never recorded.
+func TestForeignRedisIndexOutlivesTheLink(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 1)
+	os := db.Org(g.org.ID)
+	rd := newDBService(t, os, g.project.ID, "cache")
+	other := &core.Project{Slug: "other", Name: "Other"}
+	_, err := os.CreateProject(ctx, other)
+	must(t, err)
+	api := &core.Service{ProjectID: other.ID, Slug: "api", Name: "api", Port: 8080, Source: core.Source{Type: core.SourceImage, Image: "nginx"}}
+	api.Defaults()
+	must(t, os.CreateService(ctx, api))
+	must(t, os.ShareDatabase(ctx, &store.SharedDatabase{ServiceID: rd.ID}))
+	must(t, linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: rd.ID, ServiceID: api.ID, RedisDB: 3})))
+	must(t, linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: rd.ID, ServiceID: g.service.ID, RedisDB: 4})))
+	must(t, os.DeleteServiceLink(ctx, rd.ID, api.ID))
+	must(t, os.DeleteService(ctx, api.ID))
+	must(t, os.UnshareDatabase(ctx, rd.ID))
+	got, err := os.ForeignRedisIndexes(ctx, rd.ID)
+	must(t, err)
+	if len(got) != 1 || got[3] != other.ID {
+		t.Fatalf("foreign indexes = %v", got)
+	}
+	// A copy restored from a backup holds the same keys.
+	restored := newDBService(t, os, g.project.ID, "cache-restored")
+	must(t, os.CopyForeignRedisIndexes(ctx, rd.ID, restored.ID))
+	if got, err := os.ForeignRedisIndexes(ctx, restored.ID); err != nil || len(got) != 1 || got[3] != other.ID {
+		t.Fatalf("copied indexes = %v %v", got, err)
+	}
+	// Given to this project's own application, the index stays this project's after unlinking.
+	must(t, os.DeleteServiceLink(ctx, rd.ID, g.service.ID))
+	must(t, linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: rd.ID, ServiceID: g.service.ID, RedisDB: 3})))
+	must(t, os.DeleteServiceLink(ctx, rd.ID, g.service.ID))
+	if got, err := os.ForeignRedisIndexes(ctx, rd.ID); err != nil || got[3] != g.project.ID {
+		t.Fatalf("reassigned index = %v %v", got, err)
+	}
+}
+
 // linkErr drops AddServiceLink's added result where a test checks only the error.
 func linkErr(_ bool, err error) error { return err }

@@ -5283,5 +5283,12 @@ on('POST', '/orgs/:org/services/:service/query', async (m, b, url) => {
 on('POST','/orgs/:org/services/:service/data',(m,b)=>{
  if(roleOverride==='viewer')return err(403,'forbidden','Member required')
  const svc=F.services.find(s=>s.id===m[2]);if(!svc||svc.source.type!=='database')return err(404,'not_found','Database not found')
- return json(200,b.collection?{columns:['id','title'],rows:[['1','Example record']],more:false,objects:false}:{columns:['schema','name'],rows:[['public','posts']],more:false,objects:true})
+ return json(200,b.collection?{columns:['id','title'],rows:[['1','Example record']],more:false,objects:false}:{columns:['schema','name'],rows:[['public',b.database==='ttt_backup'?'backup_jobs':'posts']],more:false,objects:true})
+})
+on('GET', '/orgs/:org/services/:service/data/databases', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'Member required')
+  const svc = F.services.find((s) => s.id === m[2] && s.org_id === m[1])
+  if (!svc || svc.source.type !== 'database') return err(404, 'not_found', 'Database not found')
+  if (svc.source.database_kind === 'redis') return json(200, { databases: ['0', '2'], default: '0', supported: true, more: false })
+  return json(200, { databases: ['app', 'postgres', 'ttt_backup'], default: 'app', supported: true, more: false })
 })

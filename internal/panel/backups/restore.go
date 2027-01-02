@@ -277,6 +277,12 @@ func (m *Manager) RestoreDatabase(ctx context.Context, orgID, serviceID, backupI
 			return err
 		}
 		tos := tx.Org(orgID)
+		if ns.Source.DatabaseKind == "redis" {
+			// The copy holds the keys of the source's other projects too.
+			if err := tos.CopyForeignRedisIndexes(ctx, svc.ID, ns.ID); err != nil {
+				return err
+			}
+		}
 		if targetNodeID != "" {
 			if err := tos.SetVolumeNode(ctx, ns.ID, targetEnv.ID, targetNodeID); err != nil {
 				return err

@@ -216,7 +216,7 @@ func testDockerSQLQuery(t *testing.T, kind, imageEnv, portName string, env []str
 		// validator's allowlist and exercises the driver's actual result path.
 		run(t, fmt.Sprintf("UPDATE query_fixture SET label = REPEAT('x', %d) WHERE id = 1", maxOutput), true)
 		got, err := runner.Query(ctx, request("SELECT label FROM query_fixture WHERE id = 1", false))
-		if err != nil || got == nil || got.ErrorCode != "query_failed" || len(got.Json) != 0 {
+		if err != nil || got == nil || got.ErrorCode != "result_too_large" || len(got.Json) != 0 {
 			t.Fatalf("oversized result was not rejected: %v %v", got, err)
 		}
 		assertDockerQueryRows(t, run(t, "SELECT id FROM query_fixture WHERE id = 1", false), []string{"id"}, [][]*string{{new("1")}})

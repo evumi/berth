@@ -578,7 +578,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			InstanceProxies: hello.GetInstanceProxies(), DuckDBWriterCheck: hello.GetDuckdbWriterCheck(),
 			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls(),
 			DBForwarderOffReason: hello.GetDbForwarderOffReason(), DatabaseImport: hello.GetDatabaseImport(), DBIngress: hello.GetDbIngress(),
-			DatabasePitr: hello.GetDatabasePitr(), DBReadRoutes: hello.GetDbReadRoutes(), DBWriteRoute: hello.GetDbWriteRoute(), RegionalCells: hello.GetRegionalCells(),
+			DatabasePitr: hello.GetDatabasePitr(), DBReadRoutes: hello.GetDbReadRoutes(), DBWriteRoute: hello.GetDbWriteRoute(), DBSelect: hello.GetDbSelect(), RegionalCells: hello.GetRegionalCells(),
 			PublicUDP: hello.GetPublicUdp(), PublicTCPForwarder: hello.GetPublicTcpForwarder(), PublicTCPProxyProtocol: hello.GetPublicTcpProxyProtocol(),
 			Sandboxes: hello.GetSandboxes(), SandboxEgressIsolation: hello.GetSandboxEgressIsolation(), Runsc: hello.GetRunsc(),
 			SandboxCheckpoint: hello.GetSandboxCheckpoint(), SandboxStartup: hello.GetSandboxStartup(), CPUSignature: hello.GetCpuSignature(), SandboxDataPort: int(hello.GetSandboxDataPort()),

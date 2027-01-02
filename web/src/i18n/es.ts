@@ -3018,6 +3018,9 @@ export const es: Messages = {
     rotated: 'Rotado. Vuelve a desplegar los servicios en los próximos 10 minutos.',
   },
   databaseData: {
+  "database": "Base de datos",
+  "databaseUpdate": "Actualiza el agente del nodo para elegir una base de datos.",
+  "databaseDefault": "Usar la base de datos predeterminada",
   "title": "Datos",
   "hint": "Exploración de base de datos de solo lectura. Hasta 50 filas por página (Redis usa escaneos con cursor), con un tiempo de espera de 10 segundos y un límite de resultados de 512 KiB. Los datos pueden cambiar mientras la aplicación escribe.",
   "open": "Leer datos",

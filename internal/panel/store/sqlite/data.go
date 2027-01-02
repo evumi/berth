@@ -242,9 +242,52 @@ func (s *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) (bo
 		}
 		n, err := res.RowsAffected()
 		added = n > 0
-		return err
+		if err != nil || !added || l.RedisDB <= 0 {
+			return err
+		}
+		if db.ProjectID == svc.ProjectID {
+			// An index another project once had is this project's from now on.
+			_, err = x.d.q.ExecContext(ctx, `UPDATE foreign_redis_indexes SET project_id = ? WHERE org_id = ? AND database_id = ? AND redis_db = ?`,
+				svc.ProjectID, x.org, db.ID, l.RedisDB)
+			return mapErr(err, "redis index")
+		}
+		_, err = x.d.q.ExecContext(ctx, `INSERT INTO foreign_redis_indexes(org_id, database_id, redis_db, project_id) VALUES (?,?,?,?)
+			ON CONFLICT(database_id, redis_db) DO UPDATE SET project_id = excluded.project_id`, x.org, db.ID, l.RedisDB, svc.ProjectID)
+		return mapErr(err, "redis index")
 	})
 	return added, err
+}
+
+func (s *orgStore) CopyForeignRedisIndexes(ctx context.Context, fromID, toID string) error {
+	return s.tx(ctx, func(x *orgStore) error {
+		for _, id := range []string{fromID, toID} {
+			if _, err := x.Service(ctx, id); err != nil {
+				return err
+			}
+		}
+		_, err := x.d.q.ExecContext(ctx, `INSERT INTO foreign_redis_indexes(org_id, database_id, redis_db, project_id)
+			SELECT org_id, ?, redis_db, project_id FROM foreign_redis_indexes WHERE org_id = ? AND database_id = ?
+			ON CONFLICT(database_id, redis_db) DO NOTHING`, toID, x.org, fromID)
+		return mapErr(err, "redis index")
+	})
+}
+
+func (s *orgStore) ForeignRedisIndexes(ctx context.Context, databaseID string) (map[int]string, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT redis_db, project_id FROM foreign_redis_indexes WHERE org_id = ? AND database_id = ?`, s.org, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int]string{}
+	for rows.Next() {
+		var index int
+		var project string
+		if err := rows.Scan(&index, &project); err != nil {
+			return nil, err
+		}
+		out[index] = project
+	}
+	return out, rows.Err()
 }
 
 func (s *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store.ServiceLink, error) {

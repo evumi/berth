@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { ArrowLeft, Database, RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
 import type { DatabaseRows } from '@/lib/types'
@@ -11,10 +11,18 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody } from '@/components/ui/card'
 import { Callout, EmptyState } from '@/components/ui/feedback'
 import { DataTable } from '@/components/ui/data-table'
-import { DatabaseWorkbench } from '@/components/database-workbench'
+import { DatabasePicker, hasDatabases, useInstanceDatabases } from '@/components/database-picker'
+import { DatabaseWorkbench, type WorkbenchTab } from '@/components/database-workbench'
 import { DatabaseImportCard } from '@/components/database-import'
 
-export const Route = createFileRoute('/o/$org/services/$service/data')({ component: DataPage })
+export const Route = createFileRoute('/o/$org/services/$service/data')({
+  // ?db=3 is parsed as a number; Redis databases are numbers.
+  validateSearch: (s: Record<string, unknown>): { db?: string } => {
+    const db = typeof s.db === 'number' ? String(s.db) : s.db
+    return typeof db === 'string' && db && db.length <= 200 ? { db } : {}
+  },
+  component: DataPage,
+})
 
 function DataPage() {
   const { org, svc, env } = useServiceEnv()
@@ -22,13 +30,29 @@ function DataPage() {
   const orgRole = useOrgRole(org)
   const effRole = useEffectiveProjectRole(org, svc.project_id)
   const allowed = canQueryDatabase(effRole, env.kind, false)
+  const navigate = useNavigate()
+  // Survives the remount on a database change: someone writing SQL stays on the SQL tab.
+  const tab = React.useRef<WorkbenchTab>('data')
+  const setTab = React.useCallback((next: WorkbenchTab) => { tab.current = next }, [])
+  const kind = svc.source.database_kind ?? ''
+  const selectable = svc.source.type === 'database' && hasDatabases(kind)
+  const named = Route.useSearch().db ?? ''
+  const database = selectable ? named : ''
   const canWriteSQL = canQueryDatabase(effRole, env.kind, true)
+  const databases = useInstanceDatabases(org, svc.id, env.id, allowed && selectable)
   if (!allowed) return <Callout>{t.databaseData.denied}</Callout>
   if (svc.source.type !== 'database') return <Callout>{t.databaseData.notDatabase}</Callout>
+  const picker = selectable
+    ? (disabled: boolean) => (
+        <DatabasePicker list={databases.data} failed={databases.isError} redis={kind === 'redis'} value={database} disabled={disabled}
+          onChange={(db) => void navigate({ to: '.', search: (prev: Record<string, unknown>) => ({ ...prev, db: db || undefined }), replace: true })} />
+      )
+    : undefined
+  // The database is part of the key: SQL, results and write mode never carry over to another one.
   const view = ['postgres', 'mysql', 'libsql'].includes(svc.source.database_kind ?? '') ? (
-    <DatabaseWorkbench key={`${org}/${svc.id}/${env.id}/${effRole}/${env.kind}`} org={org} service={svc} environment={env} owner={canWriteSQL} />
+    <DatabaseWorkbench key={`${org}/${svc.id}/${env.id}/${effRole}/${env.kind}/${database}`} org={org} service={svc} environment={env} owner={canWriteSQL} database={database} databaseName={database || databases.data?.default} picker={picker} defaultTab={tab.current} onTabChange={setTab} />
   ) : (
-    <Browser key={`${org}/${svc.id}/${env.id}`} org={org} service={svc.id} env={env.id} />
+    <Browser key={`${org}/${svc.id}/${env.id}/${database}`} org={org} service={svc.id} env={env.id} database={database} picker={picker} />
   )
   // Dump imports (postgres, mysql, mongodb): listing requires architecture role; staging/starting requires org owner.
   if (!['postgres', 'mysql', 'mongodb'].includes(svc.source.database_kind ?? '') || !canEditArchitecture(effRole)) return view
@@ -44,7 +68,7 @@ function DataPage() {
 
 type Position = { collection?: string; schema?: string; offset?: number; cursor?: string }
 
-function Browser({ org, service, env }: { org: string; service: string; env: string }) {
+function Browser({ org, service, env, database, picker }: { org: string; service: string; env: string; database: string; picker?: (disabled: boolean) => React.ReactNode }) {
   const t = useT()
   const h = t.databaseData
   const [result, setResult] = React.useState<DatabaseRows | null>(null)
@@ -61,7 +85,7 @@ function Browser({ org, service, env }: { org: string; service: string; env: str
     setBusy(true)
     setPosition(p)
     try {
-      const value = await api.browseDatabase(org, service, env, p, control.signal)
+      const value = await api.browseDatabase(org, service, env, database ? { ...p, database } : p, control.signal)
       if (!control.signal.aborted) setResult(value)
     } catch (e) {
       if (!control.signal.aborted) toastError(t, e)
@@ -124,10 +148,13 @@ function Browser({ org, service, env }: { org: string; service: string; env: str
           )}
           <span className="min-w-0 break-all text-lg font-medium text-title">{position.collection ?? h.objects}</span>
         </div>
-        <Button size="sm" variant="primary" loading={busy} onClick={() => void load(position)}>
-          {!busy && <RefreshCw />}
-          {h.open}
-        </Button>
+        <div className="flex min-w-0 items-center gap-2">
+          {picker?.(busy)}
+          <Button size="sm" variant="primary" loading={busy} onClick={() => void load(position)}>
+            {!busy && <RefreshCw />}
+            {h.open}
+          </Button>
+        </div>
       </div>
       <p className="font-desc text-sm text-description">{h.hint}</p>
       {!result && !busy && <Callout>{h.cleared}</Callout>}
