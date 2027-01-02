@@ -17,7 +17,7 @@ import (
 
 const (
 	powLightDifficulty = core.AttackModeMinDifficulty
-	// powPagesPerMinute is how many pages a client with a record gets before it is turned away
+	// powPagesPerMinute is how many pages a client with a standing gets before it is turned away
 	// with a short answer instead.
 	powPagesPerMinute = 20
 )
@@ -36,23 +36,27 @@ func (d *detector) standing(h *hostDetect, client netip.Addr) int {
 	if rec == nil {
 		return 0
 	}
-	now := d.now()
+	return rec.standing(d.now(), h.enforce)
+}
+
+func (r *detRecord) standing(now time.Time, enforce bool) int {
 	switch {
-	case now.Before(rec.quietUntil):
-		if h.enforce {
+	case now.Before(r.quietUntil):
+		if enforce {
 			return 0 // the ban was lifted
 		}
 		return 3
-	case rec.level >= 2 && now.Before(rec.limitUntil):
+	case r.level >= 2 && now.Before(r.limitUntil):
 		return 2
-	case rec.rank(now, minuteOf(now)) > 0:
+	case r.rank(now, minuteOf(now)) > 0:
 		return 1
 	}
 	return 0
 }
 
-// pageTurnedAway counts a page for a client that has a record. Others are not counted: in a spike
-// their records would push out those of the suspicious ones.
+// pageTurnedAway counts a page for a client that has a standing. Others are not counted: in a spike
+// their records would push out those of the suspicious ones, and a single missing page makes a
+// record, which must not limit everybody behind a shared address.
 func (d *detector) pageTurnedAway(h *hostDetect, client netip.Addr) bool {
 	k := detKey{h.scope, client}
 	sh := d.shard(k)
@@ -62,10 +66,11 @@ func (d *detector) pageTurnedAway(h *hostDetect, client netip.Addr) bool {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	rec := sh.records[k]
-	if rec == nil {
+	now := d.now()
+	if rec == nil || rec.standing(now, h.enforce) == 0 {
 		return false
 	}
-	if m := minuteOf(d.now()); rec.pageMinute != m {
+	if m := minuteOf(now); rec.pageMinute != m {
 		rec.pageMinute, rec.pages = m, 0
 	}
 	if rec.pages >= powPagesPerMinute {

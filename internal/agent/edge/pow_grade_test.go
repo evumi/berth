@@ -333,6 +333,41 @@ func TestPoWPagesPerMinute(t *testing.T) {
 	}
 }
 
+// One missing page makes a record, but no suspect: everybody behind that address still gets the page.
+func TestPoWPagesAreNotLimitedWithoutAStanding(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	p := graded("")
+	p.Enabled = true
+	srv, _ := gradeServer(t, &now, p, "observe")
+	full := clearanceFor(t, srv, now, 16, gradeIP)
+	if c := powDo(srv, http.MethodGet, "/.missing", "", full).Code; c != http.StatusNotFound {
+		t.Fatalf("missing page: %d", c)
+	}
+	h := srv.tab.Load().hosts[powTestHost].detect
+	if h.scope.records.Load() != 1 {
+		t.Fatal("no record to test with")
+	}
+	for i := range powPagesPerMinute + 5 {
+		if !powChallengeRE.MatchString(powDo(srv, http.MethodGet, "/", "", nil).Body.String()) {
+			t.Fatalf("visitor %d got no page", i+1)
+		}
+	}
+}
+
+// With detection off nobody could have been asked: such page views are no evidence for "on".
+func TestObservedNeedsDetection(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	srv, _ := gradeServer(t, &now, graded("observe"), "observe")
+	h := srv.tab.Load().hosts[powTestHost]
+	for _, want := range []uint64{1, 0} {
+		powDo(srv, http.MethodGet, "/", "", nil)
+		if got := checkCountsOf(srv); got[core.CheckPages] != 1 || got[core.CheckObserved] != want {
+			t.Errorf("want %d observed, counted %v", want, got)
+		}
+		h.detect = nil // what "off" decodes to
+	}
+}
+
 func TestPoWLetsPreflightsThrough(t *testing.T) {
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	p := graded("")

@@ -211,7 +211,7 @@ func (m *Manager) buildHostTable(ctx context.Context) (map[string]hostEntry, err
 			}
 			if ws != nil {
 				if (platformWAF.Enabled && ws.Production.Enabled) ||
-					// Observing turns nobody away, so waking callers may still be proxied.
+					// The edge grades nobody on a sleeping host, so the check by visitor does not count.
 					routing.AttackModeEnforces(core.EffectiveAttackMode(*ws, core.EnvProduction)) {
 					hasEdgeSec = true
 				}

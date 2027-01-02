@@ -470,7 +470,8 @@ func (s *Server) checkAttackMode(w http.ResponseWriter, r *http.Request, t *tabl
 	page := wantsHTML(r)
 	if page {
 		e.checks.add(checkPages)
-		if !everyone && am.Adaptive == core.AttackModeAdaptiveObserve {
+		// Without detection nobody could have been asked, which says nothing about "on".
+		if !everyone && am.Adaptive == core.AttackModeAdaptiveObserve && e.detect != nil {
 			e.checks.add(checkObserved)
 		}
 	}

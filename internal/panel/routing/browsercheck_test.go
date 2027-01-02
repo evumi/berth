@@ -16,7 +16,7 @@ func TestAttackModeSentAndEnforced(t *testing.T) {
 		{"nothing on", &core.AttackModeProfile{V2: true}, false, false},
 		{"always", &core.AttackModeProfile{Enabled: true}, true, true},
 		{"surges", &core.AttackModeProfile{AutoTriggerRPS: 10}, true, true},
-		{"by visitor", &core.AttackModeProfile{Adaptive: core.AttackModeAdaptiveOn, V2: true}, true, true},
+		{"by visitor", &core.AttackModeProfile{Adaptive: core.AttackModeAdaptiveOn, V2: true}, true, false},
 		{"observing", &core.AttackModeProfile{Adaptive: core.AttackModeAdaptiveObserve, V2: true}, true, false},
 	} {
 		if sent, enforces := attackModeSent(tt.profile), AttackModeEnforces(tt.profile); sent != tt.sent || enforces != tt.enforces {

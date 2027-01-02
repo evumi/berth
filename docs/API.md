@@ -562,8 +562,8 @@ Service body rules:
     `health.path` is 422 (use `grpc_service`). gRPC routes skip the edge proxy (no toolbar,
     analytics, geo routing or response cache) and the HTML error pages, compression and GET
     retries of HTTP routes. A domain whose edge enforces anything — preview protection, a WAF in
-    block mode (its rules, rate limits and client IP rules) or any script, whatever its fail
-    mode — answers `EDGE_UNAVAILABLE` instead of reaching the app unguarded, on every ingress node
+    block mode (its rules, rate limits and client IP rules), a browser check that may ask everyone
+    (`enabled` or `auto_trigger_rps`, not `adaptive`) or any script, whatever its fail mode — answers `EDGE_UNAVAILABLE` instead of reaching the app unguarded, on every ingress node
     (with or without an edge proxy); a log-only WAF is skipped. The `check` hint `grpc_edge_bypass` says so. Streams: Traefik's `websecure`
     entrypoint keeps its default `respondingTimeouts.readTimeout` of 60 s, which bounds how long
     a client may keep sending on one stream, so client-streaming and bidirectional calls whose
@@ -5040,7 +5040,7 @@ visitor, and `pow_warning` says how many nodes are old.
 
 | Method | Path | Body → result |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/waf/browser-check` | Query `env?` (`production` default, `previews`: every other environment summed), `range?` (`24h`, `7d` default, `30d`) → `{range, env, mode, since, items: [{at, counts}], total: {kind: n}, last7d: {total: {kind: n}, observed_days}}`. `mode`: `off\|observe\|on\|always`, what is saved now. `items`: 24 UTC hours or 7/30 UTC days ending with the running one, empty ones zero. `counts` has every kind: `pages, light, full, refused, would_light, would_full, would_refuse, passed_light, passed_full, failed, observed` (`observed`: page views while `observe` applied, what `would_*` is a share of); they count page views and requests, never people. `since`: the first hour with counts, or `null`. `last7d`: the 7 UTC days of `range=7d`, whatever the range; `observed_days`: completed UTC days with `observed` page views in the last two weeks, at most 7. Counts are kept 90 days. Same read permission as `GET .../waf`; `422` unknown `env` or `range` |
+| GET | `/orgs/{org}/projects/{project}/waf/browser-check` | Query `env?` (`production` default, `previews`: every other environment summed), `range?` (`24h`, `7d` default, `30d`) → `{range, env, mode, since, items: [{at, counts}], total: {kind: n}, last7d: {total: {kind: n}, observed_days}}`. `mode`: `off\|observe\|on\|always`, what is saved now. `items`: 24 UTC hours or 7/30 UTC days ending with the running one, empty ones zero. `counts` has every kind: `pages, light, full, refused, would_light, would_full, would_refuse, passed_light, passed_full, failed, observed` (`observed`: page views while `observe` applied and detection was on, what `would_*` is a share of); they count page views and requests, never people. `since`: the first hour with counts, or `null`. `last7d`: the 7 UTC days of `range=7d`, whatever the range; `observed_days`: completed UTC days with `observed` page views in the last two weeks, at most 7. Counts are kept 90 days. Same read permission as `GET .../waf`; `422` unknown `env` or `range` |
 
 Agent stream: `Hello.edge_check_v2`, `EdgeStatus.check_deltas` (`{org_id, environment_id,
 hour_unix, counts}`, increments). The panel takes them from ingress nodes only and stores them only

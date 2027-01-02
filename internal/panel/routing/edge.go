@@ -274,15 +274,16 @@ func (h EdgeHost) guarded() bool {
 		AttackModeEnforces(h.AttackMode)
 }
 
-// AttackModeEnforces reports whether the browser check can turn a request away. Observing only
-// counts.
+// AttackModeEnforces reports whether the browser check may ask everyone, so nobody may go around
+// the edge. Checking by visitor is left out: it acts on attack detection, which does not close what
+// goes around the edge either (gRPC, callers held while a service wakes up).
 func AttackModeEnforces(p *core.AttackModeProfile) bool {
-	return p != nil && (p.Enabled || p.AutoTriggerRPS > 0 || p.Adaptive == core.AttackModeAdaptiveOn)
+	return p != nil && (p.Enabled || p.AutoTriggerRPS > 0)
 }
 
 // attackModeSent reports whether the edge has anything to do with the profile.
 func attackModeSent(p *core.AttackModeProfile) bool {
-	return AttackModeEnforces(p) || p != nil && p.Adaptive == core.AttackModeAdaptiveObserve
+	return AttackModeEnforces(p) || p != nil && (p.Adaptive == core.AttackModeAdaptiveObserve || p.Adaptive == core.AttackModeAdaptiveOn)
 }
 
 func (e *EdgeInput) host(domainID string) (EdgeHost, bool) {
