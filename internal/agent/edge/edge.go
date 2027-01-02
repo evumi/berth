@@ -236,6 +236,7 @@ type hostEntry struct {
 	waf           *core.WAFProfile
 	attackMode    *core.AttackModeProfile
 	detect        *hostDetect    // attack detection policy (detect.go); nil: off
+	guard         *hostGuard     // whose IP blocks count here (ipblocks.go)
 	rateScope     string         // whose rate counts this host's requests belong to (rateScope)
 	rules         *wafRuleSet    // custom WAF rules of waf, compiled; nil: none
 	wafBroken     bool           // the host's WAF profile was rejected and asked for fail_closed: refuse requests
@@ -453,6 +454,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	geoDecoded := map[string]*geoPolicy{}
 	type detectKey struct{ scope, raw string }
 	detects := map[detectKey]*hostDetect{}
+	guards := map[detectKey]*hostGuard{}
 	for _, h := range ae.GetHosts() {
 		host := strings.ToLower(strings.TrimSuffix(h.GetHost(), "."))
 		if !validHost.MatchString(host) {
@@ -545,6 +547,11 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			am = nil
 		}
 		e := &hostEntry{cfg: h, pool: p, waf: wp, attackMode: am, rateScope: rateScope(h, host), rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
+		gk := detectKey{h.GetOrgId() + "/" + h.GetEnvId(), string(h.GetWafDetectionJson())}
+		if e.guard = guards[gk]; e.guard == nil {
+			e.guard = guardOf(h.GetWafDetectionJson(), h.GetOrgId(), h.GetEnvId())
+			guards[gk] = e.guard
+		}
 		if raw := h.GetWafDetectionJson(); len(raw) > 0 {
 			k := detectKey{e.rateScope, string(raw)}
 			hd, seen := detects[k]

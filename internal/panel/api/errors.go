@@ -36,6 +36,7 @@ import (
 	"github.com/evumi/berth/internal/panel/statuspage"
 	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/evumi/berth/internal/panel/uptime"
+	"github.com/evumi/berth/internal/panel/waf"
 )
 
 type staticConflict struct {
@@ -60,6 +61,8 @@ type Error struct {
 	// Conflicts lists why a deployment region change needs a data migration, for
 	// codeDataMigrationRequired.
 	Conflicts []placement.Conflict
+	// BlockProblems is set for codeIPBlockConfirm and codeIPBlockRefused.
+	BlockProblems []waf.BlockProblem
 	// Reason is why the mesh's manager refused, as a code the page can translate.
 	Reason *meshadmin.Reason
 }
@@ -100,6 +103,9 @@ const (
 	// outside the selected regions (docs/API.md "Deployment regions"); carries conflicts.
 	codeDataMigrationRequired = "data_migration_required"
 	codeServicePaused         = "service_paused"
+	// An IP block that needs a second look (409): confirm with the same request, or not at all.
+	codeIPBlockConfirm = "ip_block_confirm"
+	codeIPBlockRefused = "ip_block_refused"
 	// Sign-in by emailed code (docs/API.md "Sign-in"): email_code_unavailable (409) when mail
 	// is not configured, bad_code (401) for a wrong, expired or exhausted code.
 	codeEmailCodeUnavailable = "email_code_unavailable"
@@ -330,6 +336,8 @@ type errorBody struct {
 		Candidates []string `json:"candidates,omitempty"`
 		// Conflicts is set for codeDataMigrationRequired only.
 		Conflicts []placement.Conflict `json:"conflicts,omitempty"`
+		// Problems is set for codeIPBlockConfirm and codeIPBlockRefused only.
+		Problems []waf.BlockProblem `json:"problems,omitempty"`
 		// Reason is set by the mesh routes only.
 		Reason *meshadmin.Reason `json:"reason,omitempty"`
 	} `json:"error"`
@@ -384,6 +392,7 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	b.Error.Code, b.Error.Message, b.Error.Field, b.Error.RequiredScope = e.Code, e.Message, e.Field, e.RequiredScope
 	b.Error.Candidates = e.Candidates
 	b.Error.Conflicts = e.Conflicts
+	b.Error.Problems = e.BlockProblems
 	b.Error.Reason = e.Reason
 	writeJSON(w, e.Status, b)
 }

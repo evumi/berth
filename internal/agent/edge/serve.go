@@ -221,7 +221,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// r.WithContext + context.WithValue allocations entirely.
 	var st *reqState
 	if e.storage != nil || e.static == nil || e.waf != nil ||
-		e.cfg.GetProtected() || e.attackMode != nil || e.detect != nil ||
+		e.cfg.GetProtected() || e.attackMode != nil || e.detect != nil || s.detect.bans.blocks.n.Load() > 0 ||
 		(e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "") ||
 		(e.static != nil && len(e.static.proxies) > 0) {
 		st = acquireReqState()
@@ -229,6 +229,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), reqStateKey{}, st))
 	}
 
+	if !s.admitAddress(w, r, e, rid) {
+		return
+	}
 	if e.storage != nil {
 		// Before /_berth/: a bucket may hold a key under that prefix, and a storage host
 		// serves none of the edge's own endpoints.

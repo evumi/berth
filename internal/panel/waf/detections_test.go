@@ -28,6 +28,8 @@ type testNode struct {
 	file string
 	up   bool
 	old  bool // an agent without attack detection
+	// noBlocks: one with it that does not know the IP block list yet.
+	noBlocks bool
 	// loseAnswer applies a push and loses the answer; twice delivers it a second time.
 	loseAnswer, twice bool
 	pushes            []*agentpb.SetWAFBans
@@ -55,6 +57,9 @@ func (w *world) advance(d time.Duration) {
 func (w *world) Connected(id string) bool { return w.nodes[id] != nil && w.nodes[id].up }
 func (w *world) SupportsAttackDetection(id string) bool {
 	return w.nodes[id] != nil && !w.nodes[id].old
+}
+func (w *world) SupportsWAFIPBlocks(id string) bool {
+	return w.SupportsAttackDetection(id) && !w.nodes[id].noBlocks
 }
 func (w *world) LastHeartbeat(string) (*agentpb.Heartbeat, bool) { return nil, false }
 func (w *world) Send(_ context.Context, id string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
@@ -179,8 +184,8 @@ func (w *world) routes() {
 		w.check(err)
 		ds, err := os.ProjectDomains(w.ctx, "prj_"+x[1])
 		w.check(err)
-		p := core.EffectiveWAFDetection(*s, core.EnvProduction, "prj_"+x[1])
-		if p != nil {
+		p := core.EdgeWAFDetection(*s, core.EnvProduction, "prj_"+x[1])
+		if p.Mode != core.WAFDetectOff {
 			p.EventKeys, err = eventKeys{m: w.m, projects: map[[2]string]map[string][]core.WAFEventKey{}}.of(w.ctx, os, &core.Environment{ID: ds[0].EnvironmentID, ProjectID: "prj_" + x[1]})
 			w.check(err)
 		}

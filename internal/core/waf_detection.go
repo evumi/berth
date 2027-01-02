@@ -287,6 +287,26 @@ func EffectiveWAFDetection(s WAFSettings, kind EnvKind, projectID string) *WAFDe
 	return &WAFDetectionProfile{ProjectID: projectID, WAFDetectionPolicy: p}
 }
 
+// EdgeWAFDetection is what an edge host is told: the effective policy, or one with mode off. The
+// IP block list needs to know the project and its allow list in any mode.
+func EdgeWAFDetection(s WAFSettings, kind EnvKind, projectID string) *WAFDetectionProfile {
+	if p := EffectiveWAFDetection(s, kind, projectID); p != nil {
+		return p
+	}
+	e := s.Previews
+	if kind == EnvProduction {
+		e = s.Production
+	}
+	off := DefaultWAFDetection()
+	off.Mode = WAFDetectOff
+	for _, a := range e.Detection.Normalized().AllowIPs {
+		if _, err := ParseIPOrPrefix(a); err == nil && len(off.AllowIPs) < WAFMaxAllowIPs {
+			off.AllowIPs = append(off.AllowIPs, a)
+		}
+	}
+	return &WAFDetectionProfile{ProjectID: projectID, WAFDetectionPolicy: off}
+}
+
 // WAFBanPrefix is the client a detection or a ban is about: one IPv4 address, or an IPv6 /64,
 // the smallest block a subscriber gets (one machine can use every address in it). A wider IPv6
 // block could be several customers, which a rate limit may merge but a ban must not.

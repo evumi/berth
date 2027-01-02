@@ -132,7 +132,7 @@ func TestEventKeysInTheRoutes(t *testing.T) {
 		t.Fatalf("%+v %+v", got, hs["dom_shop"].Detection)
 	}
 	w.policy("org_a", "app", func(p *core.WAFDetectionPolicy) { p.Mode = core.WAFDetectOff })
-	if d := render()["dom_app"].Detection; d != nil {
+	if d := render()["dom_app"].Detection; d == nil || d.Mode != core.WAFDetectOff || len(d.EventKeys) != 0 {
 		t.Fatalf("%+v", d)
 	}
 }

@@ -647,6 +647,10 @@ func (d *detector) writeMetrics(w io.Writer) {
 	}
 	metric("edge_detection_refused_total", "counter", "Requests refused by attack detection.")
 	fmt.Fprintf(w, "edge_detection_refused_total{action=\"limit\"} %d\nedge_detection_refused_total{action=\"ban\"} %d\n", d.limited.Load(), d.refused.Load())
+	metric("edge_ip_blocks", "gauge", "Entries of the IP block list this node holds.")
+	fmt.Fprintf(w, "edge_ip_blocks %d\n", d.bans.blocks.n.Load())
+	metric("edge_ip_blocks_refused_total", "counter", "Requests refused by the IP block list.")
+	fmt.Fprintf(w, "edge_ip_blocks_refused_total %d\n", d.blocked.Load())
 	metric("edge_detection_clients", "gauge", "Clients attack detection keeps a record of.")
 	fmt.Fprintf(w, "edge_detection_clients %d\n", d.tracked())
 	metric("edge_detection_bans", "gauge", "Temporary bans this node holds.")

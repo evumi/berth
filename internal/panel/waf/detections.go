@@ -56,23 +56,25 @@ type sentBan struct {
 
 // nodeBans is what one connection of a node was told.
 type nodeBans struct {
-	send      sync.Mutex // one push at a time; held without detections.mu, guards warned
-	epoch     string
-	seq       uint64
-	full      bool // the next push replaces the node's set
-	synced    bool
-	warned    bool // that the node refuses the list; once, not every tick
-	sent      map[banKey]sentBan
-	confirmed []string
-	redo      map[banKey]bool   // tell again: the node may have replaced what it was told
-	lift      map[banKey]string // bans only this node made and the panel does not accept
+	send       sync.Mutex // one push at a time; held without detections.mu, guards warned
+	epoch      string
+	seq        uint64
+	full       bool // the next push replaces the node's set
+	synced     bool
+	warned     bool // that the node refuses the list; once, not every tick
+	sent       map[banKey]sentBan
+	confirmed  []string
+	redo       map[banKey]bool            // tell again: the node may have replaced what it was told
+	sentBlocks map[string]core.WAFIPBlock // by ID
+	lift       map[banKey]string          // bans only this node made and the panel does not accept
 }
 
 type detections struct {
-	work  sync.Mutex // one writer of the store and the book at a time
-	mu    sync.Mutex
-	bans  map[banKey]core.WAFDetection // in force
-	nodes map[string]*nodeBans
+	work   sync.Mutex // one writer of the store and the book at a time
+	mu     sync.Mutex
+	bans   map[banKey]core.WAFDetection // in force
+	blocks map[string]core.WAFIPBlock   // the IP block list in force, by ID
+	nodes  map[string]*nodeBans
 	// The latest level below a ban by client, to keep one entry when several nodes see the same
 	// thing: every node scores what an application reports. Guarded by work.
 	recent map[recentKey]recentLevel
@@ -84,7 +86,7 @@ type detections struct {
 }
 
 func newDetections() detections {
-	return detections{bans: map[banKey]core.WAFDetection{}, recent: map[recentKey]recentLevel{}, nodes: map[string]*nodeBans{}, ingest: make(chan batch, 64), wake: make(chan struct{}, 1), now: time.Now}
+	return detections{bans: map[banKey]core.WAFDetection{}, blocks: map[string]core.WAFIPBlock{}, recent: map[recentKey]recentLevel{}, nodes: map[string]*nodeBans{}, ingest: make(chan batch, 64), wake: make(chan struct{}, 1), now: time.Now}
 }
 
 // node returns the node's state. The caller holds mu.
@@ -100,6 +102,7 @@ func (d *detections) node(id string) *nodeBans {
 
 func (n *nodeBans) reset() {
 	n.epoch, n.seq, n.full, n.synced = ids.New("bep_"), 0, true, false
+	n.sentBlocks = map[string]core.WAFIPBlock{}
 	n.sent, n.redo, n.lift = map[banKey]sentBan{}, map[banKey]bool{}, map[banKey]string{}
 }
 
@@ -218,9 +221,12 @@ func (m *Manager) pruneDetections(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	before := m.det.now().Add(-time.Duration(p.RetentionDays) * 24 * time.Hour)
 	for _, o := range orgs {
-		_ = m.c.Store.Org(o.ID).PruneWAFDetections(ctx, m.det.now().Add(-time.Duration(p.RetentionDays)*24*time.Hour))
+		_ = m.c.Store.Org(o.ID).PruneWAFDetections(ctx, before)
+		_ = m.c.Store.Org(o.ID).PruneWAFIPBlocks(ctx, before)
 	}
+	_ = m.c.Store.System().PlatformIPBlocks().PruneWAFIPBlocks(ctx, before)
 }
 
 func detectionPolicy(s *core.WAFSettings, kind core.EnvKind) core.WAFDetectionPolicy {
@@ -251,6 +257,11 @@ func (m *Manager) reloadBans(ctx context.Context) {
 		return
 	}
 	now := m.det.now()
+	blocks, err := m.readBlocks(ctx, orgs, trusted, now)
+	if err != nil {
+		slog.Warn("waf: read IP blocks; the nodes keep what they have", "err", err)
+		return
+	}
 	next := map[banKey]core.WAFDetection{}
 	for _, o := range orgs {
 		os := m.c.Store.Org(o.ID)
@@ -294,7 +305,7 @@ func (m *Manager) reloadBans(ctx context.Context) {
 		}
 	}
 	m.det.mu.Lock()
-	m.det.bans = next
+	m.det.bans, m.det.blocks = next, blocks
 	m.det.mu.Unlock()
 }
 
@@ -423,7 +434,11 @@ func (m *Manager) ingestDetections(ctx context.Context, b batch) {
 		if h.OrgID == "" || h.ID == "" || h.Count < 1 {
 			continue
 		}
-		if err := m.c.Store.Org(h.OrgID).AddWAFDetectionHits(ctx, h.ID, min(h.Count, maxEventCount)); err != nil && !errors.Is(err, core.ErrNotFound) {
+		add := m.c.Store.Org(h.OrgID).AddWAFDetectionHits
+		if isBlockID(h.ID) {
+			add = m.blockHits(h.OrgID)
+		}
+		if err := add(ctx, h.ID, min(h.Count, maxEventCount)); err != nil && !errors.Is(err, core.ErrNotFound) {
 			slog.Warn("waf: count refused requests", "err", err)
 		}
 	}
@@ -676,7 +691,7 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 	reason := ""
 	// Once more when the node says it is out of step: that push is the full set.
 	for range 2 {
-		msg, commit := m.nextPush(nb)
+		msg, commit := m.nextPush(nb, m.supportsBlocks(node))
 		if msg == nil {
 			return
 		}
@@ -707,7 +722,7 @@ func (m *Manager) pushNode(ctx context.Context, node string) {
 
 // nextPush builds the message that brings a node up to date, and the function that records that
 // it did. Nil: it is up to date.
-func (m *Manager) nextPush(nb *nodeBans) (*agentpb.SetWAFBans, func()) {
+func (m *Manager) nextPush(nb *nodeBans, blocks bool) (*agentpb.SetWAFBans, func()) {
 	d := &m.det
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -738,6 +753,10 @@ func (m *Manager) nextPush(nb *nodeBans) (*agentpb.SetWAFBans, func()) {
 		}
 		msg.Bans = append(msg.Bans, &agentpb.WAFBan{Id: id, OrgId: "-", ScopeId: k.scopeID, Client: k.client})
 	}
+	sentBlocks := map[string]core.WAFIPBlock{}
+	if blocks {
+		sentBlocks = d.blockPush(nb, msg, now)
+	}
 	if !nb.full && len(msg.Bans) == 0 && len(msg.Confirmed) == 0 {
 		nb.synced = true
 		return nil, nil
@@ -749,7 +768,7 @@ func (m *Manager) nextPush(nb *nodeBans) (*agentpb.SetWAFBans, func()) {
 		if nb.epoch != msg.Epoch {
 			return // it reconnected meanwhile
 		}
-		nb.seq, nb.full, nb.synced, nb.sent = msg.Seq, false, true, sent
+		nb.seq, nb.full, nb.synced, nb.sent, nb.sentBlocks = msg.Seq, false, true, sent, sentBlocks
 		nb.confirmed = nb.confirmed[len(msg.Confirmed):]
 		for k, id := range lift {
 			if nb.lift[k] == id {

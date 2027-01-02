@@ -125,6 +125,7 @@ type detector struct {
 	levels   [2][4]atomic.Uint64 // [shadow][core.WAFLevelRank]
 	limited  atomic.Uint64
 	refused  atomic.Uint64
+	blocked  atomic.Uint64 // by the block list
 }
 
 func newDetector(now func() time.Time) *detector {
