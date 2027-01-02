@@ -3173,7 +3173,7 @@ export const zh = {
     previewTabs: { label: '预览与保护', previews: '预览设置', protection: '访问保护', waf: '防火墙', share: '外部分享' },
     title: '项目设置',
     sections: '设置分区',
-    nav: { https: "HTTPS 证书", general: '常规', members: '成员与权限', previews: '预览与保护', config: '配置', capabilities: '能力', apiTokens: 'API 令牌', extensions: '扩展', advanced: '危险操作', release: '发布管控' },
+    nav: { https: "HTTPS 证书", general: '常规', members: '成员与权限', previews: '预览与保护', browserCheck: '浏览器验证', config: '配置', capabilities: '能力', apiTokens: 'API 令牌', extensions: '扩展', advanced: '危险操作', release: '发布管控' },
     nameHint: '显示在面板里的名字。改名不会改变已经生成的访问地址。',
     idTitle: '项目 ID',
     idHint: '调用 API 或排查问题时会用到。',

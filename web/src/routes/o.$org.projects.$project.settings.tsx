@@ -2,6 +2,7 @@ import { Outlet, createFileRoute, useLocation } from '@tanstack/react-router'
 import { q } from '@/lib/queries'
 import { useT } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
+import { useBrowserCheckText } from '@/i18n/browser-check'
 import { PageHeader } from '@/components/common'
 import { pageDefaults } from '@/components/route-defaults'
 
@@ -15,6 +16,7 @@ export const Route = createFileRoute('/o/$org/projects/$project/settings')({
 function ProjectSettingsLayout() {
   const t = useT()
   const rel = useReleaseText()
+  const check = useBrowserCheckText()
   // Each page is titled after its own subject, with what it is for underneath. Pages whose
   // first section used to repeat that name and sentence no longer carry it.
   const path = useLocation({ select: (location) => location.pathname })
@@ -23,6 +25,7 @@ function ProjectSettingsLayout() {
     members: { title: nav.members, description: t.members.projectMembersHint },
     https: { title: nav.https },
     previews: { title: nav.previews },
+    'browser-check': { title: nav.browserCheck, description: check.description },
     config: { title: t.config.tokenTitle, description: t.config.tokenHint },
     capabilities: { title: nav.capabilities, description: t.caps.hint },
     'api-tokens': { title: nav.apiTokens, description: t.apiTokens.hint },

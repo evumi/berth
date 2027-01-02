@@ -745,6 +745,7 @@ const PROJECT_SETTINGS_SECTIONS = [
   { path: '/members', key: 'members', icon: Users },
   { path: '/https', key: 'https', icon: Globe },
   { path: '/previews', key: 'previews', icon: GitPullRequest },
+  { path: '/browser-check', key: 'browserCheck', icon: ShieldCheck },
   { path: '/config', key: 'config', icon: Braces },
   { path: '/capabilities', key: 'capabilities', icon: Boxes },
   { path: '/api-tokens', key: 'apiTokens', icon: Cable },

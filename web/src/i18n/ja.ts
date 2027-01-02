@@ -3190,7 +3190,7 @@ export const ja: Messages = {
     previewTabs: { label: 'プレビューと保護', previews: 'プレビュー設定', protection: 'アクセス保護', waf: 'ファイアウォール', share: '外部共有' },
     title: 'プロジェクト設定',
     sections: '設定セクション',
-    nav: { https: "HTTPS 証明書", general: '一般', members: 'メンバーとアクセス', previews: 'プレビューとアクセス', config: '構成', capabilities: '機能', apiTokens: 'API トークン', extensions: '拡張機能', advanced: '危険な操作', release: 'リリース制御' },
+    nav: { https: "HTTPS 証明書", general: '一般', members: 'メンバーとアクセス', previews: 'プレビューとアクセス', browserCheck: 'ブラウザ検証', config: '構成', capabilities: '機能', apiTokens: 'API トークン', extensions: '拡張機能', advanced: '危険な操作', release: 'リリース制御' },
     nameHint: 'パネルに表示される名前です。名前を変更しても、すでに生成されたアドレスは変わりません。',
     idTitle: 'プロジェクト ID',
     idHint: 'API 呼び出しやトラブルシューティングで使用します。',

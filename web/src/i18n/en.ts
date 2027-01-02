@@ -3196,7 +3196,7 @@ export const en: Messages = {
     previewTabs: { label: 'Previews and protection', previews: 'Preview settings', protection: 'Access protection', waf: 'Firewall', share: 'External sharing' },
     title: 'Project settings',
     sections: 'Settings sections',
-    nav: { https: "HTTPS certificates", general: 'General', members: 'Members & access', previews: 'Previews & access', config: 'Config', capabilities: 'Capabilities', apiTokens: 'API tokens', extensions: 'Extensions', advanced: 'Danger zone', release: 'Release controls' },
+    nav: { https: "HTTPS certificates", general: 'General', members: 'Members & access', previews: 'Previews & access', browserCheck: 'Browser check', config: 'Config', capabilities: 'Capabilities', apiTokens: 'API tokens', extensions: 'Extensions', advanced: 'Danger zone', release: 'Release controls' },
     nameHint: 'The name shown in the panel. Renaming does not change addresses already generated.',
     idTitle: 'Project ID',
     idHint: 'Used when calling the API or troubleshooting.',

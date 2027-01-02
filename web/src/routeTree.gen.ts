@@ -86,6 +86,7 @@ import { Route as OOrgServicesServiceVariablesRouteImport } from './routes/o.$or
 import { Route as OOrgProjectsProjectSettingsIndexRouteImport } from './routes/o.$org.projects.$project.settings.index'
 import { Route as OOrgProjectsProjectSettingsAdvancedRouteImport } from './routes/o.$org.projects.$project.settings.advanced'
 import { Route as OOrgProjectsProjectSettingsApiTokensRouteImport } from './routes/o.$org.projects.$project.settings.api-tokens'
+import { Route as OOrgProjectsProjectSettingsBrowserCheckRouteImport } from './routes/o.$org.projects.$project.settings.browser-check'
 import { Route as OOrgProjectsProjectSettingsCapabilitiesRouteImport } from './routes/o.$org.projects.$project.settings.capabilities'
 import { Route as OOrgProjectsProjectSettingsConfigRouteImport } from './routes/o.$org.projects.$project.settings.config'
 import { Route as OOrgProjectsProjectSettingsExtensionsRouteImport } from './routes/o.$org.projects.$project.settings.extensions'
@@ -508,6 +509,12 @@ const OOrgProjectsProjectSettingsApiTokensRoute =
     path: '/api-tokens',
     getParentRoute: () => OOrgProjectsProjectSettingsRoute,
   } as any)
+const OOrgProjectsProjectSettingsBrowserCheckRoute =
+  OOrgProjectsProjectSettingsBrowserCheckRouteImport.update({
+    id: '/browser-check',
+    path: '/browser-check',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
 const OOrgProjectsProjectSettingsCapabilitiesRoute =
   OOrgProjectsProjectSettingsCapabilitiesRouteImport.update({
     id: '/capabilities',
@@ -640,6 +647,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/services/$service/': typeof OOrgServicesServiceIndexRoute
   '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
+  '/o/$org/projects/$project/settings/browser-check': typeof OOrgProjectsProjectSettingsBrowserCheckRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
@@ -723,6 +731,7 @@ export interface FileRoutesByTo {
   '/o/$org/services/$service': typeof OOrgServicesServiceIndexRoute
   '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
+  '/o/$org/projects/$project/settings/browser-check': typeof OOrgProjectsProjectSettingsBrowserCheckRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
@@ -812,6 +821,7 @@ export interface FileRoutesById {
   '/o/$org/services/$service/': typeof OOrgServicesServiceIndexRoute
   '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
+  '/o/$org/projects/$project/settings/browser-check': typeof OOrgProjectsProjectSettingsBrowserCheckRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
@@ -902,6 +912,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/'
     | '/o/$org/projects/$project/settings/advanced'
     | '/o/$org/projects/$project/settings/api-tokens'
+    | '/o/$org/projects/$project/settings/browser-check'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/extensions'
@@ -985,6 +996,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service'
     | '/o/$org/projects/$project/settings/advanced'
     | '/o/$org/projects/$project/settings/api-tokens'
+    | '/o/$org/projects/$project/settings/browser-check'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/extensions'
@@ -1073,6 +1085,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/'
     | '/o/$org/projects/$project/settings/advanced'
     | '/o/$org/projects/$project/settings/api-tokens'
+    | '/o/$org/projects/$project/settings/browser-check'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/extensions'
@@ -1642,6 +1655,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectSettingsApiTokensRouteImport
       parentRoute: typeof OOrgProjectsProjectSettingsRoute
     }
+    '/o/$org/projects/$project/settings/browser-check': {
+      id: '/o/$org/projects/$project/settings/browser-check'
+      path: '/browser-check'
+      fullPath: '/o/$org/projects/$project/settings/browser-check'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsBrowserCheckRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
     '/o/$org/projects/$project/settings/capabilities': {
       id: '/o/$org/projects/$project/settings/capabilities'
       path: '/capabilities'
@@ -1802,6 +1822,7 @@ const OOrgServicesServiceRouteWithChildren =
 interface OOrgProjectsProjectSettingsRouteChildren {
   OOrgProjectsProjectSettingsAdvancedRoute: typeof OOrgProjectsProjectSettingsAdvancedRoute
   OOrgProjectsProjectSettingsApiTokensRoute: typeof OOrgProjectsProjectSettingsApiTokensRoute
+  OOrgProjectsProjectSettingsBrowserCheckRoute: typeof OOrgProjectsProjectSettingsBrowserCheckRoute
   OOrgProjectsProjectSettingsCapabilitiesRoute: typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   OOrgProjectsProjectSettingsConfigRoute: typeof OOrgProjectsProjectSettingsConfigRoute
   OOrgProjectsProjectSettingsExtensionsRoute: typeof OOrgProjectsProjectSettingsExtensionsRoute
@@ -1818,6 +1839,8 @@ const OOrgProjectsProjectSettingsRouteChildren: OOrgProjectsProjectSettingsRoute
       OOrgProjectsProjectSettingsAdvancedRoute,
     OOrgProjectsProjectSettingsApiTokensRoute:
       OOrgProjectsProjectSettingsApiTokensRoute,
+    OOrgProjectsProjectSettingsBrowserCheckRoute:
+      OOrgProjectsProjectSettingsBrowserCheckRoute,
     OOrgProjectsProjectSettingsCapabilitiesRoute:
       OOrgProjectsProjectSettingsCapabilitiesRoute,
     OOrgProjectsProjectSettingsConfigRoute:
