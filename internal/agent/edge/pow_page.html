@@ -35,11 +35,14 @@ button:not([hidden])+.boat{display:none}
 button{flex:none;height:32px;padding:0 16px;border:0;border-radius:16px;background:var(--btn);color:var(--on-btn);font:inherit;font-weight:500;cursor:pointer}
 button:focus-visible{outline:2px solid var(--title);outline-offset:2px}
 [hidden]{display:none!important}
+/* Shown by the noscript style above the body: WebKit may drop a noscript element in the body even
+   when scripts are off. */
+#nojs{display:none}
 footer{font-size:12px;line-height:18px;overflow-wrap:anywhere}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 @media(max-width:480px){h1{font-size:24px;line-height:32px}}
 </style>
-<noscript><style>body{animation:none;visibility:visible}#check{display:none}</style></noscript>
+<noscript><style>body{animation:none;visibility:visible}#check{display:none}#nojs{display:block}</style></noscript>
 </head>
 <body>
 <main>
@@ -56,8 +59,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 </div>
 <p id="text" aria-live="polite">%%RUN_TEXT%%</p>
 </div>
-<noscript>
-<div data-state="warn">
+<div id="nojs" data-state="warn">
 <div class="row">
 <svg class="i alert" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 7.5v5M12 16.4v.01"/></svg>
 <span class="label">%%NOSCRIPT_LABEL%%</span>
@@ -65,7 +67,6 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 </div>
 <p>%%NOSCRIPT_TEXT%%</p>
 </div>
-</noscript>
 </main>
 <footer>Berth · %%REQUEST_ID%% <code>%%RID%%</code></footer>
 <script>
