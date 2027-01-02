@@ -868,6 +868,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/projects/{project}/waf/events", s.getWAFEvents)
 				r.Get("/projects/{project}/waf/stats", s.getWAFStats)
 				r.Get("/projects/{project}/waf/trend", s.getWAFTrend)
+				r.Get("/projects/{project}/waf/browser-check", s.getBrowserCheck)
 				r.Get("/projects/{project}/waf/detections", s.getWAFDetections)
 				r.With(arch).Post("/projects/{project}/waf/detections/{detection}/release", s.releaseWAFDetection)
 				r.Get("/projects/{project}/waf/ip-blocks", s.getWAFIPBlocks)

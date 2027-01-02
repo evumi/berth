@@ -13,6 +13,7 @@ import (
 	"hash/fnv"
 	"math/bits"
 	"net/http"
+	"net/netip"
 	"path"
 	"strconv"
 	"strings"
@@ -23,19 +24,20 @@ import (
 )
 
 const (
-	powBase             = "berth_pow"
-	powProbeBase        = "berth_pow_probe"
-	powWasmPath         = "/_berth/pow.wasm"
-	powVerifyPath       = "/_berth/pow/verify"
-	powChallengeTTL     = 2 * time.Minute
-	powProbeTTL         = 10 * time.Minute // outlives the challenge, so a late answer is "expired", not "no cookies"
-	powMaxProfileBytes  = 16 << 10
-	powMaxVerifyBody    = 4 << 10
-	powMaxUALen         = 512
-	powMaxNonceLen      = 32
-	powAutoEngageTTL    = 10 * time.Minute
-	powAutoWindowSecs   = 10
-	powAutoMaxHosts     = 4096
+	powBase            = "berth_pow"
+	powProbeBase       = "berth_pow_probe"
+	powWasmPath        = "/_berth/pow.wasm"
+	powVerifyPath      = "/_berth/pow/verify"
+	powChallengeTTL    = 2 * time.Minute
+	powProbeTTL        = 10 * time.Minute // outlives the challenge, so a late answer is "expired", not "no cookies"
+	powMaxProfileBytes = 16 << 10
+	powMaxVerifyBody   = 4 << 10
+	powMaxUALen        = 512
+	powMaxNonceLen     = 32
+	powClearanceMax    = 24 * time.Hour // since the check was passed, however often it is renewed
+	powAutoEngageTTL   = 10 * time.Minute
+	powAutoWindowSecs  = 10
+	powAutoMaxHosts    = 4096
 )
 
 // PoWStats reports Attack Mode PoW counters for node metrics and heartbeats.
@@ -59,7 +61,10 @@ func (s *Server) PoWMetrics() PoWStats {
 }
 
 type powAutoHost struct {
-	slots        [powAutoWindowSecs]struct{ sec int64; count int }
+	slots [powAutoWindowSecs]struct {
+		sec   int64
+		count int
+	}
 	engagedUntil time.Time
 	lastSeen     time.Time
 }
@@ -161,7 +166,10 @@ func decodeAttackMode(raw []byte) (*core.AttackModeProfile, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, err
 	}
-	if !p.Enabled && p.AutoTriggerRPS <= 0 {
+	if !p.V2 || p.Adaptive != core.AttackModeAdaptiveObserve && p.Adaptive != core.AttackModeAdaptiveOn {
+		p.Adaptive = "" // also what only a newer panel knows
+	}
+	if !p.Enabled && p.AutoTriggerRPS <= 0 && p.Adaptive == "" {
 		return nil, nil
 	}
 	if p.AutoTriggerRPS != 0 && (p.AutoTriggerRPS < core.AttackModeMinAutoTriggerRPS || p.AutoTriggerRPS > core.AttackModeMaxAutoTriggerRPS) {
@@ -209,6 +217,33 @@ func powBindingHash(host, clientIP, ua string) string {
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 	return hex.EncodeToString(sum[:8])
+}
+
+// powBinds ties a token to the visitor. The first is for new tokens, all of them are accepted: what
+// binds to a whole IPv6 address is from before every ingress node understood the other. A device
+// changes its address within its /64 all the time, and detection takes a /64 for one client too.
+func powBinds(host, clientIP, ua string, v2 bool) []string {
+	a, err := netip.ParseAddr(clientIP)
+	if err == nil {
+		clientIP = a.Unmap().String()
+	}
+	whole := powBindingHash(host, clientIP, ua)
+	if err != nil || !a.Unmap().Is6() {
+		return []string{whole}
+	}
+	net := powBindingHash(host, core.WAFBanPrefix(a).String(), ua)
+	if v2 {
+		return []string{net, whole}
+	}
+	return []string{whole, net}
+}
+
+func powBound(got string, binds []string) bool {
+	ok := 0
+	for _, b := range binds {
+		ok |= subtle.ConstantTimeCompare([]byte(got), []byte(b))
+	}
+	return ok == 1
 }
 
 func powSign(payload string, key []byte) string {
@@ -316,25 +351,50 @@ func (s *Server) powKeysOf(t *table) [][]byte {
 	return nil
 }
 
-func (s *Server) verifyPoWClearance(tok string, keys [][]byte, now time.Time, minDiff int, expectedBind string) bool {
+// powClearance is what a visitor got for passing the check.
+type powClearance struct {
+	expires, passed time.Time // passed is zero for the first format
+	difficulty      int
+}
+
+func powReadClearance(tok string, keys [][]byte, now time.Time, binds []string) (powClearance, bool) {
 	payload, ok := powVerifyToken(tok, keys)
 	if !ok {
-		return false
+		return powClearance{}, false
 	}
-	// Format: c:<expUnix>:<difficulty>:<bindHex>
+	// c:<expUnix>:<difficulty>:<bindHex>, or c2 with :<passedUnix> at the end.
 	parts := strings.Split(payload, ":")
-	if len(parts) != 4 || parts[0] != "c" {
-		return false
+	if !(len(parts) == 4 && parts[0] == "c" || len(parts) == 5 && parts[0] == "c2") {
+		return powClearance{}, false
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || exp <= now.Unix() {
-		return false
+		return powClearance{}, false
 	}
-	diff, err := strconv.Atoi(parts[2])
-	if err != nil || diff < minDiff {
-		return false
+	c := powClearance{expires: time.Unix(exp, 0)}
+	if c.difficulty, err = strconv.Atoi(parts[2]); err != nil {
+		return powClearance{}, false
 	}
-	return subtle.ConstantTimeCompare([]byte(parts[3]), []byte(expectedBind)) == 1
+	if len(parts) == 5 {
+		passed, err := strconv.ParseInt(parts[4], 10, 64)
+		if err != nil {
+			return powClearance{}, false
+		}
+		c.passed = time.Unix(passed, 0)
+	}
+	return c, powBound(parts[3], binds)
+}
+
+// setPoWClearance sets the clearance cookie for ttl, but not beyond powClearanceMax after passed.
+func setPoWClearance(w http.ResponseWriter, keys [][]byte, now, passed time.Time, ttl time.Duration, diff int, bind string, v2, secure bool) {
+	if v2 {
+		ttl = min(ttl, passed.Add(powClearanceMax).Sub(now))
+	}
+	payload := fmt.Sprintf("c:%d:%d:%s", now.Add(ttl).Unix(), diff, bind)
+	if v2 {
+		payload = fmt.Sprintf("c2:%d:%d:%s:%d", now.Add(ttl).Unix(), diff, bind, passed.Unix())
+	}
+	setCookie(w, powBase, powSign(payload, keys[0]), int(ttl.Seconds()), secure)
 }
 
 func (s *Server) issuePoWChallenge(keys [][]byte, now time.Time, diff int, bindHash string) string {
@@ -345,7 +405,7 @@ func (s *Server) issuePoWChallenge(keys [][]byte, now time.Time, diff int, bindH
 	return powSign(payload, keys[0])
 }
 
-func (s *Server) verifyPoWChallenge(tok string, keys [][]byte, now time.Time, minDiff int, expectedBind string) (int, error) {
+func (s *Server) verifyPoWChallenge(tok string, keys [][]byte, now time.Time, binds []string) (int, error) {
 	payload, ok := powVerifyToken(tok, keys)
 	if !ok {
 		return 0, errors.New("invalid challenge signature")
@@ -363,10 +423,10 @@ func (s *Server) verifyPoWChallenge(tok string, keys [][]byte, now time.Time, mi
 		return 0, errPoWExpired
 	}
 	diff, err := strconv.Atoi(parts[2])
-	if err != nil || diff < minDiff || diff > core.AttackModeMaxDifficulty {
+	if err != nil || diff < core.AttackModeMinDifficulty || diff > core.AttackModeMaxDifficulty {
 		return 0, errors.New("challenge difficulty insufficient")
 	}
-	if subtle.ConstantTimeCompare([]byte(parts[3]), []byte(expectedBind)) != 1 {
+	if !powBound(parts[3], binds) {
 		return 0, errors.New("challenge binding mismatch")
 	}
 	return diff, nil
@@ -385,45 +445,96 @@ func validPoWNonce(s string) bool {
 	return true
 }
 
-// checkAttackMode enforces Edge PoW Attack Mode before WAF and upstream proxying.
-// Returns true if the request is cleared to continue.
+// checkAttackMode asks a visitor to pass the browser check where the environment's setting calls for
+// it, before the WAF and the application. Returns true if the request is cleared to continue.
 func (s *Server) checkAttackMode(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool, rid string) bool {
 	if e == nil || e.attackMode == nil {
 		return true
 	}
-	now := s.cfg.Now()
-	enforced := e.attackMode.Enabled
-	if !enforced && e.attackMode.AutoTriggerRPS > 0 {
-		active, triggered := s.powAuto.observe(host, e.attackMode.AutoTriggerRPS, now)
+	now, am := s.cfg.Now(), e.attackMode
+	everyone := am.Enabled
+	if !everyone && am.AutoTriggerRPS > 0 {
+		active, triggered := s.powAuto.observe(host, am.AutoTriggerRPS, now)
 		if triggered {
 			s.powAutoTriggered.Add(1)
-			s.log.Warn("edge: attack mode auto-triggered by request spike", "host", host, "threshold_rps", e.attackMode.AutoTriggerRPS)
+			s.log.Warn("edge: attack mode auto-triggered by request spike", "host", host, "threshold_rps", am.AutoTriggerRPS)
 		}
-		enforced = active
+		everyone = active
 	}
-	if !enforced {
+	if !everyone && am.Adaptive == "" {
 		return true
 	}
-	if powPathExempt(r, e.attackMode.BypassPaths) || powHealthCheck(r, e.cfg.GetHealthPath()) {
+	if powPathExempt(r, am.BypassPaths) || powHealthCheck(r, e.cfg.GetHealthPath()) || powPreflight(r) {
+		return true
+	}
+	page := wantsHTML(r)
+	if page {
+		e.checks.add(checkPages)
+		if !everyone && am.Adaptive == core.AttackModeAdaptiveObserve {
+			e.checks.add(checkObserved)
+		}
+	}
+	// Only a request that detection judges has a standing: not the exempt paths, addresses that
+	// stand for many people, or a host that is waking up.
+	need, would := 0, 0
+	var det *detRequest
+	if st := reqStateOf(r); st != nil && st.det.h != nil {
+		det = &st.det
+	}
+	if am.Adaptive != "" && !am.Enabled && det != nil {
+		graded := gradedDifficulty(s.detect.standing(det.h, det.client), am.Difficulty, page)
+		if am.Adaptive == core.AttackModeAdaptiveOn {
+			need = graded
+		} else {
+			would = graded
+		}
+	}
+	if everyone {
+		need = max(need, am.Difficulty)
+	}
+	if need == 0 && would == 0 {
 		return true
 	}
 	keys := s.powKeysOf(t)
 	if len(keys) == 0 {
 		return true
 	}
+	enough := need // what is only counted must not ask anyone again
+	if need == 0 {
+		enough = would
+	}
 	clientIP, _ := resolveClientIP(r, e.clientPolicy())
-	bind := powBindingHash(host, clientIP, r.UserAgent())
+	binds := powBinds(host, clientIP, r.UserAgent(), am.V2)
 	if tok := cookie(r, powBase, secure); tok != "" {
-		if s.verifyPoWClearance(tok, keys, now, e.attackMode.Difficulty, bind) {
+		if c, ok := powReadClearance(tok, keys, now, binds); ok && c.difficulty >= enough {
+			ttl := time.Duration(am.TTLSeconds) * time.Second
+			if am.V2 && !c.passed.IsZero() && c.expires.Sub(now) < ttl/2 && c.expires.Before(c.passed.Add(powClearanceMax)) && renewable(r) {
+				setPoWClearance(w, keys, now, c.passed, ttl, c.difficulty, binds[0], true, secure)
+			}
 			return true
 		}
+	}
+	if need == 0 {
+		switch {
+		case !page:
+			e.checks.add(checkWouldRefuse)
+		case powLight(would, am):
+			e.checks.add(checkWouldLight)
+		default:
+			e.checks.add(checkWouldFull)
+		}
+		return true
+	}
+	if det != nil && !everyone {
+		det.graded = true
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Berth-Challenge", "pow")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-	if !wantsHTML(r) {
+	if !page {
 		s.powBlockedNonBrowser.Add(1)
+		e.checks.add(checkRefused)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusTooManyRequests)
 		if r.Method != http.MethodHead {
@@ -431,11 +542,31 @@ func (s *Server) checkAttackMode(w http.ResponseWriter, r *http.Request, t *tabl
 		}
 		return false
 	}
+	if det != nil && s.detect.pageTurnedAway(det.h, det.client) {
+		e.checks.add(checkRefused)
+		w.Header().Set("Retry-After", strconv.Itoa(60-int(now.Unix()%60)))
+		refuse(w, r, &pageRateLimited, rid)
+		return false
+	}
 	s.powIssued.Add(1)
+	if powLight(need, am) {
+		e.checks.add(checkLight)
+	} else {
+		e.checks.add(checkFull)
+	}
 	setCookie(w, powProbeBase, "1", int(powProbeTTL.Seconds()), secure)
-	challenge := s.issuePoWChallenge(keys, now, e.attackMode.Difficulty, bind)
-	writePoWChallengePage(w, r, host, challenge, e.attackMode.Difficulty, rid)
+	writePoWChallengePage(w, r, host, s.issuePoWChallenge(keys, now, need, binds[0]), need, rid)
 	return false
+}
+
+// powLight tells a light check from the configured one. Where both are as hard there is no light one.
+func powLight(diff int, am *core.AttackModeProfile) bool {
+	return diff == powLightDifficulty && diff < am.Difficulty
+}
+
+// powPreflight: a browser sends a CORS preflight without cookies, so it could never pass.
+func powPreflight(r *http.Request) bool {
+	return r.Method == http.MethodOptions && r.Header.Get("Origin") != "" && r.Header.Get("Access-Control-Request-Method") != ""
 }
 
 func (s *Server) servePoWWasm(w http.ResponseWriter, r *http.Request) {
@@ -473,6 +604,7 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 	}
 	if !sameOrigin(r, secure) {
 		s.powFailed.Add(1)
+		e.checks.add(checkFailed)
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"cross_origin_refused"}`))
 		return
@@ -485,12 +617,14 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, powMaxVerifyBody))
 	if err := dec.Decode(&req); err != nil {
 		s.powFailed.Add(1)
+		e.checks.add(checkFailed)
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_json"}`))
 		return
 	}
 	if !validPoWNonce(req.Nonce) {
 		s.powFailed.Add(1)
+		e.checks.add(checkFailed)
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"invalid_nonce"}`))
 		return
@@ -502,10 +636,13 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 		return
 	}
 	clientIP, _ := resolveClientIP(r, e.clientPolicy())
-	bind := powBindingHash(host, clientIP, r.UserAgent())
-	diff, err := s.verifyPoWChallenge(req.Challenge, keys, now, e.attackMode.Difficulty, bind)
+	// A challenge is as hard as its issuer wanted it, and the clearance says how hard it was. Whether
+	// that is enough is for the next request to decide.
+	binds := powBinds(host, clientIP, r.UserAgent(), e.attackMode.V2)
+	diff, err := s.verifyPoWChallenge(req.Challenge, keys, now, binds)
 	if err != nil {
 		s.powFailed.Add(1)
+		e.checks.add(checkFailed)
 		w.WriteHeader(http.StatusForbidden)
 		if errors.Is(err, errPoWExpired) {
 			_, _ = w.Write([]byte(`{"error":"challenge_expired"}`))
@@ -517,6 +654,7 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 	sum := sha256.Sum256([]byte(req.Challenge + ":" + req.Nonce))
 	if leadingZeroBits(sum) < diff {
 		s.powFailed.Add(1)
+		e.checks.add(checkFailed)
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"insufficient_work"}`))
 		return
@@ -525,19 +663,22 @@ func (s *Server) servePoWVerify(w http.ResponseWriter, r *http.Request, t *table
 	// This only picks the message: leaving probe out gains nothing.
 	if req.Probe && cookie(r, powProbeBase, secure) == "" && cookie(r, powBase, secure) == "" {
 		s.powFailed.Add(1)
+		e.checks.add(checkFailed)
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"cookies_blocked"}`))
 		return
 	}
 	s.powPassed.Add(1)
+	if powLight(diff, e.attackMode) {
+		e.checks.add(checkPassedLight)
+	} else {
+		e.checks.add(checkPassedFull)
+	}
 	ttl := e.attackMode.TTLSeconds
 	if ttl <= 0 {
 		ttl = core.AttackModeDefaultTTLMinutes * 60
 	}
-	exp := now.Add(time.Duration(ttl) * time.Second).Unix()
-	clearancePayload := fmt.Sprintf("c:%d:%d:%s", exp, diff, bind)
-	clearance := powSign(clearancePayload, keys[0])
-	setCookie(w, powBase, clearance, ttl, secure)
+	setPoWClearance(w, keys, now, now, time.Duration(ttl)*time.Second, diff, binds[0], e.attackMode.V2, secure)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"ok":true}`))
 }

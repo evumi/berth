@@ -21,7 +21,8 @@ type Section = (typeof SECTIONS)[number]
 
 export const Route = createFileRoute('/o/$org/projects/$project/settings/previews')({
   ...pageDefaults,
-  validateSearch: (s: Record<string, unknown>): { section?: Section } => (SECTIONS.includes(s.section as Section) && s.section !== 'previews' ? { section: s.section as Section } : {}),
+  // ?waf=detection opens the firewall on its detection tab, for pages that point there.
+  validateSearch: (s: Record<string, unknown>): { section?: Section; waf?: 'detection' } => (SECTIONS.includes(s.section as Section) && s.section !== 'previews' ? { section: s.section as Section, ...(s.section === 'waf' && s.waf === 'detection' && { waf: 'detection' as const }) } : {}),
   component: PreviewSettings,
 })
 
@@ -30,7 +31,8 @@ const sameKeys = (a: string[], b: string[]) => [...a].sort().join(',') === [...b
 function PreviewSettings() {
   const t = useT()
   const { org, project: projectId } = Route.useParams()
-  const section = Route.useSearch().section ?? 'previews'
+  const search = Route.useSearch()
+  const section = search.section ?? 'previews'
   const navRef = useActiveTabScroll(section)
   const qc = useQueryClient()
   const canWrite = can(useOrgRole(org), 'member')
@@ -117,7 +119,7 @@ function PreviewSettings() {
         </Card>
       </form>}
       {section === 'protection' && <ProtectionCards org={org} project={project} canWrite={canWrite} />}
-      {section === 'waf' && <ProjectWAFSettings org={org} project={projectId} />}
+      {section === 'waf' && <ProjectWAFSettings org={org} project={projectId} initialTab={search.waf} />}
       {section === 'share' && <ShareLinksCard org={org} project={project} envs={shown} canWrite={canWrite} />}
     </>
   )

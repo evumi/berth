@@ -507,6 +507,9 @@ type Capabilities struct {
 	EdgeStorage bool
 	// EdgePow: enforces EdgeHost.attack_mode_json (WASM SHA-256 Proof-of-Work Attack Mode).
 	EdgePow bool
+	// EdgeCheckV2: grades the browser check (AttackModeProfile.adaptive and v2) and reports
+	// EdgeStatus.check_deltas.
+	EdgeCheckV2 bool
 	// AttackDetection: scores clients and enforces EdgeHost.waf_detection_json and SetWAFBans.
 	AttackDetection bool
 	// WAFIPBlocks: takes entries of the IP block list (WAFBan.block).
@@ -624,6 +627,11 @@ func (r *Registry) SupportsWAFRules(nodeID string) bool { return r.Capabilities(
 
 // SupportsEdgePow reports whether the node's connected agent enforces Edge PoW Attack Mode.
 func (r *Registry) SupportsEdgePow(nodeID string) bool { return r.Capabilities(nodeID).EdgePow }
+
+// SupportsEdgeCheckV2 reports whether the node's connected agent grades the browser check.
+func (r *Registry) SupportsEdgeCheckV2(nodeID string) bool {
+	return r.Capabilities(nodeID).EdgeCheckV2
+}
 
 // SupportsAttackDetection reports whether the node's connected agent runs attack detection.
 func (r *Registry) SupportsAttackDetection(nodeID string) bool {
@@ -1316,6 +1324,7 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 	r.metrics.addHTTP(nodeID, r.now(), hb)
 	r.metrics.addEdgeLatency(nodeID, r.now(), hb.GetEdge())
 	r.metrics.addEdgeTraffic(nodeID, r.now(), hb.GetEdge())
+	r.metrics.addEdgeCheck(nodeID, r.now(), hb.GetEdge())
 }
 
 // ---------- metrics: heartbeats every 10 s become 1-minute points ----------
@@ -1369,6 +1378,7 @@ type metricsAgg struct {
 	httpRates        map[string]domainRate
 	edgeLatency      map[string]nodeEdgeLatency
 	edgeTraffic      map[edgeTrafficAggKey]core.EdgeTrafficBucket
+	edgeCheck        map[edgeCheckAggKey]map[string]int64
 	usage            map[string][]usageSample
 }
 
@@ -1462,7 +1472,7 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 		}
 	}
 	m.mu.Unlock()
-	nodeErr := errors.Join(m.flushNodes(ctx, now, readyNodes), m.flushHTTP(ctx, now, all), m.flushEdgeTraffic(ctx))
+	nodeErr := errors.Join(m.flushNodes(ctx, now, readyNodes), m.flushHTTP(ctx, now, all), m.flushEdgeTraffic(ctx), m.flushEdgeCheck(ctx))
 	if len(ready) == 0 {
 		return nodeErr
 	}

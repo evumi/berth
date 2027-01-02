@@ -4,6 +4,7 @@ import { ago, nodes } from './fixtures'
 import { WAF_LIMITS, WAF_RULE_CODE_MAX, WAF_RULE_CODE_MIN, conditionError, normalizeValue, paramField } from '@/lib/waf-rules'
 import { CATALOGUE, presetViews } from './waf-presets'
 import { applyDetection, installWAFDetectionMock, mergeDetection } from './waf-detection'
+import { browserCheckRecords, mergeAttackMode } from './browser-check'
 import { engineStats, installWAFTrafficMock, nodeTimings, reconcileRoutes, seededRoutes } from './waf-traffic'
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
 type Err = (status: number, code: string, message: string, field?: string) => Response
@@ -23,7 +24,7 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
   {id:'wfr_a3',code:970003,name:'Block scrapers on the catalogue',enabled:true,action:'log',scope:'all',conditions:[{field:'user_agent',op:'contains',values:['python-requests','scrapy','go-http-client']},{field:'path',op:'prefix',values:['/products']}]},
   {id:'wfr_a4',code:970004,name:'Writes to the public bucket',enabled:false,action:'block',scope:'previews',conditions:[{field:'path',op:'under',values:['/public']},{field:'method',op:'in',values:['POST','PUT','DELETE']}]},
  ]
- const settings = (id: string) => {let s=projects.get(id);if(!s){const env={enabled:false,response_headers:false,mode:'log' as const,paranoia:1,fail_mode:'inherit' as const};const rules=id==='prj_shop'?seededRules():[];s={production:{...env,...(id==='prj_shop'?{detection:mergeDetection(undefined,{mode:'enforce'})}:{})},previews:{...env},anomaly_threshold:5,body_limit_kb:128,allow_repo_config:false,api_compat:false,exclusions:[],rules,next_rule_code:WAF_RULE_CODE_MIN+rules.length+1,...(id==='prj_shop'?{api_routes:seededRoutes()}:{})};projects.set(id,s)}return s}
+ const settings = (id: string) => {let s=projects.get(id);if(!s){const env={enabled:false,response_headers:false,mode:'log' as const,paranoia:1,fail_mode:'inherit' as const};const rules=id==='prj_shop'?seededRules():[];s={production:{...env,...(id==='prj_shop'?{detection:mergeDetection(undefined,{mode:'enforce'}),attack_mode:{enabled:false,adaptive:'observe' as const,difficulty:18,ttl_minutes:30}}:{})},previews:{...env},anomaly_threshold:5,body_limit_kb:128,allow_repo_config:false,api_compat:false,exclusions:[],rules,next_rule_code:WAF_RULE_CODE_MIN+rules.length+1,...(id==='prj_shop'?{api_routes:seededRoutes()}:{})};projects.set(id,s)}return s}
  const rules = (id: string) => settings(id).rules ??= []
  const geoAvailable = () => opts.geoAvailable ? opts.geoAvailable() : flag('geo', 'ok') === 'ok'
  // ?waf=live → the plugin is on and the ingress nodes report counters that grow with every poll,
@@ -38,15 +39,18 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
  })
  const powStats = () => ({ issued: 142, passed: 128, failed: 6, blocked_non_browser: 384, auto_triggered: 1 })
  const effectiveAttack = (am?: WAFSettings['production']['attack_mode']) => {
-  if (!am || (!am.enabled && !(am.auto_trigger_rps && am.auto_trigger_rps > 0))) return null
+  const adaptive = am?.adaptive === 'observe' || am?.adaptive === 'on' ? am.adaptive : undefined
+  if (!am || (!am.enabled && !adaptive && !(am.auto_trigger_rps && am.auto_trigger_rps > 0))) return null
   return {
    enabled: !!am.enabled,
+   ...(adaptive ? { adaptive } : {}),
    difficulty: am.difficulty || 18,
    ttl_seconds: (am.ttl_minutes || 30) * 60,
    ...(am.auto_trigger_rps ? { auto_trigger_rps: am.auto_trigger_rps } : {}),
    ...(am.bypass_paths?.length ? { bypass_paths: am.bypass_paths } : {}),
   }
  }
+ const adaptiveWarning = (s:WAFSettings) => { const where=(['production','previews'] as const).filter(k=>{const am=s[k].attack_mode;return !am?.enabled&&am?.adaptive==='on'&&s[k].detection?.mode==='off'}); return where.length?{adaptive_warning:`Attack detection is off for ${where.join(' and ')}, so the browser check there asks no visitor by what they do.`}:{} }
  const platformView = () => ({settings:platform,nodes:live ? liveNodes() : [],cloudflare_ranges:{source:'builtin',updated_at:'',cidrs:[]},pow_stats:powStats()})
  const projectView = (id:string) => {
   const s = settings(id)
@@ -55,6 +59,7 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
   const prevAM = effectiveAttack(s.previews.attack_mode)
   return {
    settings: s,
+   ...adaptiveWarning(s),
    platform_enabled: platform.enabled,
    max_paranoia: platform.max_paranoia,
    allow_block_mode: platform.allow_block_mode,
@@ -144,7 +149,10 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
   }else{next.rules=old.rules;next.next_rule_code=old.next_rule_code}
   if('api_routes' in b){const out=reconcileRoutes(old.api_routes??[],b.api_routes??[]);if(typeof out==='string')return invalid(out,'settings');next.api_routes=out}
   const refused=applyDetection(old,b,next,opts.role?.()??'owner',fail);if(refused)return refused
+  const badCheck=mergeAttackMode(old,b,next,fail);if(badCheck)return badCheck
   projects.set(id,next);return json(projectView(id))})
+ // ?checks=empty | new (3 days of records) | high (over 1% would be checked)
+ on('GET','/orgs/:org/projects/:project/waf/browser-check',(m,_b,url)=>browserCheckRecords(settings(m[2]!),url,flag('checks','seeded'),fail))
  on('GET','/orgs/:org/projects/:project/waf/presets',()=>json({items:presetViews()}))
  on('POST','/orgs/:org/projects/:project/waf/presets/:preset/apply',(m,b)=>{
   if(viewer())return denied()

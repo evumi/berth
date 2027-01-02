@@ -195,6 +195,7 @@ type Server struct {
 	// Attack Mode Proof-of-Work fallback key (used only before panel pushes PowKey), auto-trigger state, and counters.
 	localPowKey          []byte
 	powAuto              *powAutoTracker
+	checks               checkTally
 	detect               *detector
 	banSave              sync.Mutex
 	powIssued            atomic.Uint64
@@ -237,6 +238,7 @@ type hostEntry struct {
 	geo           *geoPolicy
 	waf           *core.WAFProfile
 	attackMode    *core.AttackModeProfile
+	checks        *checkCounts   // nil without attackMode
 	detect        *hostDetect    // attack detection policy (detect.go); nil: off
 	gateway       *hostGateway   // whose signed visitor addresses count (gateway.go)
 	guard         *hostGuard     // whose IP blocks count here (ipblocks.go)
@@ -552,6 +554,9 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			am = nil
 		}
 		e := &hostEntry{cfg: h, pool: p, waf: wp, attackMode: am, rateScope: rateScope(h, host), rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
+		if am != nil {
+			e.checks = s.checks.of(h.GetOrgId(), h.GetEnvId())
+		}
 		gk := detectKey{h.GetOrgId() + "/" + h.GetEnvId(), string(h.GetWafDetectionJson())}
 		if e.guard = guards[gk]; e.guard == nil {
 			e.guard = guardOf(h.GetWafDetectionJson(), h.GetOrgId(), h.GetEnvId())
@@ -656,6 +661,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	s.scripts = decoded
 	s.tab.Store(t)
 	s.detect.dropScopes(t)
+	s.checks.keep(t)
 	var routed []latencyKey
 	scripts := map[string]bool{}
 	for _, e := range t.hosts {

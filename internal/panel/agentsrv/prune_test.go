@@ -33,6 +33,8 @@ func (p *pruneSystem) PruneEdgeTraffic(context.Context, time.Time) error {
 	return nil
 }
 
+func (p *pruneSystem) PruneBrowserCheckCounts(context.Context, time.Time) error { return nil }
+
 func TestPruneLoopRunsSoonAfterStartThenPeriodically(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sys := &pruneSystem{}

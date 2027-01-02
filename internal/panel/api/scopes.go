@@ -477,6 +477,7 @@ var bearerScopes = map[string]string{
 	"GET /orgs/{org}/projects/{project}/waf":                                                  oauth.ScopeProjectsRead,
 	"PUT /orgs/{org}/projects/{project}/waf":                                                  oauth.ScopeProjectsWrite,
 	"GET /orgs/{org}/projects/{project}/waf/stats":                                            oauth.ScopeProjectsRead,
+	"GET /orgs/{org}/projects/{project}/waf/browser-check":                                    oauth.ScopeProjectsRead,
 	"GET /orgs/{org}/projects/{project}/waf/trend":                                            oauth.ScopeProjectsRead,
 	"GET /orgs/{org}/projects/{project}/waf/events":                                           oauth.ScopeProjectsRead,
 	"GET /orgs/{org}/projects/{project}/waf/detections":                                       oauth.ScopeProjectsRead,

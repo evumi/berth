@@ -68,6 +68,7 @@ type Store struct {
 	metrics            []store.MetricPoint
 	httpMetrics        map[string][]store.HTTPMetric
 	edgeTraffic        map[edgeTrafficKey]core.EdgeTrafficBucket
+	browserChecks      map[browserCheckKey]int64
 	edgeRedirects      map[string][]core.EdgeRedirect // orgID -> redirects
 	nodeMetrics        []store.NodeMetricPoint
 	nodeDisconnects    []store.NodeDisconnect

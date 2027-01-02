@@ -16,6 +16,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
+	"github.com/evumi/berth/internal/panel/routing"
 )
 
 const (
@@ -210,7 +211,8 @@ func (m *Manager) buildHostTable(ctx context.Context) (map[string]hostEntry, err
 			}
 			if ws != nil {
 				if (platformWAF.Enabled && ws.Production.Enabled) ||
-					core.EffectiveAttackMode(*ws, core.EnvProduction) != nil {
+					// Observing turns nobody away, so waking callers may still be proxied.
+					routing.AttackModeEnforces(core.EffectiveAttackMode(*ws, core.EnvProduction)) {
 					hasEdgeSec = true
 				}
 			}

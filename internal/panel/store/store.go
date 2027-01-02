@@ -22,6 +22,9 @@ type Store interface {
 	Close() error
 }
 
+// BrowserCheckRetention is how long hourly browser check counts are kept.
+const BrowserCheckRetention = 90 * 24 * time.Hour
+
 // SystemStore covers platform-wide tables. Callers must never pass tenant input to it without
 // first resolving the org through an authenticated membership.
 type SystemStore interface {
@@ -155,6 +158,8 @@ type SystemStore interface {
 	PruneMetrics(ctx context.Context, before time.Time) error
 	// PruneEdgeTraffic deletes hourly edge traffic rollups older than before (30-day retention).
 	PruneEdgeTraffic(ctx context.Context, before time.Time) error
+	// PruneBrowserCheckCounts deletes browser check counts of hours before the cutoff.
+	PruneBrowserCheckCounts(ctx context.Context, before time.Time) error
 	// Per-node memory by owner, 1-minute points, pruned with PruneMetrics. A point for the same
 	// node and minute replaces the stored one; one for a node that no longer exists is dropped.
 	// DeleteNode drops the node's points.
@@ -725,6 +730,15 @@ type OrgStore interface {
 	MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTrafficBucket) error
 	EdgeTrafficBatch(ctx context.Context, targets map[string]string, from, to time.Time) ([]core.EdgeTrafficBucket, error)
 	EdgeTraffic(ctx context.Context, serviceID, environmentID string, from, to time.Time) ([]core.EdgeTrafficBucket, error)
+	// Browser check counts. AddBrowserCheckCounts adds to what is stored and takes the org from
+	// this store, never from the entry; core.ErrNotFound (and nothing written) when an
+	// environment is not this org's.
+	AddBrowserCheckCounts(ctx context.Context, counts []core.BrowserCheckCount) error
+	// BrowserCheckCounts sums a project's environments of one kind (production, or every other)
+	// by hour and kind for hours in [from, to), oldest first.
+	BrowserCheckCounts(ctx context.Context, projectID string, kind core.EnvKind, from, to time.Time) ([]core.BrowserCheckCount, error)
+	// BrowserCheckSince is the oldest hour BrowserCheckCounts has, zero when it has none.
+	BrowserCheckSince(ctx context.Context, projectID string, kind core.EnvKind) (time.Time, error)
 	EdgeRedirects(ctx context.Context, serviceID string) ([]core.EdgeRedirect, error)
 	UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect) error
 	DeleteEdgeRedirect(ctx context.Context, serviceID, id string) error

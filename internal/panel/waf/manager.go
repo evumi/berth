@@ -149,6 +149,56 @@ func (m *Manager) PoWUnsupported(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// checkCaps reports whether a node's connected agent grades the browser check
+// (Hello.edge_check_v2). Without it no node is taken to do so.
+type checkCaps interface{ SupportsEdgeCheckV2(nodeID string) bool }
+
+// EdgeCheckV2Unsupported lists the connected ingress nodes whose agent cannot grade the browser
+// check. While there is one, nothing is graded anywhere: a visitor moving between old and new
+// nodes would be checked again and again.
+func (m *Manager) EdgeCheckV2Unsupported(ctx context.Context) ([]string, error) {
+	cc, ok := m.c.Agents.(checkCaps)
+	if !ok {
+		return nil, nil
+	}
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range nodes {
+		if n.Ingress && m.c.Agents.Connected(n.ID) && !cc.SupportsEdgeCheckV2(n.ID) {
+			out = append(out, n.ID)
+		}
+	}
+	return out, nil
+}
+
+// edgeCheckV2 reports whether every connected ingress node grades the browser check.
+func (m *Manager) edgeCheckV2(ctx context.Context) (bool, error) {
+	if _, ok := m.c.Agents.(checkCaps); !ok {
+		return false, nil
+	}
+	old, err := m.EdgeCheckV2Unsupported(ctx)
+	return len(old) == 0, err
+}
+
+// gradeAttackMode marks a host profile for nodes that all grade the check, or takes out what
+// only they understand. A profile that is left with nothing to do is nil.
+func gradeAttackMode(p *core.AttackModeProfile, v2 bool) *core.AttackModeProfile {
+	if p == nil {
+		return nil
+	}
+	p.V2 = v2
+	if !v2 {
+		p.Adaptive = ""
+		if !p.Enabled && p.AutoTriggerRPS == 0 {
+			return nil
+		}
+	}
+	return p
+}
+
 // PoWStats sums cumulative Edge PoW counters reported by connected ingress nodes.
 func (m *Manager) PoWStats(ctx context.Context) core.EdgePoWStats {
 	if m.c.Agents == nil || m.c.Store == nil {
@@ -640,6 +690,12 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	if err != nil {
 		return nil, err
 	}
+	// Read once: every host of one table gets the same answer. A node that connects or leaves
+	// recomputes the routes (deploy.Orchestrator.OnHello and NodeDisconnected).
+	checkV2, err := m.edgeCheckV2(ctx)
+	if err != nil {
+		return nil, err
+	}
 	p, err := m.Settings(ctx)
 	if err != nil {
 		return nil, err
@@ -721,7 +777,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 			profile = core.EffectiveServiceWAF(p, *s, env.Kind, d.ServiceID, repo)
 		}
 		// Edge PoW Attack Mode runs natively inside Berth Edge even when Coraza WAF is off.
-		attackMode := core.EffectiveAttackMode(*s, env.Kind)
+		attackMode := gradeAttackMode(core.EffectiveAttackMode(*s, env.Kind), checkV2)
 		h, served := out.Hosts[d.ID]
 		blocked, err := blocks.cover(ctx, os, env)
 		if err != nil {

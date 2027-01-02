@@ -145,15 +145,15 @@ function NodeTimings({ node: n }: { node: WAFNode }) {
   </div>
 }
 
-export function ProjectWAFSettings({ org, project }: { org: string; project: string }) {
+export function ProjectWAFSettings({ org, project, initialTab }: { org: string; project: string; initialTab?: 'detection' }) {
   const q = useQuery({ queryKey: ['project-waf', org, project], queryFn: () => wafAPI.project(org, project) })
   if (q.isPending) return <SettingsSkeleton />
   if (q.isError) return <ErrorState error={q.error} onRetry={() => q.refetch()} />
-  return <ProjectForm key={`${org}:${project}`} org={org} project={project} view={q.data} />
+  return <ProjectForm key={`${org}:${project}`} org={org} project={project} view={q.data} initialTab={initialTab} />
 }
 
 
-function ProjectForm({ org, project, view }: { org: string; project: string; view: WAFProjectView }) {
+function ProjectForm({ org, project, view, initialTab }: { org: string; project: string; view: WAFProjectView; initialTab?: 'detection' }) {
   const T = useT(), t = T.extensions.waf.project, telT = useTelemetryText(), check = useBrowserCheckText(), qc = useQueryClient()
   const writable = canEditArchitecture(useEffectiveProjectRole(org, project))
   const [draft, setDraft] = React.useState(view.settings)
@@ -168,7 +168,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const [match, setMatch] = React.useState<'' | 'exact' | 'segment'>('exact')
   const [requestID, setRequestID] = React.useState(''), [before, setBefore] = React.useState('')
   const [trendRange, setTrendRange] = React.useState<'7d' | '30d' | '90d' | '180d' | '1y' | '3y'>('30d')
-  const [tab, setTab] = React.useState<'protection' | 'detection' | 'rules' | 'routes' | 'exclusions' | 'events' | 'timing' | 'gateway'>('protection')
+  const [tab, setTab] = React.useState<'protection' | 'detection' | 'rules' | 'routes' | 'exclusions' | 'events' | 'timing' | 'gateway'>(initialTab ?? 'protection')
   const stats = useQuery({ queryKey: ['waf-stats', org, project], queryFn: () => wafAPI.stats(org, project), refetchInterval: 10000 })
   const trend = useQuery({ queryKey: ['waf-trend', org, project, trendRange], queryFn: () => wafAPI.trend(org, project, trendRange), enabled: tab === 'events', refetchInterval: 60000 })
   const events = useQuery({ queryKey: ['waf-events', org, project, requestID, before], queryFn: () => wafAPI.events(org, project, requestID, before), refetchInterval: 10000 })

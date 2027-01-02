@@ -88,21 +88,66 @@ type wafPoWReporter interface {
 	PoWStats(context.Context) core.EdgePoWStats
 }
 
+// checkReporter is an optional part of the WAF manager: which ingress nodes cannot grade the
+// browser check.
+type checkReporter interface {
+	EdgeCheckV2Unsupported(context.Context) ([]string, error)
+}
+
 func (s *server) powWarning(ctx context.Context, v core.WAFSettings) string {
-	active := (v.Production.AttackMode != nil && (v.Production.AttackMode.Enabled || v.Production.AttackMode.AutoTriggerRPS > 0)) ||
-		(v.Previews.AttackMode != nil && (v.Previews.AttackMode.Enabled || v.Previews.AttackMode.AutoTriggerRPS > 0))
-	if !active || s.d.WAF == nil {
+	modes := []*core.WAFAttackMode{v.Production.AttackMode, v.Previews.AttackMode}
+	var everyone, graded bool
+	for _, a := range modes {
+		if a.Active() {
+			everyone = everyone || a.Enabled || a.AutoTriggerRPS > 0
+			graded = graded || !a.Enabled && (a.Adaptive == core.AttackModeAdaptiveObserve || a.Adaptive == core.AttackModeAdaptiveOn)
+		}
+	}
+	if s.d.WAF == nil {
 		return ""
 	}
-	rep, ok := s.d.WAF.(wafPoWReporter)
-	if !ok {
+	var out []string
+	if rep, ok := s.d.WAF.(wafPoWReporter); ok && everyone {
+		if nodes, err := rep.PoWUnsupported(ctx); err == nil && len(nodes) > 0 {
+			out = append(out, "Attack Mode (Edge PoW) is not supported on "+strconv.Itoa(len(nodes))+" ingress node(s) running an older agent. Upgrade the agent there.")
+		}
+	}
+	if rep, ok := s.d.WAF.(checkReporter); ok && graded {
+		if nodes, err := rep.EdgeCheckV2Unsupported(ctx); err == nil && len(nodes) > 0 {
+			out = append(out, "Checking by visitor is not running or recording on any node: "+strconv.Itoa(len(nodes))+" ingress node(s) run an older agent. Upgrade the agent there.")
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// adaptiveWarning says where the check by visitor has nobody to act on because attack detection
+// was turned off after it.
+func adaptiveWarning(v core.WAFSettings) string {
+	var where []string
+	for _, e := range []struct {
+		name string
+		env  core.WAFEnvironment
+	}{{"production", v.Production}, {"previews", v.Previews}} {
+		if a := e.env.AttackMode; a != nil && !a.Enabled && a.Adaptive == core.AttackModeAdaptiveOn && e.env.Detection.Normalized().Mode == core.WAFDetectOff {
+			where = append(where, e.name)
+		}
+	}
+	if len(where) == 0 {
 		return ""
 	}
-	nodes, err := rep.PoWUnsupported(ctx)
-	if err != nil || len(nodes) == 0 {
-		return ""
+	return "Attack detection is off for " + strings.Join(where, " and ") + ", so the browser check there asks no visitor by what they do."
+}
+
+// checkAdaptive refuses turning the check by visitor on where attack detection is off. One that
+// is already on stays savable: turning detection off must not block later changes.
+func checkAdaptive(cur, next core.WAFSettings) error {
+	for _, e := range []struct{ old, next core.WAFEnvironment }{{cur.Production, next.Production}, {cur.Previews, next.Previews}} {
+		on := func(a *core.WAFAttackMode) bool { return a != nil && a.Adaptive == core.AttackModeAdaptiveOn }
+		if on(e.next.AttackMode) && !on(e.old.AttackMode) && e.next.Detection.Normalized().Mode == core.WAFDetectOff {
+			return invalid("attack_mode.adaptive", "attack_mode.adaptive needs attack detection: turn detection on for this environment first")
+		}
 	}
-	return "Attack Mode (Edge PoW) is not supported on " + strconv.Itoa(len(nodes)) + " ingress node(s) running an older agent. Upgrade the agent there."
+	return nil
 }
 
 // projectWAFView is the project's WAF response: settings, the platform's limits, the effective
@@ -127,6 +172,9 @@ func (s *server) projectWAFView(ctx context.Context, v core.WAFSettings, p core.
 	}
 	if w := s.powWarning(ctx, v); w != "" {
 		out["pow_warning"] = w
+	}
+	if w := adaptiveWarning(v); w != "" {
+		out["adaptive_warning"] = w
 	}
 	if w := s.detectionWarning(ctx, v); w != "" {
 		out["detection_warning"] = w
@@ -153,7 +201,12 @@ func (s *server) getProjectWAF(w http.ResponseWriter, r *http.Request) {
 // wafEnvSummary and wafChanged are the audit content of a settings update: what changed and
 // the resulting mode, never rule values.
 func wafEnvSummary(e core.WAFEnvironment) map[string]any {
+	adaptive := core.AttackModeAdaptiveOff
+	if e.AttackMode != nil && e.AttackMode.Adaptive != "" {
+		adaptive = e.AttackMode.Adaptive
+	}
 	return map[string]any{
+		"adaptive":    adaptive,
 		"enabled":     e.Enabled,
 		"mode":        e.Mode,
 		"paranoia":    e.Paranoia,
@@ -296,6 +349,9 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 				return invalid("settings", err.Error())
 			}
 			next.Previews.AttackMode = norm
+		}
+		if err := checkAdaptive(*cur, next); err != nil {
+			return err
 		}
 		// The agent drops a profile past its size limit and the host would run unguarded.
 		if err := next.CheckProfileSize(); err != nil {
