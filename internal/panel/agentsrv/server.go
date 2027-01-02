@@ -567,7 +567,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
 		isolation:             hello.GetIsolation(),
 		isolationErr:          hello.GetIsolationError(),
-		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), EdgePow: hello.GetEdgePow(), FeatureFlags: hello.GetFeatureFlags(), StaticEdge: hello.GetStaticEdge(), StaticWaiting: hello.GetStaticWaiting(), StaticBuild: hello.GetStaticBuild(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), EdgePow: hello.GetEdgePow(), AttackDetection: hello.GetAttackDetection(), FeatureFlags: hello.GetFeatureFlags(), StaticEdge: hello.GetStaticEdge(), StaticWaiting: hello.GetStaticWaiting(), StaticBuild: hello.GetStaticBuild(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			ContainerHealthcheck:  hello.GetContainerHealthcheck(),
 			ServiceConfig:         hello.GetServiceConfig(),
@@ -900,6 +900,10 @@ func (s *Server) handle(ctx context.Context, c *conn, m *agentpb.AgentMessage, h
 	case *agentpb.AgentMessage_WafEventsJson:
 		if hooks.OnWAFEvents != nil {
 			hooks.OnWAFEvents(nodeID, x.WafEventsJson)
+		}
+	case *agentpb.AgentMessage_WafDetectionsJson:
+		if hooks.OnWAFDetections != nil {
+			hooks.OnWAFDetections(nodeID, x.WafDetectionsJson)
 		}
 	case *agentpb.AgentMessage_OtelBatch:
 		if hooks.OnOtelBatch != nil {

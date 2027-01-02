@@ -126,6 +126,9 @@ message AgentMessage {
     OtelTelemetryBatch otel_batch = 8;
     // Streaming non-TTY stdout/stderr/exit output from an isolated sandbox exec.
     SandboxExecOutput sandbox_exec_output = 9;
+    // core.WAFDetectionReport: attack detections not yet confirmed by SetWAFBans.confirmed, and
+    // refused-request counts of bans. Only sent by a node that was given a detection profile.
+    bytes waf_detections_json = 10;
   }
 }
 
@@ -368,6 +371,8 @@ message Hello {
   // Supervises CreateSandbox.startup. An older agent would create the sandbox without its main
   // process, so the panel refuses instead.
   bool sandbox_startup = 476;
+  // Scores clients and enforces EdgeHost.waf_detection_json and SetWAFBans.
+  bool attack_detection = 477;
 }
 
 message RunningJob {
@@ -1137,6 +1142,8 @@ message PanelMessage {
     // High-scale edge HLL precision and 100% raw Parquet micro-batch ingest config.
     SetEdgeIngestConfig edge_ingest_config = 102;
     PanelHeadscale panel_headscale = 103;
+    // Temporary IP bans; only sent to agents with Hello.attack_detection.
+    SetWAFBans waf_bans = 104;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1989,6 +1996,9 @@ message EdgeHost {
   // Optional client-exposed feature flag payload JSON (flags.EdgePayload) served via /_berth/flags.
   // Contains only flags marked client_exposed=true; evaluated in memory at the edge.
   bytes flags_json = 23;
+  // Attack detection profile (core.WAFDetectionProfile JSON). Unset: detection is off. An older
+  // agent ignores it and detects nothing (Hello.attack_detection).
+  bytes waf_detection_json = 24;
   // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
   bytes otel_rum_json = 18;
   // Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
@@ -2004,6 +2014,29 @@ message EdgeHost {
   // on a protected host, the edge also admits visitors presenting a matching token via
   // X-Berth-Sandbox-Token, Authorization: Bearer, _berth_sandbox_token, or the berth_sandbox cookie.
   string sandbox_token_hash = 240;
+}
+
+// SetWAFBans changes the temporary bans a node enforces. Changes are numbered per connection: a
+// node applies them only when base is the sequence it holds, answers ok without applying what it
+// already has (seq not above its own), and otherwise refuses, upon which the panel sends the full
+// set. Sending a message twice changes nothing.
+message SetWAFBans {
+  string epoch = 1;          // names the numbering; another epoch starts with full
+  uint64 base = 2;           // the sequence these changes follow
+  uint64 seq = 3;            // the sequence after them
+  bool full = 4;             // bans is the whole set; anything else the node holds is dropped
+  repeated WAFBan bans = 5;
+  // Detections the panel has dealt with (stored or rejected); the node stops repeating them.
+  repeated string confirmed = 6;
+}
+
+message WAFBan {
+  string id = 1;             // the detection
+  string scope_id = 2;       // the environment, project or organization it covers
+  string client = 3;         // an IPv4 address or an IPv6 /64
+  // Seconds left when sent, so a node clock that is off changes nothing. 0: lift the ban.
+  uint32 ttl_seconds = 4;
+  string org_id = 5;
 }
 
 message EdgeRedirect {

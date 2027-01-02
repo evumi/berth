@@ -1062,6 +1062,9 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 				if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
 					h.AttackModeJson, _ = json.Marshal(eh.AttackMode)
 				}
+				if eh.Detection != nil {
+					h.WafDetectionJson, _ = json.Marshal(eh.Detection)
+				}
 				if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 					h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
 				}
@@ -1156,6 +1159,9 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			}
 			if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
 				h.AttackModeJson, _ = json.Marshal(eh.AttackMode)
+			}
+			if eh.Detection != nil {
+				h.WafDetectionJson, _ = json.Marshal(eh.Detection)
 			}
 			if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 				h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}

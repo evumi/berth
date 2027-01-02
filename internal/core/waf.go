@@ -37,6 +37,8 @@ type WAFEnvironment struct {
 	Paranoia        int            `json:"paranoia"`
 	FailMode        string         `json:"fail_mode"`
 	AttackMode      *WAFAttackMode `json:"attack_mode,omitempty"`
+	// Detection is the attack detection policy; nil means DefaultWAFDetection (observe).
+	Detection *WAFDetectionPolicy `json:"detection,omitempty"`
 }
 type WAFSettings struct {
 	Production       WAFEnvironment `json:"production"`
@@ -226,6 +228,11 @@ func (s WAFSettings) Validate() error {
 				return err
 			}
 		}
+		if e.Detection != nil {
+			if err := e.Detection.Normalized().Validate(); err != nil {
+				return err
+			}
+		}
 	}
 	if s.AnomalyThreshold < 1 || s.AnomalyThreshold > 100 || s.BodyLimitKB < 0 || s.BodyLimitKB > 1024 {
 		return wafInvalid("limits")
@@ -357,9 +364,13 @@ func (p WAFProfile) Validate() error {
 	return p.ClientIP.Validate()
 }
 
-// WAFStats counts retained matching events, not all traffic.
+// WAFStats counts retained matching events, not all traffic. A node merges a burst into one event
+// (WAFEvent.Count), so the event totals are not request totals; the *Requests fields are, with
+// every event standing for the requests it merged.
 type WAFStats struct {
-	Total   uint64 `json:"total"`
-	Blocked uint64 `json:"blocked"`
-	Logged  uint64 `json:"logged"`
+	Total           uint64 `json:"total"`
+	Blocked         uint64 `json:"blocked"`
+	Logged          uint64 `json:"logged"`
+	BlockedRequests uint64 `json:"blocked_requests"`
+	LoggedRequests  uint64 `json:"logged_requests"`
 }

@@ -1159,7 +1159,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	// ---- end isolated sandboxes ----
 	srv.SetHooks(agentsrv.Hooks{
-		OnWAFEvents: wafMgr.Receive,
+		OnWAFEvents: wafMgr.Receive, OnWAFDetections: wafMgr.ReceiveDetections,
 		OnOtelBatch: otelMgr.HandleBatch,
 		OnHello: func(ctx context.Context, n core.Node, h *agentpb.Hello) {
 			updMgr.OnHello(n, h)
