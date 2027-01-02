@@ -492,8 +492,10 @@ previous live deployment once the new one is live.
    multi-member databases: Postgres, MySQL and MongoDB members, whose role the panel never
    changes outside a deployment, and every proxy (they hold no data and follow the primary) are
    started again in place; only Redis and libSQL clusters, whose replicas the panel promotes
-   when a node goes away, are redeployed (one queued redeploy, unless one is queued or
-   running). The agent starts a gVisor container once more when `runsc` refuses the start
+   when a node goes away, are redeployed (one queued redeploy, unless one is queued; members
+   that stop while one runs are looked at again once it is over). A deployment first asks the nodes
+   whether the members' containers run (`dropExited`): the panel keeps an exited one as healthy, and
+   waiting for replicas to follow an exited primary never ended. The agent starts a gVisor container once more when `runsc` refuses the start
    because a killed sandbox left its overlay filestore behind. A start that fails under gVisor with
    `exit status 128` carries a hint: runsc exits 128 when it cannot exec the container's command,
    usually because the program is missing from the image. The config listener retries
@@ -4150,7 +4152,12 @@ a resize has it too) run with `min-replicas-to-write` set to half the members, r
 panel-owned `BERTH_MIN_REPLICAS`): a primary that does not reach a majority of the members
 refuses writes instead of acting as a second primary next to a promoted replica, and a minority
 of replicas can still be lost. An even count adds no such quorum, which is why Redis takes odd counts only;
-only a new or changed member count is checked, so an existing two-member cluster keeps deploying, upgrading and saving other settings. Packages:
+only a new or changed member count is checked, so an existing two-member cluster keeps deploying, upgrading and saving other settings.
+A Redis created since v0.5.29 has `REDIS_MAXMEMORY=auto`, which the member script turns into a `maxmemory` of
+(memory limit - 76 MB) / 2 under gVisor (`uname -r`) and (memory limit - 40 MB) * 2/3 otherwise: an append-only-file
+rewrite and a backup fork, and under gVisor the pages written meanwhile are copied in 2 MB pieces, so the data is
+soon held twice. An older one has no variable and no
+limit, because its data may already be larger. Packages:
 `internal/panel/databases/cluster.go` (member and proxy scripts, names),
 `internal/panel/deploy/cluster*.go` (the flow and one engine per kind),
 `internal/agent/dbcontrol` (the control operations), store table `db_members`.
@@ -4241,6 +4248,12 @@ only a new or changed member count is checked, so an existing two-member cluster
     replicas follow it) wait for milliseconds, not for a restart; the old primary is replaced
     as a replica afterwards. Existing data directories start read-only even when persisted flags
     say otherwise; only an explicit control operation opens the confirmed primary for writes.
+    A deployment does that for a primary it starts. After any other start of its container (the
+    engine's restart policy, a Docker restart) `reopenMySQL` does: under the deployment slot it
+    asks the recorded primary and its reachable peers, opens the primary when none of them is
+    writable and it does not replicate, and otherwise leaves it read-only and logs why. The read
+    route and proxy member passes skip the database meanwhile, because what they run on ProxySQL
+    waits for a writable primary.
   - Redis: `FAILOVER TO` on the old primary (writes pause, the target catches up and takes
     over; Redis rolls it back itself after 15 s), then the other replicas follow it. The pause
     lasts until the target's next replication ACK (up to about 1 s). HAProxy cannot hold or

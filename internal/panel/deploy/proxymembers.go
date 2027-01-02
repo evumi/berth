@@ -259,6 +259,9 @@ func (o *Orchestrator) reconcileProxyMembers(ctx context.Context, k redisTarget,
 	if _, want := proxyMemberRoles(k.svc.Slug, ms); len(want) == 0 || len(o.proxyMembersDue(k, live, want)) == 0 {
 		return nil
 	}
+	if o.mysqlReopening(k.svc.ID, k.env) {
+		return nil // opening the primary for writes comes first, and kicks this pass
+	}
 	ctx, release, _ := o.claimRecovery(ctx, k.any)
 	if release == nil {
 		return nil // a deployment or promotion may be moving the primary; the next pass looks again

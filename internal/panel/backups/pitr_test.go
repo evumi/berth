@@ -253,6 +253,32 @@ func TestPitrEnableRefusals(t *testing.T) {
 	}
 }
 
+// A request that goes away while the archiver starts must not leave it running with PITR
+// recorded as off: its slot would hold WAL that nobody sees.
+func TestPitrEnableOutlivesTheRequest(t *testing.T) {
+	e, pa := pitrSetup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	streaming := pa.status
+	pa.status = &agentpb.PitrArchiveStatus{Running: true, State: "starting", Timeline: 1}
+	go func() {
+		for len(pa.ops()) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		time.Sleep(20 * time.Millisecond)
+		pa.mu.Lock()
+		pa.status = streaming
+		pa.mu.Unlock()
+	}()
+	if _, err := e.m.PitrEnable(ctx, e.org, e.db.ID, PitrEnableInput{}); err != nil {
+		t.Fatal(err)
+	}
+	e.m.Wait()
+	if v, err := e.m.PitrView(context.Background(), e.org, e.db.ID, ""); err != nil || !v.Enabled {
+		t.Fatalf("after the request went away: %+v, %v", v, err)
+	}
+}
+
 func TestPitrDisable(t *testing.T) {
 	ctx := context.Background()
 	e, pa := pitrSetup(t)

@@ -337,6 +337,12 @@ type Orchestrator struct {
 	// exitedMembers: node id -> database members reported since the last batch (enginestop.go),
 	// guarded by recoverMu.
 	exitedMembers map[string][]exitedInstance
+	// membersLater holds, by service, environment and node, the members that stopped while a
+	// deployment of their database ran (restartMembersLater). Guarded by recoverMu.
+	membersLater map[string][]core.Instance
+	// reopening holds the MySQL databases, by service and environment, whose primary is being
+	// opened for writes (reopenMySQL). Guarded by recoverMu.
+	reopening map[string]*mysqlReopen
 
 	fw forwarderState    // cluster_forwarder.go
 	rr readRouteState    // readroute.go

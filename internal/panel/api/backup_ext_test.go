@@ -294,6 +294,8 @@ func TestBackupEncryptionRestoreDownloadAndVolumesAPI(t *testing.T) {
 			_ = osA.CreateInstance(ctx, &core.Instance{
 				DeploymentID: deps[0].ID, ServiceID: s.ID, EnvironmentID: w.prod, NodeID: "nod_1", ContainerID: "ctr_restored", State: core.InstanceHealthy,
 			})
+			// The restore waits for the deployment, not only for the instance.
+			_ = osA.UpdateDeploymentStatus(ctx, deps[0].ID, deps[0].Status, core.DeployLive, "", time.Now())
 		}
 	}, nil)
 	var rst backups.BackupRestoreView

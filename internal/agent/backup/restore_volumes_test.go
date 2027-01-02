@@ -123,6 +123,27 @@ func TestWriteRedisRestoreTar(t *testing.T) {
 	}
 }
 
+// redis-cli --rdb - leaves the end mark of the replication stream behind the RDB.
+func TestRDBLength(t *testing.T) {
+	rdb := "REDIS0011" + strings.Repeat("v", 60) + "\xff\x01\x02\x03\x04\x05\x06\x07\x08"
+	mark := strings.Repeat("0123456789abcdef", 3)[:40]
+	for name, tc := range map[string]struct {
+		in   string
+		want int
+	}{
+		"with the mark":         {rdb + mark, len(rdb)},
+		"without it":            {rdb, len(rdb)},
+		"something else behind": {rdb + strings.Repeat("Z", 40), len(rdb) + 40},
+		"no end before it":      {"REDIS0011" + strings.Repeat("v", 60) + mark, 109},
+		"shorter than a mark":   {"REDIS0011\xff12345678", 18},
+	} {
+		got, err := rdbLength(strings.NewReader(tc.in), int64(len(tc.in)))
+		if err != nil || got != int64(tc.want) {
+			t.Errorf("%s: %d, %v; want %d", name, got, err, tc.want)
+		}
+	}
+}
+
 func TestRestoreLibSQLHTTPPipeline(t *testing.T) {
 	var gotSQL string
 	var gotAuth string

@@ -64,7 +64,7 @@ func TestBuildPlan(t *testing.T) {
 			Options: &agentpb.ImportOptions{NoOwner: true}}, wantErr: "only the target database"},
 		{name: "mongodb with drop", req: &agentpb.RunImport{Kind: "mongodb", Format: "mongo_archive",
 			DbEnv: map[string]string{"BERTH_DB_USER": "root", "BERTH_DB_PASSWORD": secret}, Options: &agentpb.ImportOptions{Clean: true}},
-			argv: []string{"mongorestore", "--archive", "--authenticationDatabase=admin", "--username=root", "--config=*", "--drop"},
+			argv: []string{"mongorestore", "--archive", "--authenticationDatabase=admin", "--username=root", "--config=*", "--drop", "--nsExclude=admin.system.*"},
 			env:  map[string]string{}, file: true},
 		{name: "mongodb rejects a database", req: &agentpb.RunImport{Kind: "mongodb", Format: "mongo_archive",
 			DbEnv: map[string]string{"BERTH_DB_USER": "root"}, Options: &agentpb.ImportOptions{Database: "x"}}, wantErr: "only clean"},

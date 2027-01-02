@@ -3095,6 +3095,13 @@ per environment (previews get their own the first time they deploy the database)
 variables of the database service (`POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD`,
 `MYSQL_USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME/PASSWORD`, plus `MONGO_INITDB_DATABASE` on a MongoDB created
 with an application database).
+A Redis or Valkey database created since v0.5.29 also has `REDIS_MAXMEMORY=auto`: its data may use
+(memory limit − 76 MB) / 2 on a node with gVisor (90 MB of 256 MB), because an append-only-file
+rewrite or a backup can need the data's memory twice there, and (memory limit − 40 MB) × 2/3 without
+gVisor (144 MB of 256 MB). At the limit Redis answers writes with an `OOM` error and
+keeps the data, instead of being killed. Set a number of MB, or `0` for no limit, and redeploy. Older
+databases have no such variable and no limit; add it to get one, after checking that `used_memory`
+(`INFO memory`) is below it.
 A `MYSQL_ROOT_PASSWORD` you write yourself may have at most 32 characters (a replica logs in to its
 primary with it, and MySQL refuses a longer replication password); a longer one is a 422 with a
 field error on `value`.
@@ -3179,14 +3186,15 @@ After each successful backup, objects of that service and environment beyond the
 redirects. A backup whose upload failed to connect (DNS, TCP, TLS) records the error
 `storage_unreachable: backup storage is not reachable`; the details stay in the panel log. S3
 API errors (for example AccessDenied) are shown as is.
-A failed backup sends a `backup.failed` notification. Restore is manual:
+A failed backup sends a `backup.failed` notification. A scheduled run that fails is tried again, three
+times in all, 10 minutes apart. To restore by hand:
 
 | Kind | Restore |
 |---|---|
 | postgres | `gunzip -c backup.sql.gz \| docker exec -i -e PGPASSWORD <container> psql -U app -d app` |
 | mysql | `gunzip -c backup.sql.gz \| docker exec -i -e MYSQL_PWD <container> mysql -u root` |
 | redis | stop the service, put the gunzipped file into the `data` volume as `dump.rdb` (with `appendonly` off for that start), start it |
-| mongodb | `gunzip backup.archive.gz`, `docker cp` it into the container, `mongorestore --archive=<file> --drop -u root --authenticationDatabase admin` |
+| mongodb | `gunzip backup.archive.gz`, `docker cp` it into the container, `mongorestore --archive=<file> --drop --nsExclude="admin.system.*" -u root --authenticationDatabase admin` |
 | libsql | into an empty database (a new libSQL service, or after dropping the tables), as one Hrana `sequence`: `gunzip -c backup.sql.gz \| jq -Rs '{requests: [{type: "sequence", sql: .}, {type: "close"}]}' \| curl -fsS -H "Authorization: Bearer $LIBSQL_AUTH_TOKEN" --data-binary @- "$LIBSQL_URL/v2/pipeline"` (the URL and token of that database, from a linked service) |
 
 **Point-in-time recovery (PostgreSQL).** Design: docs/proposals/database-pitr.md; the

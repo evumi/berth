@@ -183,7 +183,7 @@ func (o *Orchestrator) reconcileReadRoutes(ctx context.Context, src readRouteSou
 	o.mu.Lock()
 	busy := o.active[k.svc.ID+"|"+k.env] != nil || o.heldLocked(k.svc.ID, k.env)
 	o.mu.Unlock()
-	if busy {
+	if busy || o.mysqlReopening(k.svc.ID, k.env) {
 		return nil
 	}
 	var proxies []core.Instance
