@@ -70,7 +70,7 @@ function Records({ data, ranges, spikes, canSwitch, onSwitch }: Props & { data: 
           <Stat label={r.pages} value={number(sum.pages)} sub={r.titles[data.range]} />
           <Stat label={would ? r.wouldLight : r.light} value={number(sum.light)} sub={ofPages(sum.lightShare)} />
           <Stat label={would ? r.wouldFull : r.full} value={number(sum.full)} sub={ofPages(sum.fullShare)} />
-          <Stat label={would ? r.wouldRefused : r.refused} value={number(sum.refused)} sub={r.fromSuspicious} />
+          <Stat label={would ? r.wouldRefused : r.refused} value={number(sum.refused)} sub={would ? r.fromSuspicious : r.answered429} />
           {!would && <Stat label={r.passRate} value={sum.passRate === null ? '—' : percent(sum.passRate)} sub={r.passRateHint} />}
         </dl>
         <CheckChart data={data} would={would} text={t} lang={lang} />
