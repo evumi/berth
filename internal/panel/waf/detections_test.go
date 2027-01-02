@@ -691,6 +691,7 @@ func TestSilentNodeDelaysNobody(t *testing.T) {
 		}
 	}
 	close(hang)
+	w.m.pushBans(w.ctx) // waits for the sends above: they still write to the store
 }
 
 // With more bans than a node holds it always gets the same ones.
