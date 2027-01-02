@@ -71,6 +71,12 @@ var readCallAllowed = map[string]bool{
 	"DISTINCT": true,
 }
 
+// MongoSystemDatabase reports whether name is one of MongoDB's own databases. They hold the
+// users' credentials and the replication log, and Berth reads MongoDB as its root user.
+func MongoSystemDatabase(name string) bool {
+	return strings.EqualFold(name, "admin") || strings.EqualFold(name, "config") || strings.EqualFold(name, "local")
+}
+
 // ValidateDatabaseQuery intentionally supports a conservative SQL subset. Protocol-level
 // preparation and read-only transactions independently enforce statement isolation.
 func ValidateDatabaseQuery(text string, write bool) error {

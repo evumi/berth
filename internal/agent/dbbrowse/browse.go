@@ -50,6 +50,7 @@ type Result struct {
 	More    bool       `json:"more"`
 	Cursor  string     `json:"cursor,omitempty"`
 	Objects bool       `json:"objects"`
+	Default string     `json:"default,omitempty"` // only in a list of databases
 }
 
 type containerSlot struct {
@@ -230,6 +231,10 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 	if err != nil {
 		return nil, err
 	}
+	def := defaultDatabase(q.GetKind(), env)
+	if err := selectDatabase(q.GetKind(), q.GetDatabase(), env); err != nil {
+		return nil, err
+	}
 	var out *Result
 	switch q.GetKind() {
 	case "redis":
@@ -272,9 +277,13 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 		return nil, errors.New("database browsing unavailable")
 	}
 	out.Objects = q.GetCollection() == ""
-	if q.GetKind() != "redis" && len(out.Rows) > limit {
+	pageSize := limit
+	if q.GetListDatabases() {
+		pageSize, out.Default = maxDatabases, def
+	}
+	if q.GetKind() != "redis" && len(out.Rows) > pageSize {
 		out.More = true
-		out.Rows = out.Rows[:limit]
+		out.Rows = out.Rows[:pageSize]
 	}
 	raw, err := json.Marshal(out)
 	if err != nil || len(raw) > maxOutput {
@@ -406,6 +415,9 @@ func (r *Runner) evictMySQLReadPool(key pgPoolKey, db *sql.DB) {
 }
 
 func postgresBrowseSQL(q *agentpb.DatabaseBrowse) string {
+	if q.GetListDatabases() {
+		return postgresListSQL
+	}
 	off := strconv.Itoa(int(q.GetOffset()))
 	table := q.GetCollection()
 	schema := q.GetSchema()
@@ -419,6 +431,9 @@ func postgresBrowseSQL(q *agentpb.DatabaseBrowse) string {
 }
 
 func mysqlBrowseSQL(q *agentpb.DatabaseBrowse) string {
+	if q.GetListDatabases() {
+		return mysqlListSQL
+	}
 	off := strconv.Itoa(int(q.GetOffset()))
 	table := q.GetCollection()
 	if table == "" {
@@ -451,7 +466,7 @@ func (r *Runner) browsePostgresNative(ctx context.Context, q *agentpb.DatabaseBr
 		}
 		out, err := runPostgresBrowseOnConn(ctx, conn, sqlText)
 		if err == nil {
-			r.putPGReadConn(key, conn, wire)
+			r.keepPGReadConn(q.GetDatabase(), key, conn, wire)
 			return out, nil
 		}
 		closePGConn(conn)
@@ -603,28 +618,21 @@ func quoted(s, quote string) string { return quote + strings.ReplaceAll(s, quote
 func plan(q *agentpb.DatabaseBrowse, env map[string]string) ([]string, []string, error) {
 	off := strconv.Itoa(int(q.GetOffset()))
 	table := q.GetCollection()
-	schema := q.GetSchema()
 	switch q.GetKind() {
 	case "postgres":
-		sql := `SELECT table_schema AS schema, table_name AS name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY 1,2 LIMIT 51 OFFSET ` + off
-		if table != "" {
-			if schema == "" {
-				schema = "public"
-			}
-			sql = "SELECT * FROM " + quoted(schema, `"`) + "." + quoted(table, `"`) + " LIMIT 51 OFFSET " + off
-		}
+		sql := postgresBrowseSQL(q)
 		return []string{"psql", "-X", "--no-password", "--csv", "--set=ON_ERROR_STOP=1", "--command", sql}, []string{"PGUSER=" + env["POSTGRES_USER"], "PGDATABASE=" + env["POSTGRES_DB"], "PGPASSWORD=" + env["POSTGRES_PASSWORD"], "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000"}, nil
 	case "mysql":
-		sql := `SELECT TABLE_NAME AS name FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME LIMIT 51 OFFSET ` + off
-		if table != "" {
-			sql = "SELECT /*+ MAX_EXECUTION_TIME(5000) */ * FROM " + quoted(table, "`") + " LIMIT 51 OFFSET " + off
-		}
+		sql := mysqlBrowseSQL(q)
 		sql = "SET SESSION max_execution_time=5000; SET SESSION lock_wait_timeout=2; START TRANSACTION READ ONLY; " + sql + "; ROLLBACK;"
 		return []string{"mysql", "--connect-timeout=3", "--batch", "--column-names", "--default-character-set=utf8mb4", "--user=" + env["MYSQL_USER"], "--database=" + env["MYSQL_DATABASE"], "--execute", sql}, []string{"MYSQL_PWD=" + env["MYSQL_PASSWORD"]}, nil
 	case "mongodb":
 		encoded, _ := json.Marshal(table)
-		script := `const c=new Mongo("mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=3000&connectTimeoutMS=3000&socketTimeoutMS=6000");const a=c.getDB("admin");a.auth(process.env.MONGO_INITDB_ROOT_USERNAME,process.env.MONGO_INITDB_ROOT_PASSWORD);const d=c.getDB("app");let n=0;print("[");function emit(x){const s=EJSON.stringify(x);if(n)print(",");print(s);n++;}`
-		if table == "" {
+		dbName, _ := json.Marshal(defaultDatabase("mongodb", env))
+		script := `const c=new Mongo("mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=3000&connectTimeoutMS=3000&socketTimeoutMS=6000");const a=c.getDB("admin");a.auth(process.env.MONGO_INITDB_ROOT_USERNAME,process.env.MONGO_INITDB_ROOT_PASSWORD);const d=c.getDB(` + string(dbName) + `);let n=0;print("[");function emit(x){const s=EJSON.stringify(x);if(n)print(",");print(s);n++;}`
+		if q.GetListDatabases() {
+			script += `const l=a.runCommand({listDatabases:1,nameOnly:true,maxTimeMS:5000});if(!l.ok)throw new Error("list databases failed");for(const x of l.databases)if(!["admin","config","local"].includes(x.name)&&n<501)emit({name:x.name});`
+		} else if table == "" {
 			script += `let res=d.runCommand({listCollections:1,filter:{type:"collection"},nameOnly:true,cursor:{batchSize:51},maxTimeMS:5000});let skipped=0;while(res.ok&&res.cursor){for(const x of res.cursor.firstBatch||res.cursor.nextBatch||[]){if(skipped++>=` + off + `&&n<51)emit({name:x.name});}if(n>=51||res.cursor.id.isZero())break;res=d.runCommand({getMore:res.cursor.id,collection:"$cmd.listCollections",batchSize:51,maxTimeMS:5000});}if(!res.ok)throw new Error("list collections failed");if(res.cursor&&!res.cursor.id.isZero())d.runCommand({killCursors:"$cmd.listCollections",cursors:[res.cursor.id]});`
 		} else {
 			// Size the document on the server before transferring it. A legal 16 MiB
@@ -776,18 +784,32 @@ func (r *Runner) redis(ctx context.Context, q *agentpb.DatabaseBrowse, c contain
 	}
 	out := &Result{Columns: []string{"name"}, Rows: [][]string{}}
 	run := func(args []string) (*agentpb.ValkeyReply, error) {
-		c := &agentpb.ValkeyCommand{}
-		for _, s := range args {
-			c.Args = append(c.Args, []byte(s))
+		cmds := []*agentpb.ValkeyCommand{redisCommand(args...)}
+		if db := q.GetDatabase(); db != "" {
+			// Every call is a connection of its own, which starts at index 0.
+			cmds = []*agentpb.ValkeyCommand{redisCommand("SELECT", db), cmds[0]}
 		}
-		res, e := valkey.RunCounted(ctx, addr, "", env["REDIS_PASSWORD"], []*agentpb.ValkeyCommand{c}, redisElementCost)
+		res, e := valkey.RunCounted(ctx, addr, "", env["REDIS_PASSWORD"], cmds, redisElementCost)
 		if e != nil {
 			return nil, e
 		}
-		if len(res.GetReplies()) != 1 || res.Replies[0].GetError() != "" {
+		if len(res.GetReplies()) != len(cmds) {
 			return nil, errors.New("Redis read failed")
 		}
-		return res.Replies[0], nil
+		for _, rep := range res.Replies {
+			if rep.GetError() != "" {
+				return nil, errors.New("Redis read failed")
+			}
+		}
+		return res.Replies[len(cmds)-1], nil
+	}
+	if q.GetListDatabases() {
+		rep, e := run([]string{"INFO", "keyspace"})
+		if e != nil {
+			return nil, e
+		}
+		out.Rows = redisDatabases(string(rep.GetStr()))
+		return out, nil
 	}
 	if q.GetCollection() == "" {
 		rep, e := run(cmd)

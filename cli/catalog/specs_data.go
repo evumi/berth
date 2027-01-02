@@ -65,9 +65,12 @@ var dataSpecs = []*spec{
 			str("env", "environment_id", "Environment ID (default production)")}},
 	{name: "database pitr-restore-get", use: "A point-in-time restore with its progress", method: "GET", path: svcP + "/pitr/restores/{restore}", scope: "services:read"},
 	{name: "database browse", use: "Browse a table or collection (scope databases:read)", method: "POST", path: svcP + "/data", scope: "databases:read", emptyObject: true, query: []qparam{envQuery},
-		body: []field{str("collection", "collection", "Table or collection"), str("schema", "schema", "Schema"), num("offset", "offset", "Row offset"), str("cursor", "cursor", "Page cursor")}},
+		body: []field{str("collection", "collection", "Table or collection"), str("schema", "schema", "Schema"), num("offset", "offset", "Row offset"), str("cursor", "cursor", "Page cursor"),
+			str("database", "database", "Another database of the instance, or a Redis index (default: the instance's own)")}},
+	{name: "database names", use: "Databases of the instance that browse and query can open (scope databases:read)", method: "GET", path: svcP + "/data/databases", scope: "databases:read", query: []qparam{envQuery}},
 	{name: "database query", use: "Run one SQL statement (scope databases:query)", method: "POST", path: svcP + "/query", scope: "databases:query", query: []qparam{envQuery},
-		body: []field{req("sql", "sql", "SQL text"), str("mode", "mode", "read (default) or write"), boolean("confirm-write", "confirm_write", "Required with --mode write")}},
+		body: []field{req("sql", "sql", "SQL text"), str("mode", "mode", "read (default) or write"), boolean("confirm-write", "confirm_write", "Required with --mode write"),
+			str("database", "database", "Another database of the instance (default: the instance's own)")}},
 
 	// ---- cron ----
 	{name: "cron jobs", use: "Jobs that apply to an environment", method: "GET", path: projP + "/cron/jobs", scope: "services:read", query: []qparam{envQuery}},

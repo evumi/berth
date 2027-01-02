@@ -84,17 +84,19 @@ function ResultTable({ columns, rows }: { columns: string[]; rows: (string | nul
 const PRE_EXECUTION = new Set(['invalid', 'database_busy', 'database_permission', 'rate_limited', 'forbidden', 'unauthorized', 'not_found', 'unavailable'])
 export const rejectedBeforeExecution = (e: unknown) => e instanceof ApiError && e.envelope && PRE_EXECUTION.has(e.code)
 
+export type WorkbenchTab = 'data' | 'sql'
+
 export type DatabaseSource = {
   browse: (body: { collection?: string; schema?: string; offset?: number; cursor?: string }, signal?: AbortSignal) => Promise<DatabaseRows>
   query: (body: DatabaseQueryInput, signal?: AbortSignal) => Promise<DatabaseQueryResult>
 }
 
-export function DatabaseWorkbench({ org, service, environment, owner, source }: { org: string; service: Pick<Service, 'id' | 'name'> & { source: { database_kind?: string } }; environment: Environment; owner: boolean; source?: DatabaseSource }) {
+export function DatabaseWorkbench({ org, service, environment, owner, source, database, databaseName = database, picker, defaultTab = 'data', onTabChange }: { org: string; service: Pick<Service, 'id' | 'name'> & { source: { database_kind?: string } }; environment: Environment; owner: boolean; source?: DatabaseSource; /** Empty or absent: the default database. */ database?: string; /** Shown before a write; the default database has a name too. */ databaseName?: string; picker?: (disabled: boolean) => React.ReactNode; defaultTab?: WorkbenchTab; onTabChange?: (tab: WorkbenchTab) => void }) {
   const t = useT()
   const h = t.databaseData, w = copy[useLang()]
   const [tablesOpen, setTablesOpen] = React.useState(false)
   const [tableFocus, setTableFocus] = React.useState(0)
-  const [tab, setTab] = React.useState<'data' | 'sql'>('data')
+  const [tab, setTab] = React.useState<WorkbenchTab>(defaultTab)
   const [objects, setObjects] = React.useState<DatabaseRows | null>(null)
   const [data, setData] = React.useState<DatabaseRows | null>(null)
   const [position, setPosition] = React.useState<Position>({})
@@ -155,6 +157,7 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
     measure()
     return () => { cancelAnimationFrame(frame); observer.disconnect(); window.removeEventListener('resize', measure) }
   }, [])
+  React.useEffect(() => { onTabChange?.(tab) }, [tab, onTabChange])
   const production = environment.kind === 'production'
   const writing = write && owner
   const resetConfirmation = () => { setConfirm(false); setAccepted(false); setConfirmService(''); setConfirmEnvironment('') }
@@ -171,7 +174,7 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
     const control = begin(list ? 'list' : 'data')
     if (list) setObjects(null); else { setData(null); setPosition(p) }
     try {
-      const response = source ? await source.browse(p, control.signal) : await api.browseDatabase(org, service.id, environment.id, p, control.signal)
+      const response = source ? await source.browse(p, control.signal) : await api.browseDatabase(org, service.id, environment.id, database ? { ...p, database } : p, control.signal)
       if (!control.signal.aborted && pending.current === control) {
         if (list) {
           setObjects(response); setListOffset(p.offset ?? 0)
@@ -193,8 +196,8 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
   resume.current = { tab, position, listOffset, load }
   const needsRestore = React.useRef(false)
   React.useEffect(() => {
-    const restore = () => {
-      if (document.hidden || resume.current.tab !== 'data') return
+    const restore = (entering = false) => {
+      if (document.hidden || (!entering && resume.current.tab !== 'data')) return
       needsRestore.current = false
       void resume.current.load({ offset: resume.current.listOffset }, true, resume.current.position)
     }
@@ -208,7 +211,7 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
       needsRestore.current = true
     }
     needsRestore.current = true
-    restore()
+    restore(true) // the table list is beside the SQL editor too
     document.addEventListener('visibilitychange', visibility)
     return () => { pending.current?.abort(); pending.current = null; document.removeEventListener('visibilitychange', visibility) }
   }, [])
@@ -228,7 +231,7 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
     const control = begin('sql')
     pendingWrite.current = mode === 'write'
     try {
-      const body: DatabaseQueryInput = { sql, mode, ...(mode === 'write' ? { confirm_write: true } : {}) }
+      const body: DatabaseQueryInput = { sql, mode, ...(database ? { database } : {}), ...(mode === 'write' ? { confirm_write: true } : {}) }
       const response = source ? await source.query(body, control.signal) : await api.queryDatabase(org, service.id, environment.id, body, control.signal)
       if (!control.signal.aborted) {
         setResult(response)
@@ -291,12 +294,13 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
         {tableList}
 
       </aside>
-      <Tabs.Root value={tab} onValueChange={(value) => setTab(value as 'data' | 'sql')} className="flex min-h-0 min-w-0 flex-col">
+      <Tabs.Root value={tab} onValueChange={(value) => setTab(value as WorkbenchTab)} className="flex min-h-0 min-w-0 flex-col">
         <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-border-light px-3">
           <button className={`${toolButton} md:hidden`} onClick={() => setTablesOpen(true)} aria-label={w.tables}><Table2 className="size-3.5" />{w.tables}</button>
           <Tabs.List className="flex h-10 shrink-0" aria-label={w.database}>{(['data', 'sql'] as const).map((name) => <Tabs.Trigger key={name} value={name} className="h-full border-b-2 border-transparent px-3 text-xs text-description hover:text-title aria-selected:border-title aria-selected:text-title">{w[name]}</Tabs.Trigger>)}</Tabs.List>
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-description">{tab === 'data' ? position.collection : service.source.database_kind}</span>
           {tab === 'data' && position.collection && <button className={toolButton} aria-label={w.refresh} title={w.refresh} disabled={!!busy || retrySeconds > 0} onClick={() => void load(position)}><RefreshCw className={`size-3.5 ${busy === 'data' ? 'animate-spin' : ''}`} /></button>}
+          {picker?.(!!busy || writeUnknown)}
           <span className="hidden truncate text-xs text-helper sm:block">{envLabel(t, environment)}</span>
           <details className="relative"><summary className="cursor-pointer list-none px-2 text-xs text-helper" aria-label={w.help}>?</summary><div className="absolute right-0 top-7 z-20 w-72 max-w-[calc(100vw-3rem)] max-h-80 overflow-auto rounded bg-surface p-3 text-xs leading-relaxed text-description shadow-lg"><p>{w.temporary}</p><p className="mt-2">{tab === 'sql' ? w.hint : h.hint}</p>{tab === 'sql' && <p className="mt-2">{w.subset}</p>}</div></details>
         </div>
@@ -322,7 +326,7 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
     </div>
     <Dialog open={tablesOpen} onOpenChange={setTablesOpen}><DialogContent title={w.tables}><div className="flex max-h-[65dvh] flex-col">{tableList}</div></DialogContent></Dialog>
     <Dialog open={confirm} onOpenChange={(open) => { if (!open) resetConfirmation() }}><DialogContent title={w.confirm} description={w.warning} footer={<><Button onClick={resetConfirmation}>{w.cancel}</Button><Button variant="danger" disabled={!accepted || (production && (confirmService !== service.name || confirmEnvironment !== environment.name))} onClick={() => void execute()}>{w.execute}</Button></>}>
-      <p className="mb-3 break-all text-sm font-medium">{service.name} · {envLabel(t, environment)}</p><pre className="max-h-40 overflow-auto rounded-md bg-fill-weak p-3 font-mono text-xs">{sql}</pre>
+      <p className="mb-3 break-all text-sm font-medium">{service.name}{databaseName && ` · ${databaseName}`} · {envLabel(t, environment)}</p><pre className="max-h-40 overflow-auto rounded-md bg-fill-weak p-3 font-mono text-xs">{sql}</pre>
       {production && <div className="mt-4 space-y-3"><p className="text-sm text-danger-fg">{w.production}</p><label className="block text-sm">{w.service}: {service.name}<Input aria-label={w.service} value={confirmService} onChange={(event) => setConfirmService(event.target.value)} autoComplete="off" /></label><label className="block text-sm">{w.environment}: {environment.name}<Input aria-label={w.environment} value={confirmEnvironment} onChange={(event) => setConfirmEnvironment(event.target.value)} autoComplete="off" /></label></div>}
       <label className="mt-4 flex items-start gap-2 text-sm"><Checkbox checked={accepted} onChange={(event) => setAccepted(event.target.checked)} />{w.accept}</label>
     </DialogContent></Dialog>

@@ -3128,7 +3128,9 @@ export interface CertificateRecord {
 }
 
 export type DatabaseRows = { columns: string[]; rows: string[][]; more: boolean; cursor?: string; objects: boolean }
-export type DatabaseQueryInput = { sql: string; mode?: 'read' | 'write'; confirm_write?: boolean }
+/** `supported` is false when the node's agent is offline or too old to choose a database. */
+export type DatabaseList = { databases: string[]; default: string; supported: boolean; more: boolean }
+export type DatabaseQueryInput = { sql: string; database?: string; mode?: 'read' | 'write'; confirm_write?: boolean }
 export type DatabaseQueryResult = { columns: string[]; rows: (string | null)[][]; affected_rows: number; truncated: boolean; duration_ms: number; mode: 'read' | 'write' }
 
 export interface NodeCleanupSettings {

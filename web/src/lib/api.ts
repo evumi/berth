@@ -97,7 +97,7 @@ import type {
   ProjectHTTPS,
   CertificateRecord,
   PlatformOrgsList,
- DatabaseRows,
+ DatabaseList, DatabaseRows,
  DatabaseQueryInput,
  DatabaseQueryResult,
   AuditEntry,
@@ -464,7 +464,8 @@ export const api = {
   inspectInvitation: (body: {org: string; token: string}) => request<InvitationInfo>('/auth/invitations/inspect', {method: 'POST', body}),
   acceptInvitation: (body: {org: string; token: string; name: string; password: string; code?: string; recovery_code?: string}) => request<{org_id: string}>('/auth/invitations/accept', {method: 'POST', body}),
  setPlatformDefaultDNSProvider:(provider_id:string,rebind_certificates?:boolean)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id,...(rebind_certificates?{rebind_certificates:true}:{})}}),
- browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
+ browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string;database?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
+ instanceDatabases: (org:string,service:string,environment:string,signal?:AbortSignal)=>request<DatabaseList>(`${o(org)}/services/${id(service)}/data/databases`,{query:{environment},signal}),
  queryDatabase: (org:string,service:string,environment:string,body:DatabaseQueryInput,signal?:AbortSignal)=>request<DatabaseQueryResult>(`${o(org)}/services/${id(service)}/query`,{method:'POST',query:{environment},body,signal}),
   // Organization-level HTTPS (new)
   orgHTTPS: (org: string) => request<ProjectHTTPS>(`${o(org)}/https`),

@@ -997,6 +997,7 @@ func (s *server) routes() http.Handler {
 				r.With(arch).Post("/services/{service}/domains/{domain}/dns-check", s.recheckServiceDomainDNS)
 				r.With(arch).Post("/services/{service}/domains/{domain}/dns-auto", s.setDomainDNSAuto)
 				r.With(nonViewer).Post("/services/{service}/data", s.browseDatabase)
+				r.With(nonViewer).Get("/services/{service}/data/databases", s.listInstanceDatabases)
 				r.With(nonViewer).Post("/services/{service}/query", s.queryDatabase)
 				r.With(arch).Post("/services/{service}/domains", s.createDomainP2)
 				r.Get("/services/{service}/deployments", s.listDeployments)

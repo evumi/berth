@@ -1250,6 +1250,10 @@ type Hello struct {
 	// Understands the DatabaseControl op proxy_route (compare, correct and verify a PgBouncer's
 	// write route). False (older agents): the panel sends proxy_primary once per proxy start.
 	DbWriteRoute bool `protobuf:"varint,241,opt,name=db_write_route,json=dbWriteRoute,proto3" json:"db_write_route,omitempty"`
+	// Serves DatabaseBrowse.database, DatabaseBrowse.list_databases and DatabaseQuery.database.
+	// False (older agents): they would ignore the field and use the default database, so the panel
+	// refuses to send a request that names one.
+	DbSelect bool `protobuf:"varint,242,opt,name=db_select,json=dbSelect,proto3" json:"db_select,omitempty"`
 	// Serves EdgeHost.storage: a public bucket's domain is an edge storage host (request
 	// allow-list, path rewrite to the bucket, bucket cache defaults; docs/EDGE-CACHE.md "Storage
 	// hosts"). Unset (older agents): the panel keeps routing those domains to its own anonymous
@@ -1844,6 +1848,13 @@ func (x *Hello) GetDbReadRoutes() bool {
 func (x *Hello) GetDbWriteRoute() bool {
 	if x != nil {
 		return x.DbWriteRoute
+	}
+	return false
+}
+
+func (x *Hello) GetDbSelect() bool {
+	if x != nil {
+		return x.DbSelect
 	}
 	return false
 }
@@ -18877,7 +18888,9 @@ type DatabaseBrowse struct {
 	Schema        string                 `protobuf:"bytes,8,opt,name=schema,proto3" json:"schema,omitempty"`
 	Offset        int32                  `protobuf:"varint,9,opt,name=offset,proto3" json:"offset,omitempty"`
 	Cursor        string                 `protobuf:"bytes,10,opt,name=cursor,proto3" json:"cursor,omitempty"`
-	Token         string                 `protobuf:"bytes,11,opt,name=token,proto3" json:"token,omitempty"` // short-lived libSQL read credential, only over mTLS
+	Token         string                 `protobuf:"bytes,11,opt,name=token,proto3" json:"token,omitempty"`                                       // short-lived libSQL read credential, only over mTLS
+	Database      string                 `protobuf:"bytes,12,opt,name=database,proto3" json:"database,omitempty"`                                 // another database of the instance (Redis: its index); empty = the default
+	ListDatabases bool                   `protobuf:"varint,13,opt,name=list_databases,json=listDatabases,proto3" json:"list_databases,omitempty"` // list the instance's databases instead (Hello.db_select)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -18989,6 +19002,20 @@ func (x *DatabaseBrowse) GetToken() string {
 	return ""
 }
 
+func (x *DatabaseBrowse) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *DatabaseBrowse) GetListDatabases() bool {
+	if x != nil {
+		return x.ListDatabases
+	}
+	return false
+}
+
 type DatabaseBrowseResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Json          []byte                 `protobuf:"bytes,1,opt,name=json,proto3" json:"json,omitempty"`
@@ -19046,6 +19073,7 @@ type DatabaseQuery struct {
 	Write         bool                   `protobuf:"varint,8,opt,name=write,proto3" json:"write,omitempty"`
 	Token         string                 `protobuf:"bytes,9,opt,name=token,proto3" json:"token,omitempty"`
 	ResetPreview  bool                   `protobuf:"varint,10,opt,name=reset_preview,json=resetPreview,proto3" json:"reset_preview,omitempty"` // Fixed libSQL schema reset; only on a durable preview resource host.
+	Database      string                 `protobuf:"bytes,11,opt,name=database,proto3" json:"database,omitempty"`                              // as in DatabaseBrowse; postgres and mysql only (Hello.db_select)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -19148,6 +19176,13 @@ func (x *DatabaseQuery) GetResetPreview() bool {
 		return x.ResetPreview
 	}
 	return false
+}
+
+func (x *DatabaseQuery) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
 }
 
 type DatabaseQueryResult struct {
@@ -25651,7 +25686,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutput\x120\n" +
 	"\x13waf_detections_json\x18\n" +
 	" \x01(\fH\x00R\x11wafDetectionsJsonB\x05\n" +
-	"\x03msg\"\xbf \n" +
+	"\x03msg\"\xdd \n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -25732,7 +25767,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0ewaf_rate_limit\x18U \x01(\bR\fwafRateLimit\x12\x12\n" +
 	"\x04otel\x18V \x01(\bR\x04otel\x12%\n" +
 	"\x0edb_read_routes\x18\xf0\x01 \x01(\bR\fdbReadRoutes\x12%\n" +
-	"\x0edb_write_route\x18\xf1\x01 \x01(\bR\fdbWriteRoute\x12\"\n" +
+	"\x0edb_write_route\x18\xf1\x01 \x01(\bR\fdbWriteRoute\x12\x1c\n" +
+	"\tdb_select\x18\xf2\x01 \x01(\bR\bdbSelect\x12\"\n" +
 	"\fedge_storage\x18\xdc\x01 \x01(\bR\vedgeStorage\x12\x1e\n" +
 	"\n" +
 	"s3_gateway\x18\xdd\x01 \x01(\bR\ts3Gateway\x12\x18\n" +
@@ -27373,7 +27409,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05array\x18\a \x03(\v2\x1b.berth.agent.v1.ValkeyReplyR\x05array\"L\n" +
 	"\x0fConfigTokenHash\x12\x16\n" +
 	"\x06sha256\x18\x01 \x01(\fR\x06sha256\x12!\n" +
-	"\fexpires_unix\x18\x02 \x01(\x03R\vexpiresUnix\"\xc3\x02\n" +
+	"\fexpires_unix\x18\x02 \x01(\x03R\vexpiresUnix\"\x86\x03\n" +
 	"\x0eDatabaseBrowse\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
@@ -27390,9 +27426,11 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06offset\x18\t \x01(\x05R\x06offset\x12\x16\n" +
 	"\x06cursor\x18\n" +
 	" \x01(\tR\x06cursor\x12\x14\n" +
-	"\x05token\x18\v \x01(\tR\x05token\"*\n" +
+	"\x05token\x18\v \x01(\tR\x05token\x12\x1a\n" +
+	"\bdatabase\x18\f \x01(\tR\bdatabase\x12%\n" +
+	"\x0elist_databases\x18\r \x01(\bR\rlistDatabases\"*\n" +
 	"\x14DatabaseBrowseResult\x12\x12\n" +
-	"\x04json\x18\x01 \x01(\fR\x04json\"\xa7\x02\n" +
+	"\x04json\x18\x01 \x01(\fR\x04json\"\xc3\x02\n" +
 	"\rDatabaseQuery\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
@@ -27406,7 +27444,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05write\x18\b \x01(\bR\x05write\x12\x14\n" +
 	"\x05token\x18\t \x01(\tR\x05token\x12#\n" +
 	"\rreset_preview\x18\n" +
-	" \x01(\bR\fresetPreview\"H\n" +
+	" \x01(\bR\fresetPreview\x12\x1a\n" +
+	"\bdatabase\x18\v \x01(\tR\bdatabase\"H\n" +
 	"\x13DatabaseQueryResult\x12\x12\n" +
 	"\x04json\x18\x01 \x01(\fR\x04json\x12\x1d\n" +
 	"\n" +

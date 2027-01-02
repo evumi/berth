@@ -6633,6 +6633,17 @@ transaction/admin/file/client commands; it supplements database enforcement. Thi
 existing database objects/extensions: read-only transactions are not an external-effects
 sandbox for hostile database administrators or their functions/operators/views.
 
+Browsing and SQL can name another database of the instance (Postgres, MySQL, MongoDB, a Redis
+index). The name travels as data: a connection parameter, `PGDATABASE`, a `SELECT`, or a JSON
+string in the fixed mongosh script. An agent announces `Hello.db_select`; the panel refuses to send
+a name to one that does not, since it would silently use the default database. Connections to a
+chosen Postgres database are not pooled, so they do not block its `DROP DATABASE`.
+Because an org-shared instance also holds databases of other projects, the panel checks each name
+against `service_links` and the caller's role in the project it was created for, and filters the
+list the same way. `foreign_redis_indexes` keeps the owner of a Redis index after its link is gone,
+because unlinking keeps the keys; Postgres needs no such record, as `t_shared_` names are refused
+without a link. MongoDB's system databases are refused by both the panel and the agent.
+
 Query queue time consumes a 10-second session-bound budget. StopStream cancels queries even
 while queued; HTTP cancellation sends it, and disconnect cancels the agent session. Native
 connections have an 8-second deadline and 1 MiB inbound transfer budget; final responses cap

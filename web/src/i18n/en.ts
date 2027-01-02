@@ -3018,6 +3018,9 @@ export const en: Messages = {
     rotated: 'Rotated. Redeploy the services within 10 minutes.',
   },
   databaseData: {
+  "database": "Database",
+  "databaseUpdate": "Update the node agent to choose a database.",
+  "databaseDefault": "Use default database",
   "title": "Data",
   "hint": "Read-only database browsing. Up to 50 rows per page (Redis uses cursor scans), with a 10 second timeout and a 512 KiB result limit. Data may change as the app writes.",
   "open": "Read data",

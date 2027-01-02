@@ -4329,19 +4329,47 @@ differences: GET's `certificates` is filtered to `project_id == ""` or `project_
 ### Existing data browser
 
 `POST /orgs/{org}/services/{service}/data?environment={env}` (member, CSRF, no-store):
-`{collection?,schema?,offset?,cursor?}` → `{columns,rows,objects,more,cursor?}`.
+`{collection?,schema?,offset?,cursor?,database?}` → `{columns,rows,objects,more,cursor?}`.
 Environment defaults to production when omitted. Browsing is limited to 120 requests per user per minute, independently of SQL execution and secret reveals; 429 includes `Retry-After` seconds.
 Only a managed database and its own project environment are allowed; archived/archiving environments are rejected. The agent verifies all four org/service/environment/instance labels on the running container. The endpoint never accepts SQL, a host, port, credential or command from the caller.
 
 Postgres/MySQL use fixed reads and read-only sessions/transactions; MongoDB streams batches and replaces documents over 4 KiB with an explicit message; Redis scans keys and displays bounded value samples; libSQL uses a 1-minute read-only token, never its admin token. SQL/Mongo pages contain at most 50 rows, offsets at most 10,000. Results cap at 512 KiB; larger SQL/Redis results fail without returning partial content (a Redis reply is also bounded by its number of elements, so a stream of tiny fields is refused as too large). One browser per container, 10 s including agent queue time, panel 15 s, and a container `timeout` watchdog kills CLI clients after 8 s (the image must contain it). Redis/libSQL reads use cancelable connections. Metadata pagination is best effort while data changes; this is a browser, not an export or interactive SQL console.
 
-Audit stores only actor/service/environment, not rows, keys, query text or credentials. The database workspace automatically loads the table list and first table on entry, and reloads read-only browsing when the table/environment changes or refresh is requested. SQL execution remains explicit. Data clears when hidden/unmounted and never enters React Query or browser storage.
+Audit stores only actor/service/environment and a chosen `database`, not rows, keys, query text or credentials. The database workspace automatically loads the table list and first table on entry, and reloads read-only browsing when the table/environment changes or refresh is requested. SQL execution remains explicit. Data clears when hidden/unmounted and never enters React Query or browser storage.
 
+
+### Choosing a database
+
+`GET /orgs/{org}/services/{service}/data/databases?environment={env}` (member, no-store; counts
+toward the browsing limit) → `{databases: string[], default, supported, more}`: the databases of
+the running instance the caller may open, at most 500 (`more`). Postgres, MySQL, MongoDB and Redis
+only; libSQL has one database (422). Template and system databases are left out, and MongoDB's
+`admin`, `config` and `local` are refused by name too (422). MongoDB's default is its
+`MONGO_INITDB_DATABASE`, else `app`. MySQL connects as
+the application user, so it lists what that user was granted. Redis lists index 0 and every index
+that holds keys.
+
+`database` in the `/data` and `/query` bodies opens one of them; without it both use `default`.
+The web client keeps the choice in the page URL (`?db=`).
+An unknown or unusable name fails like any other engine rejection.
+
+An instance can serve other projects of the organization (org-shared databases). The database or
+Redis index created for another project's application is listed and opened only by a caller who may
+query production databases in that project; for anyone else it is 404 `not_found`, as is a
+`t_shared_…` database whose link no longer exists. A Redis index keeps that owner after the
+application is unlinked or deleted, because its keys stay, until the index is given to another
+application, which happens only when no clean index is left. A Redis restored from a backup as a
+new service keeps the same owners. Indexes released before this was recorded are not known and count as the instance's
+own. The panel checks this on every request.
+
+`supported: false` (with an empty list) means the node's agent is offline or does not advertise
+`Hello.db_select`. Such an agent would ignore the name and use the default database, so a request
+that names one is refused with 503 before anything is sent.
 
 ### SQL execution
 
 `POST /orgs/{org}/services/{service}/query?environment={env}` accepts
-`{sql, mode?: "read" | "write", confirm_write?: boolean}`. Environment defaults to production.
+`{sql, mode?: "read" | "write", confirm_write?: boolean, database?: string}`. Environment defaults to production.
 Session and CSRF are required; viewers are forbidden. Members and owners can use `read`
 (default); `write` requires an owner and `confirm_write: true`, including in previews.
 The UI additionally confirms production writes. Only PostgreSQL, MySQL and libSQL are supported.
@@ -4390,7 +4418,7 @@ or 503 `unavailable`; these requests did not execute. Other write failures after
 committed; inspect before retrying. This deliberately includes failures that may actually
 have rolled back. Successful writes return only after commit acknowledgment (libSQL executes
 one autocommit statement). Audit `database.query_requested` records actor, service,
-environment ID and mode before dispatch; no SQL, row values, credentials or engine errors.
+environment ID, mode and a chosen `database` before dispatch; no SQL, row values, credentials or engine errors.
 
 
 ### Platform preview HTTPS

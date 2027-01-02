@@ -551,6 +551,9 @@ type Capabilities struct {
 	DBReadRoutes bool
 	// DBWriteRoute: the agent serves DatabaseControl proxy_route (Hello.db_write_route).
 	DBWriteRoute bool
+	// DBSelect: the agent lists an instance's databases and browses and queries the one a
+	// request names (Hello.db_select).
+	DBSelect bool
 	// RegionalCells: understands the per-node EnvKV/EnvQueues backends of regional Valkey cells
 	// and EnvKV.read_backend (Hello.regional_cells). False: it is sent the home cell only.
 	RegionalCells bool
@@ -677,6 +680,11 @@ func (r *Registry) SupportsDBReadRoutes(nodeID string) bool {
 // SupportsDBWriteRoute reports whether the node's connected agent advertised Hello.db_write_route.
 func (r *Registry) SupportsDBWriteRoute(nodeID string) bool {
 	return r.Capabilities(nodeID).DBWriteRoute
+}
+
+// SupportsDBSelect reports whether the node's connected agent advertised Hello.db_select.
+func (r *Registry) SupportsDBSelect(nodeID string) bool {
+	return r.Capabilities(nodeID).DBSelect
 }
 
 // SupportsDBForwarderExternalTLS reports whether the node's connected agent serves replicated
