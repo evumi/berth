@@ -167,7 +167,7 @@ func TestWAFConditionsTable(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			set := compileWAFRules([]core.WAFRule{rule(970000, "block", tt.cond...)})
-			res := set.eval(tt.req.q(), true, nil)
+			res := set.eval(tt.req.q(), true, nil, "")
 			if got := len(res.codes) == 1; got != tt.hit {
 				t.Fatalf("hit=%v, want %v", got, tt.hit)
 			}
@@ -188,14 +188,14 @@ func TestWAFRuleEvalOrderAndActions(t *testing.T) {
 	q := func() *wafRuleRequest { return req{path: "/a"}.q() }
 
 	// Blocking environment: log hits before the block are kept; the walk ends at the block.
-	if res := set.eval(q(), true, nil); !slices.Equal(res.codes, []int{970001, 970002}) || !res.blocked {
+	if res := set.eval(q(), true, nil, ""); !slices.Equal(res.codes, []int{970001, 970002}) || !res.blocked {
 		t.Fatalf("block env: %+v", res)
 	}
 	// Non-blocking environment: a block rule degrades to a log hit and the walk goes on.
-	if res := set.eval(q(), false, nil); !slices.Equal(res.codes, []int{970001, 970002, 970003}) || res.blocked {
+	if res := set.eval(q(), false, nil, ""); !slices.Equal(res.codes, []int{970001, 970002, 970003}) || res.blocked {
 		t.Fatalf("log env: %+v", res)
 	}
-	if res := set.eval(req{path: "/b"}.q(), true, nil); len(res.codes) != 0 || res.blocked {
+	if res := set.eval(req{path: "/b"}.q(), true, nil, ""); len(res.codes) != 0 || res.blocked {
 		t.Fatalf("no hit: %+v", res)
 	}
 	// Nothing to evaluate compiles to nil: the request path stays free of rule work.
@@ -263,7 +263,7 @@ func TestPresetRulesAgainstTraffic(t *testing.T) {
 			}
 			set := compileWAFRules(rules)
 			for _, tt := range c.tests {
-				res := set.eval(tt.r.q(), true, nil)
+				res := set.eval(tt.r.q(), true, nil, "")
 				if (len(res.codes) > 0) != tt.hit {
 					t.Errorf("%+v: hit=%v want %v", tt.r, len(res.codes) > 0, tt.hit)
 				}
@@ -506,7 +506,7 @@ func BenchmarkWAFRules50(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		q := wafRuleRequest{method: "GET", userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36", rawPath: "/products/widgets/blue-widget-42", ip: ip}
-		if res := set.eval(&q, true, nil); res.blocked {
+		if res := set.eval(&q, true, nil, ""); res.blocked {
 			b.Fatal("unexpected hit")
 		}
 	}

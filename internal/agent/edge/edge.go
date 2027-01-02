@@ -233,6 +233,7 @@ type hostEntry struct {
 	geo           *geoPolicy
 	waf           *core.WAFProfile
 	attackMode    *core.AttackModeProfile
+	rateScope     string         // whose rate counts this host's requests belong to (rateScope)
 	rules         *wafRuleSet    // custom WAF rules of waf, compiled; nil: none
 	wafBroken     bool           // the host's WAF profile was rejected and asked for fail_closed: refuse requests
 	script        *scriptProfile // nil: no request script
@@ -536,7 +537,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			s.log.Warn("edge: attack mode profile rejected; host served without PoW gate", "host", host, "err", err)
 			am = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, attackMode: am, rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, attackMode: am, rateScope: rateScope(h, host), rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
 		if wp != nil {
 			e.wafIP = newClientPolicy(wp.ClientIP)
 		}

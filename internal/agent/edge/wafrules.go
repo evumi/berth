@@ -130,8 +130,9 @@ type wafRuleResult struct {
 // eval walks the rules in order. A hit log rule is recorded and the walk goes on; the first hit
 // block rule ends it when block is true (the environment blocks), and counts as a log hit when
 // it is false. A rate rule counts the request once its conditions hold, and hits only when the
-// client is over the limit; limiter may be nil (the rule then never hits).
-func (s *wafRuleSet) eval(q *wafRuleRequest, block bool, limiter *wafRateLimiter) wafRuleResult {
+// client is over the limit; limiter may be nil (the rule then never hits), and
+// scope is whose counts the request belongs to (rateScope).
+func (s *wafRuleSet) eval(q *wafRuleRequest, block bool, limiter *wafRateLimiter, scope string) wafRuleResult {
 	var out wafRuleResult
 	for i := range s.rules {
 		r := &s.rules[i]
@@ -144,7 +145,7 @@ func (s *wafRuleSet) eval(q *wafRuleRequest, block bool, limiter *wafRateLimiter
 				continue
 			}
 			var limited bool
-			if limited, retry = limiter.hit(r.code, r.rate.Requests, r.rate.WindowSeconds, q.ip); !limited {
+			if limited, retry = limiter.hit(scope, r.code, r.rate.Requests, r.rate.WindowSeconds, q.ip); !limited {
 				continue
 			}
 		}

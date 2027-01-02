@@ -617,7 +617,7 @@ func (s *Server) evalWAFRules(r *http.Request, e *hostEntry, clientAddr netip.Ad
 	if e.rules.needsCountry && q.ip.IsValid() && s.cfg.Geo != nil {
 		q.country = s.cfg.Geo.Country(q.ip)
 	}
-	return e.rules.eval(&q, e.waf.Block, s.wafRate)
+	return e.rules.eval(&q, e.waf.Block, s.wafRate, e.rateScope)
 }
 
 // wafRuleEvent reports a request's WAF hits as one event: the custom rules' codes first, then

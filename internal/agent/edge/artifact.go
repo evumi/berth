@@ -138,7 +138,7 @@ func (s *Server) serveArtifactState(w http.ResponseWriter, r *http.Request, e *h
 	}
 	// Count across hostname aliases, key names and deployment changes.
 	bucket := int(maphash.String(s.stateRate.seed, e.cfg.GetServiceId()))
-	if limited, retry := s.stateRate.hit(bucket, maxRequests, 60, ip); limited {
+	if limited, retry := s.stateRate.hit("", bucket, maxRequests, 60, ip); limited {
 		h.Set("Retry-After", strconv.Itoa(retry))
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		return

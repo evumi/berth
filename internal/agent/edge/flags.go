@@ -128,13 +128,13 @@ func (s *Server) serveFlags(w http.ResponseWriter, r *http.Request, t *table, e 
 		if err != nil {
 			addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 		}
-		if limited, retry := s.flagsRate.hit(1, flagsIPRateLimit, flagsRateWindowSec, addr); limited {
+		if limited, retry := s.flagsRate.hit("", 1, flagsIPRateLimit, flagsRateWindowSec, addr); limited {
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, retry)))
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}
 		hostIP := netip.AddrFrom4([4]byte{127, 0, 0, 1})
-		if limited, retry := s.flagsRate.hit(flagsHostBucketCode(host), flagsHostRateLimit, flagsRateWindowSec, hostIP); limited {
+		if limited, retry := s.flagsRate.hit("", flagsHostBucketCode(host), flagsHostRateLimit, flagsRateWindowSec, hostIP); limited {
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, retry)))
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
